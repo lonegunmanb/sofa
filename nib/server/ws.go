@@ -28,10 +28,19 @@ const (
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.
 type WSEvent = client.WSEvent
 
+type wsScope int
+
+const (
+	wsScopeTenant wsScope = iota
+	wsScopeCluster
+	wsScopeAdminOnly
+)
+
 type wsClient struct {
-	topics map[string]struct{}
-	ch     chan []byte
-	cancel context.CancelFunc
+	topics    map[string]struct{}
+	principal *AuthPrincipal
+	ch        chan []byte
+	cancel    context.CancelFunc
 }
 
 // WSHub fans out live events to WebSocket subscribers with bounded buffers.
@@ -66,12 +75,25 @@ func parseWSTopics(raw string) map[string]struct{} {
 }
 
 func (h *WSHub) subscribe(topics map[string]struct{}, cancel context.CancelFunc) (*wsClient, <-chan []byte, bool) {
+	return h.subscribeForPrincipal(topics, nil, cancel)
+}
+
+func (h *WSHub) subscribeForPrincipal(
+	topics map[string]struct{},
+	principal *AuthPrincipal,
+	cancel context.CancelFunc,
+) (*wsClient, <-chan []byte, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return nil, nil, false
 	}
-	c := &wsClient{topics: topics, ch: make(chan []byte, h.bufferSize), cancel: cancel}
+	c := &wsClient{
+		topics:    topics,
+		principal: clonePrincipalWithoutToken(principal),
+		ch:        make(chan []byte, h.bufferSize),
+		cancel:    cancel,
+	}
 	h.clients[c] = struct{}{}
 	return c, c.ch, true
 }
@@ -91,6 +113,25 @@ func (h *WSHub) unsubscribe(c *wsClient) {
 // Publish broadcasts ev to matching subscribers without blocking. A subscriber
 // that outgrows its bounded buffer is disconnected rather than stalling others.
 func (h *WSHub) Publish(ev WSEvent) {
+	h.publishTenant(ev, ev.Namespace)
+}
+
+func (h *WSHub) publishTenant(ev WSEvent, authNamespace string) {
+	h.publishWithAuth(ev, wsScopeTenant, authNamespace)
+}
+
+// PublishCluster broadcasts a cluster-scoped frame to every authenticated subscriber.
+func (h *WSHub) PublishCluster(ev WSEvent) {
+	h.publishWithAuth(ev, wsScopeCluster, "")
+}
+
+// PublishAdminOnly broadcasts a frame only to wildcard cluster admins.
+func (h *WSHub) PublishAdminOnly(ev WSEvent) {
+	h.publishWithAuth(ev, wsScopeAdminOnly, "")
+}
+
+func (h *WSHub) publishWithAuth(ev WSEvent, scope wsScope, authNamespace string) {
+	ev.Namespace = strings.TrimSpace(ev.Namespace)
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
@@ -105,7 +146,7 @@ func (h *WSHub) Publish(ev WSEvent) {
 		return
 	}
 	for c := range h.clients {
-		if !c.wantsTopic(ev.Topic) {
+		if !c.canReceive(ev, scope, authNamespace) {
 			continue
 		}
 		select {
@@ -119,6 +160,26 @@ func (h *WSHub) Publish(ev WSEvent) {
 		if c.cancel != nil {
 			c.cancel()
 		}
+	}
+}
+
+func (c *wsClient) canReceive(ev WSEvent, scope wsScope, authNamespace string) bool {
+	if !c.wantsTopic(ev.Topic) {
+		return false
+	}
+	if c.principal == nil {
+		return true
+	}
+	switch scope {
+	case wsScopeAdminOnly:
+		return c.principal.IsAdmin() && c.principal.IsWildcard()
+	case wsScopeCluster:
+		return true
+	default:
+		if authNamespace != "" {
+			return c.principal.AllowsNamespace(authNamespace)
+		}
+		return c.principal.IsWildcard()
 	}
 }
 
@@ -188,23 +249,33 @@ func (h *WSHub) HandleWorkerLifecycle(topic string, rawData []byte) error {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	h.Publish(WSEvent{
+	frame := WSEvent{
 		Topic:     topic,
 		Type:      ev.Kind,
 		Timestamp: ts.UTC(),
 		Payload:   json.RawMessage(trimmed),
-	})
+	}
+	if isClusterWorkerLifecycle(ev) {
+		h.PublishCluster(frame)
+	} else {
+		h.PublishAdminOnly(frame)
+	}
 	return nil
+}
+
+func isClusterWorkerLifecycle(ev registry.WorkerLifecycleEvent) bool {
+	switch ev.Kind {
+	case registry.WorkerEventDrained, registry.WorkerEventTaintsCleared, registry.WorkerEventLivenessChanged:
+	default:
+		return false
+	}
+	return ev.LeaseID == "" && ev.LeaseKey == "" && ev.RunID == "" && ev.NodeAddr == ""
 }
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	principal, subprotocols, ok := s.authenticateWebSocket(r)
-	if !ok {
+	if !ok || principal == nil {
 		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
-		return
-	}
-	if !principal.IsWildcard() {
-		writeAPIError(w, http.StatusForbidden, "FORBIDDEN_NAMESPACE", "namespace-scoped WebSocket streaming is not yet available")
 		return
 	}
 	q, ok := parseRequestQuery(w, r)
@@ -214,7 +285,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	connCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	topics := parseWSTopics(q.Get("topics"))
-	sub, ch, subscribed := s.hub.subscribe(topics, cancel)
+	sub, ch, subscribed := s.hub.subscribeForPrincipal(topics, principal, cancel)
 	if !subscribed {
 		writeAPIError(w, http.StatusServiceUnavailable, "SERVER_SHUTTING_DOWN", "server shutting down")
 		return

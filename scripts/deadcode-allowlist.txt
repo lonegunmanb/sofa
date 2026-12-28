@@ -594,3 +594,6 @@ internal/worker/runner/worker_runner.go buildQCPrompt # QC prompt builder retain
 internal/worker/runner/sofa_worker_executor.go materializeTaskBundle # compatibility helper retained for plan-bundle tests; production calls materializePlanBundle with the scratch temp root
 nib/worker/worker.go TaskWorker.isDraining # drain-state accessor retained for worker tests and draining diagnostics
 nib/blob/namespace.go NamespaceKey # Stage 17 292a namespace blob key constructor shared with 292b worker
+nib/server/auth_principal.go wildcardAdminPrincipal # Stage 17 291b compatibility principal used by buildWorkersResponse and in-package tests
+nib/server/workers_filter.go buildWorkersResponse # Stage 17 291b compatibility wrapper retained for workers/auth tests; production calls buildWorkersResponseForPrincipal
+nib/server/ws.go WSHub.subscribe # Stage 17 291b compatibility wrapper retained for in-package WS tests; production calls subscribeForPrincipal

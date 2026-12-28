@@ -16,7 +16,7 @@ func (s *Server) withTaskTerminalEvents(prev gentask.TerminalNotifier) gentask.T
 }
 
 func (s *Server) publishTaskTerminal(receipt task.TerminalReceipt, owner model.OwnerRef) {
-	s.publishTaskEvent("task_terminal", map[string]any{
+	s.publishTaskEvent(owner.Namespace, "task_terminal", map[string]any{
 		"task_id":    receipt.TaskID,
 		"generation": receipt.Generation,
 		"status":     receipt.Status,

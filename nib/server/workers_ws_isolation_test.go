@@ -45,16 +45,10 @@ func TestSlice291bAdversarial(t *testing.T) {
 	t.Run("worker projection with nil principal", test291bProjectionWithoutPrincipal)
 	t.Run("websocket routing", test291bWSRouting)
 	t.Run("task event access", test291bEventAccess)
+	t.Run("exact owner namespace boundary", test291bExactOwnerBoundary)
 	t.Run("task event filtering before tail", test291bEventTail)
 	t.Run("task event buffer normalization", test291bBufferNamespace)
 	t.Run("worker assignment event namespace", test291bAssignmentNamespace)
-}
-
-// Keep the assertions type-checked while the production behavior is pending.
-func pending291b(t *testing.T, check func()) {
-	t.Helper()
-	t.Skip("pending implementation in next worker")
-	check()
 }
 
 func principal291b(id string, role AuthRole, ns string) AuthPrincipal {
@@ -137,11 +131,8 @@ func test291bTaints(t *testing.T) {
 					require.Equal(t, isoWorkerID, reg.updates[before].ProcessID)
 					return
 				}
-				// PENDING_IMPL: require both the admin role and a wildcard namespace.
-				pending291b(t, func() {
-					requireError291b(t, rec, http.StatusForbidden, "FORBIDDEN_ROLE")
-					require.Len(t, reg.updates, before, "denied request must not mutate the registry")
-				})
+				requireError291b(t, rec, http.StatusForbidden, "FORBIDDEN_ROLE")
+				require.Len(t, reg.updates, before, "denied request must not mutate the registry")
 			})
 		}
 	}
@@ -151,11 +142,8 @@ func test291bWorkersWithoutPrincipal(t *testing.T) {
 	reg := &registry291b{snapshot: snapshot291b()}
 	s := server291b(t, Config{Registry: reg})
 	rec := request291b(t, http.HandlerFunc(s.handleListWorkers), http.MethodGet, isoWorkerPath, "", nil)
-	// PENDING_IMPL: the handler must reject a missing principal even without middleware.
-	pending291b(t, func() {
-		requireError291b(t, rec, http.StatusUnauthorized, "UNAUTHORIZED")
-		require.Zero(t, reg.lists, "unauthenticated calls must not read the registry")
-	})
+	requireError291b(t, rec, http.StatusUnauthorized, "UNAUTHORIZED")
+	require.Zero(t, reg.lists, "unauthenticated calls must not read the registry")
 }
 
 func snapshot291b() *registry.ListProcessesResp {
@@ -225,31 +213,28 @@ func test291bWorkersProjection(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, "response: %s", rec.Body)
 			got := decode291b[client.WorkersResponse](t, rec)
 			w := requireLoad291b(t, got)
-			// PENDING_IMPL: redact only detail fields, including unowned rows.
-			pending291b(t, func() {
-				require.NotNil(t, w.ActiveLeases, "empty leases must be [] on the wire")
-				require.NotNil(t, got.PendingClaims, "empty claims must be [] on the wire")
-				require.Len(t, w.ActiveLeases, len(tc.keys))
-				require.Len(t, got.PendingClaims, len(tc.keys))
-				for i, key := range tc.keys {
-					require.Equal(t, "lease-"+key, w.ActiveLeases[i].LeaseKey)
-					require.Equal(t, "claim-"+key, got.PendingClaims[i].LeaseKey)
-					require.Equal(t, tc.namespaces[i], w.ActiveLeases[i].OwnerNamespace)
-					require.Equal(t, tc.namespaces[i], got.PendingClaims[i].OwnerNamespace)
-				}
-				if tc.drain {
-					require.NotNil(t, w.ReservedForDrain)
-					require.NotNil(t, got.ActiveDrain)
-					require.Equal(t, "claim-b", w.ReservedForDrain.LeaseKey)
-					require.Equal(t, "claim-b", got.ActiveDrain.LeaseKey)
-					require.Equal(t, isoOther, w.ReservedForDrain.OwnerNamespace)
-					require.Equal(t, isoOther, got.ActiveDrain.OwnerNamespace)
-				} else {
-					require.Nil(t, w.ReservedForDrain)
-					require.Nil(t, got.ActiveDrain)
-					require.NotContains(t, rec.Body.String(), "private-run")
-				}
-			})
+			require.NotNil(t, w.ActiveLeases, "empty leases must be [] on the wire")
+			require.NotNil(t, got.PendingClaims, "empty claims must be [] on the wire")
+			require.Len(t, w.ActiveLeases, len(tc.keys))
+			require.Len(t, got.PendingClaims, len(tc.keys))
+			for i, key := range tc.keys {
+				require.Equal(t, "lease-"+key, w.ActiveLeases[i].LeaseKey)
+				require.Equal(t, "claim-"+key, got.PendingClaims[i].LeaseKey)
+				require.Equal(t, tc.namespaces[i], w.ActiveLeases[i].OwnerNamespace)
+				require.Equal(t, tc.namespaces[i], got.PendingClaims[i].OwnerNamespace)
+			}
+			if tc.drain {
+				require.NotNil(t, w.ReservedForDrain)
+				require.NotNil(t, got.ActiveDrain)
+				require.Equal(t, "claim-b", w.ReservedForDrain.LeaseKey)
+				require.Equal(t, "claim-b", got.ActiveDrain.LeaseKey)
+				require.Equal(t, isoOther, w.ReservedForDrain.OwnerNamespace)
+				require.Equal(t, isoOther, got.ActiveDrain.OwnerNamespace)
+			} else {
+				require.Nil(t, w.ReservedForDrain)
+				require.Nil(t, got.ActiveDrain)
+				require.NotContains(t, rec.Body.String(), "private-run")
+			}
 		})
 	}
 }
@@ -280,24 +265,21 @@ func test291bUnownedDrainProjection(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, "response: %s", rec.Body)
 			got := decode291b[client.WorkersResponse](t, rec)
 			w := requireLoad291b(t, got)
-			// PENDING_IMPL: only wildcard readers may see either unowned drain projection.
-			pending291b(t, func() {
-				if p.ID != wildcard.ID {
-					require.Nil(t, w.ReservedForDrain)
-					require.Nil(t, got.ActiveDrain)
-					require.NotContains(t, rec.Body.String(), runID)
-					return
-				}
-				require.NotNil(t, w.ReservedForDrain)
-				require.NotNil(t, got.ActiveDrain)
-				require.Equal(t, leaseKey, w.ReservedForDrain.LeaseKey)
-				require.Equal(t, leaseKey, got.ActiveDrain.LeaseKey)
-				require.Equal(t, runID, w.ReservedForDrain.RunID)
-				require.Equal(t, runID, got.ActiveDrain.RunID)
-				require.Equal(t, isoWorkerID, got.ActiveDrain.TargetProcessID)
-				require.Empty(t, w.ReservedForDrain.OwnerNamespace)
-				require.Empty(t, got.ActiveDrain.OwnerNamespace)
-			})
+			if p.ID != wildcard.ID {
+				require.Nil(t, w.ReservedForDrain)
+				require.Nil(t, got.ActiveDrain)
+				require.NotContains(t, rec.Body.String(), runID)
+				return
+			}
+			require.NotNil(t, w.ReservedForDrain)
+			require.NotNil(t, got.ActiveDrain)
+			require.Equal(t, leaseKey, w.ReservedForDrain.LeaseKey)
+			require.Equal(t, leaseKey, got.ActiveDrain.LeaseKey)
+			require.Equal(t, runID, w.ReservedForDrain.RunID)
+			require.Equal(t, runID, got.ActiveDrain.RunID)
+			require.Equal(t, isoWorkerID, got.ActiveDrain.TargetProcessID)
+			require.Empty(t, w.ReservedForDrain.OwnerNamespace)
+			require.Empty(t, got.ActiveDrain.OwnerNamespace)
 		})
 	}
 }
@@ -308,16 +290,12 @@ func test291bProjectionWithoutPrincipal(t *testing.T) {
 	require.Len(t, requireLoad291b(t, full).ActiveLeases, 3)
 	require.Len(t, full.PendingClaims, 3)
 	require.NotNil(t, full.ActiveDrain)
-	// PENDING_IMPL: replace this compatibility call with
-	// buildWorkersResponseForPrincipal(snapshot, false, nil) when it exists.
-	got := buildWorkersResponse(snapshot, false)
-	pending291b(t, func() {
-		w := requireLoad291b(t, got)
-		require.Equal(t, []client.WorkerLeaseView{}, w.ActiveLeases)
-		require.Equal(t, []client.WorkerPendingClaimView{}, got.PendingClaims)
-		require.Nil(t, w.ReservedForDrain)
-		require.Nil(t, got.ActiveDrain)
-	})
+	got := buildWorkersResponseForPrincipal(snapshot, false, nil)
+	w := requireLoad291b(t, got)
+	require.Equal(t, []client.WorkerLeaseView{}, w.ActiveLeases)
+	require.Equal(t, []client.WorkerPendingClaimView{}, got.PendingClaims)
+	require.Nil(t, w.ReservedForDrain)
+	require.Nil(t, got.ActiveDrain)
 }
 
 type taskLookup291b struct {
@@ -332,7 +310,7 @@ func (s *taskLookup291b) GetTask(_ context.Context, req *task.GetTaskReq) (*task
 }
 
 func event291b(eventID, ns string) task.TaskEvent {
-	return task.TaskEvent{EventID: eventID, Namespace: ns, TaskID: isoTaskID, Generation: 7,
+	return task.TaskEvent{EventID: eventID, Namespace: ns, AuthNamespace: ns, TaskID: isoTaskID, Generation: 7,
 		Attempt: 1, LeaseID: "shared-lease", Type: "runtime.event", Payload: json.RawMessage(`{}`)}
 }
 
@@ -366,8 +344,10 @@ func test291bEventAccess(t *testing.T) {
 	}{
 		{name: "foreign owner overrides apparently local events", owner: isoOther, events: []string{isoHome}},
 		{name: "foreign event without task client", events: []string{isoOther}},
+		{name: "noncanonical event only without task client", events: []string{" \t" + isoHome + " \n"}, query: "&tail_lines=1"},
 		{name: "mixed namespaces before tail cutoff", events: []string{isoOther, isoHome}, query: "&tail_lines=1"},
 		{name: "blank event namespace without task client", events: []string{" \t", isoHome}, query: "&tail_lines=1"},
+		{name: "noncanonical persisted owner with canonical events", owner: " \t" + isoHome + " \n", events: []string{isoHome, isoHome}, query: "&tail_lines=1"},
 		{name: "no ownership evidence"},
 		{name: "nil principal", events: []string{isoHome}, unauthenticated: true},
 	} {
@@ -388,19 +368,80 @@ func test291bEventAccess(t *testing.T) {
 			} else {
 				rec = request291b(t, s.PublicHandler(), http.MethodGet, isoEventsPath+tc.query, p.Token, nil)
 			}
-			// PENDING_IMPL: determine ownership before returning a possibly truncated window.
-			pending291b(t, func() {
-				if tc.unauthenticated {
-					requireError291b(t, rec, http.StatusUnauthorized, "UNAUTHORIZED")
-				} else {
-					requireError291b(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
-				}
-				if tc.owner != "" {
-					require.Equal(t, []task.GetTaskReq{{TaskID: isoTaskID, Generation: 7}}, lookup.gets)
-				}
-			})
+			if tc.unauthenticated {
+				requireError291b(t, rec, http.StatusUnauthorized, "UNAUTHORIZED")
+			} else {
+				requireError291b(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+			}
+			if tc.owner != "" {
+				require.Equal(t, []task.GetTaskReq{{TaskID: isoTaskID, Generation: 7}}, lookup.gets)
+			}
 		})
 	}
+}
+
+func test291bExactOwnerBoundary(t *testing.T) {
+	const padded = " \t" + isoHome + " \n"
+	scoped := principal291b("boundary-scoped", RoleReadOnly, isoHome)
+	global := principal291b("boundary-wildcard", RoleReadOnly, "*")
+	s := server291b(t, Config{AuthPrincipals: []AuthPrincipal{scoped, global}})
+
+	require.NoError(t, s.EmitTaskEvent(t.Context(), event291b("canonical", isoHome)))
+	require.NoError(t, s.EmitTaskEvent(t.Context(), event291b("noncanonical", padded)))
+
+	// Buffer-only scoped reads must fail closed across the untruncated history,
+	// even when tail_lines would select only the newest row.
+	scopedRec := request291b(t, s.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", scoped.Token, nil)
+	requireError291b(t, scopedRec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+
+	globalRec := request291b(t, s.PublicHandler(), http.MethodGet, isoEventsPath, global.Token, nil)
+	require.Equal(t, http.StatusOK, globalRec.Code, "response: %s", globalRec.Body)
+	globalResp := decode291b[task.ListTaskEventsResp](t, globalRec)
+	require.Len(t, globalResp.Events, 2)
+	require.Equal(t, []string{isoHome, isoHome},
+		[]string{globalResp.Events[0].Namespace, globalResp.Events[1].Namespace})
+	require.Equal(t, []string{isoHome, padded},
+		[]string{globalResp.Events[0].AuthNamespace, globalResp.Events[1].AuthNamespace})
+
+	// A canonical-only history remains readable by the canonical scoped principal.
+	canonical := server291b(t, Config{AuthPrincipals: []AuthPrincipal{scoped, global}})
+	require.NoError(t, canonical.EmitTaskEvent(t.Context(), event291b("canonical-only", isoHome)))
+	canonicalRec := request291b(t, canonical.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", scoped.Token, nil)
+	require.Equal(t, http.StatusOK, canonicalRec.Code, "response: %s", canonicalRec.Body)
+	canonicalResp := decode291b[task.ListTaskEventsResp](t, canonicalRec)
+	require.Equal(t, []string{"canonical-only"}, eventIDs291b(canonicalResp.Events))
+	require.Equal(t, isoHome, canonicalResp.Events[0].Namespace)
+
+	// Worker transport retains exact provenance while the wire label stays normalized.
+	transport := server291b(t, Config{AuthPrincipals: []AuthPrincipal{scoped, global}})
+	raw, err := json.Marshal(task.TaskEvent{
+		EventID: "transport", TaskID: isoTaskID, Generation: 7, Attempt: 1, LeaseID: "shared-lease",
+		Namespace: isoHome, AuthNamespace: padded, Type: "runtime.event", Payload: json.RawMessage(`{}`),
+	})
+	require.NoError(t, err)
+	require.NoError(t, transport.handleTaskLogsPubSub(t.Context(), raw))
+	transportScoped := request291b(t, transport.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", scoped.Token, nil)
+	requireError291b(t, transportScoped, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+	transportGlobal := request291b(t, transport.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", global.Token, nil)
+	require.Equal(t, http.StatusOK, transportGlobal.Code, "response: %s", transportGlobal.Body)
+	transportResp := decode291b[task.ListTaskEventsResp](t, transportGlobal)
+	require.Equal(t, []string{"transport"}, eventIDs291b(transportResp.Events))
+	require.Equal(t, isoHome, transportResp.Events[0].Namespace)
+	require.Equal(t, padded, transportResp.Events[0].AuthNamespace)
+
+	// An over-the-wire event without separate provenance is ambiguous and must
+	// fail closed for scoped readers, even though its wire label is canonical.
+	legacy := server291b(t, Config{AuthPrincipals: []AuthPrincipal{scoped, global}})
+	legacyRaw := []byte(`{"event_id":"legacy-transport","task_id":"task-291b","generation":7,"attempt":1,"lease_id":"shared-lease","namespace":"tenant-a","type":"runtime.event","payload":{}}`)
+	require.NoError(t, legacy.handleTaskLogsPubSub(t.Context(), legacyRaw))
+	legacyScoped := request291b(t, legacy.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", scoped.Token, nil)
+	requireError291b(t, legacyScoped, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+	legacyGlobal := request291b(t, legacy.PublicHandler(), http.MethodGet, isoEventsPath+"&tail_lines=1", global.Token, nil)
+	require.Equal(t, http.StatusOK, legacyGlobal.Code, "response: %s", legacyGlobal.Body)
+	legacyResp := decode291b[task.ListTaskEventsResp](t, legacyGlobal)
+	require.Equal(t, []string{"legacy-transport"}, eventIDs291b(legacyResp.Events))
+	require.Equal(t, isoHome, legacyResp.Events[0].Namespace)
+	require.Empty(t, legacyResp.Events[0].AuthNamespace)
 }
 
 func test291bEventTail(t *testing.T) {
@@ -413,6 +454,7 @@ func test291bEventTail(t *testing.T) {
 		{"buffer proves ownership", false, true, []string{isoHome, isoHome}, 1},
 		{"foreign newest row must not erase local tail", true, true, []string{isoHome, isoHome, isoOther}, 1},
 		{"foreign rows do not count toward truncation", true, false, []string{isoHome, isoOther}, 0},
+		{"noncanonical rows do not count toward truncation", true, false, []string{isoHome, " \t" + isoHome + " \n"}, 0},
 		{"legacy unlabelled row with authoritative owner", true, false, []string{"", isoOther}, 0},
 		{"all rows filtered yields a non-nil slice", true, false, []string{isoOther}, -1},
 	} {
@@ -432,21 +474,18 @@ func test291bEventTail(t *testing.T) {
 			require.Equal(t, ids[len(ids)-1:], eventIDs291b(decode291b[task.ListTaskEventsResp](t, global).Events))
 			require.Empty(t, lookup.gets, "wildcard read retains the buffer-only path")
 			rec := request291b(t, s.PublicHandler(), http.MethodGet, path, p.Token, nil)
-			// PENDING_IMPL: filter the full history before applying tail_lines.
-			pending291b(t, func() {
-				require.Equal(t, http.StatusOK, rec.Code, "response: %s", rec.Body)
-				got := decode291b[task.ListTaskEventsResp](t, rec)
-				require.Equal(t, tc.truncated, got.Truncated)
-				require.NotNil(t, got.Events)
-				if tc.wantIndex < 0 {
-					require.Empty(t, got.Events)
-				} else {
-					require.Equal(t, []string{ids[tc.wantIndex]}, eventIDs291b(got.Events))
-				}
-				if tc.lookup {
-					require.Equal(t, []task.GetTaskReq{{TaskID: isoTaskID, Generation: 7}}, lookup.gets)
-				}
-			})
+			require.Equal(t, http.StatusOK, rec.Code, "response: %s", rec.Body)
+			got := decode291b[task.ListTaskEventsResp](t, rec)
+			require.Equal(t, tc.truncated, got.Truncated)
+			require.NotNil(t, got.Events)
+			if tc.wantIndex < 0 {
+				require.Empty(t, got.Events)
+			} else {
+				require.Equal(t, []string{ids[tc.wantIndex]}, eventIDs291b(got.Events))
+			}
+			if tc.lookup {
+				require.Equal(t, []task.GetTaskReq{{TaskID: isoTaskID, Generation: 7}}, lookup.gets)
+			}
 		})
 	}
 }
@@ -525,18 +564,15 @@ func test291bWSRouting(t *testing.T) {
 			if result.conn != nil {
 				got = readFrames291b(t, ctx, result.conn)
 			}
-			// PENDING_IMPL: scoped handshakes and routing by both namespace and exact topic.
-			pending291b(t, func() {
-				require.NoError(t, result.err)
-				require.NotNil(t, result.conn)
-				want := make([]wsFrame291b, 0)
-				for _, frame := range emitted {
-					if frame.audience&p.audience != 0 && (p.topic == "" || p.topic == frame.topic) {
-						want = append(want, wsFrame291b{topic: frame.topic, key: frame.key, namespace: frame.namespace})
-					}
+			require.NoError(t, result.err)
+			require.NotNil(t, result.conn)
+			want := make([]wsFrame291b, 0)
+			for _, frame := range emitted {
+				if frame.audience&p.audience != 0 && (p.topic == "" || p.topic == frame.topic) {
+					want = append(want, wsFrame291b{topic: frame.topic, key: frame.key, namespace: frame.namespace})
 				}
-				require.Equal(t, want, got)
-			})
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
@@ -544,18 +580,34 @@ func test291bWSRouting(t *testing.T) {
 func publishFrames291b(t *testing.T, s *Server) []wsFrame291b {
 	t.Helper()
 	const homeAudience = isoWSHome | isoWSWildcard
+	const canonicalTopic = "nib.test.canonical"
 	const paddedTopic = "nib.test.namespace"
 	padded := " \t" + isoHome + " \n"
 	d := Dispatcher{Hub: s.Hub()}
 	d.publishDispatched(trackedTask{taskID: isoTaskID, generation: 7},
 		&task.GetTaskResp{Spec: model.TaskSpec{Owner: model.OwnerRef{Namespace: padded}}},
 		&registry.ClaimSlotResp{ProcessID: isoWorkerID, LeaseID: "assigned-lease"}, "assigned-claim", 1)
+	d.publishDispatched(trackedTask{taskID: isoTaskID + "-canonical", generation: 7},
+		&task.GetTaskResp{Spec: model.TaskSpec{Owner: model.OwnerRef{Namespace: isoHome}}},
+		&registry.ClaimSlotResp{ProcessID: isoWorkerID, LeaseID: "assigned-lease-canonical"}, "assigned-claim-canonical", 1)
+	s.publishTaskEvent(padded, "padded-lifecycle", map[string]any{"owner": padded})
+	s.publishTaskEvent(isoHome, "canonical-lifecycle", map[string]any{"owner": isoHome})
 	s.Hub().Publish(WSEvent{Topic: paddedTopic, Type: "padded-namespace", Namespace: padded, Payload: json.RawMessage(`{}`)})
+	s.Hub().Publish(WSEvent{Topic: canonicalTopic, Type: "canonical-namespace", Namespace: isoHome, Payload: json.RawMessage(`{}`)})
 	require.NoError(t, s.EmitTaskEvent(t.Context(), event291b("from-worker", padded)))
+	require.NoError(t, s.EmitTaskEvent(t.Context(), event291b("from-worker-canonical", isoHome)))
+	legacyRaw := []byte(`{"event_id":"legacy-worker","task_id":"task-291b","generation":7,"attempt":1,"lease_id":"shared-lease","namespace":"tenant-a","type":"legacy.event","payload":{}}`)
+	require.NoError(t, s.handleTaskLogsPubSub(t.Context(), legacyRaw))
 	frames := []wsFrame291b{
+		{TopicTaskEvents, "task_dispatched", isoHome, isoWSWildcard},
 		{TopicTaskEvents, "task_dispatched", isoHome, homeAudience},
-		{paddedTopic, "padded-namespace", isoHome, homeAudience},
+		{TopicTaskEvents, "padded-lifecycle", isoHome, isoWSWildcard},
+		{TopicTaskEvents, "canonical-lifecycle", isoHome, homeAudience},
+		{paddedTopic, "padded-namespace", isoHome, isoWSWildcard},
+		{canonicalTopic, "canonical-namespace", isoHome, homeAudience},
+		{TopicTaskLogs, "runtime.event", isoHome, isoWSWildcard},
 		{TopicTaskLogs, "runtime.event", isoHome, homeAudience},
+		{TopicTaskLogs, "legacy.event", isoHome, isoWSWildcard},
 	}
 	for _, topic := range []string{TopicTaskEvents, TopicTaskLogs, registry.DefaultWorkerEventsTopic, "nib.future.events"} {
 		for _, tc := range []struct{ suffix, ns string }{{"missing", ""}, {"blank", " \t"}} {
@@ -633,13 +685,22 @@ func test291bBufferNamespace(t *testing.T) {
 			require.Equal(t, uint64(7), gen)
 			require.Len(t, listed, 1)
 			require.False(t, truncated)
-			// PENDING_IMPL: both returned and retained events carry normalized ownership.
-			pending291b(t, func() {
-				require.Equal(t, tc.want, got.Namespace)
-				require.Equal(t, tc.want, listed[0].Namespace)
-			})
+			require.Equal(t, tc.want, got.Namespace)
+			require.Equal(t, tc.want, listed[0].Namespace)
+			require.Equal(t, tc.input, got.AuthNamespace)
+			require.Equal(t, tc.input, listed[0].AuthNamespace)
 		})
 	}
+	t.Run("raw namespace fallback preserves exact identity", func(t *testing.T) {
+		const padded = " \t" + isoHome + " \n"
+		buffer := task.NewTaskEventBuffer(2, 2)
+		got, accepted := buffer.Append(task.TaskEvent{
+			EventID: "fallback", TaskID: isoTaskID, Generation: 7, Type: "runtime.event", Namespace: padded,
+		}, time.Unix(1, 0))
+		require.True(t, accepted)
+		require.Equal(t, padded, got.AuthNamespace)
+		require.Equal(t, isoHome, got.Namespace)
+	})
 }
 
 type assignmentRegistry291b struct{ worker.RegistryClient }
@@ -704,10 +765,8 @@ func test291bAssignmentNamespace(t *testing.T) {
 			t.Fatalf("worker did not emit %s: %v", kind, ctx.Err())
 		}
 	}
-	// PENDING_IMPL: taskEventForAssignment emits the trimmed owner before server buffering.
-	pending291b(t, func() {
-		for _, ev := range got {
-			require.Equal(t, isoHome, ev.Namespace, "event type %s", ev.Type)
-		}
-	})
+	for _, ev := range got {
+		require.Equal(t, isoHome, ev.Namespace, "event type %s", ev.Type)
+		require.Equal(t, start.Spec.Owner.Namespace, ev.AuthNamespace, "event type %s", ev.Type)
+	}
 }

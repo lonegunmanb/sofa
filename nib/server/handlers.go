@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +19,6 @@ import (
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
-	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
 
@@ -87,7 +85,7 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.publishTaskEvent("task_submitted", map[string]any{
+	s.publishTaskEvent(req.Spec.Owner.Namespace, "task_submitted", map[string]any{
 		"task_id":    resp.TaskID,
 		"generation": resp.Generation,
 		"status":     resp.Status,
@@ -192,7 +190,7 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.wakeDispatcher()
-	s.publishTaskEvent("task_paused", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
+	s.publishTaskEvent(taskNamespace(snap), "task_paused", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -314,7 +312,7 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		// The original fenced request already committed with this control
 		// version. Repair/confirm durable dispatch registration when it is
 		// still queued, but never replay an attempt that already advanced.
-		s.completeResumeAcceptance(w, r, &req, snap.Status)
+		s.completeResumeAcceptance(w, r, &req, snap.Status, snap.Spec.Owner.Namespace)
 		return
 	}
 	if req.ControlVersion <= snap.ControlVersion {
@@ -338,7 +336,7 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Dispatcher.ClearEvacuationIntent(r.Context(), req.TaskID)
 	}
 	s.recordResumeCommit(&req)
-	s.completeResumeAcceptance(w, r, &req, resp.Status)
+	s.completeResumeAcceptance(w, r, &req, resp.Status, snap.Spec.Owner.Namespace)
 }
 
 func (s *Server) completeResumeAcceptance(
@@ -346,6 +344,7 @@ func (s *Server) completeResumeAcceptance(
 	r *http.Request,
 	req *task.ResumeTaskReq,
 	status model.TaskStatus,
+	namespace string,
 ) {
 	if status == model.TaskStatusQueued || status == model.TaskStatusClaiming {
 		if s.cfg.Dispatcher != nil {
@@ -354,7 +353,7 @@ func (s *Server) completeResumeAcceptance(
 				return
 			}
 		}
-		s.publishTaskEvent("task_resumed", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": status})
+		s.publishTaskEvent(namespace, "task_resumed", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": status})
 	}
 	writeJSON(w, http.StatusOK, &task.ResumeTaskResp{Accepted: true, Status: status})
 }
@@ -402,7 +401,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	}
 	s.forwardWorkerAbortTarget(r.Context(), abortAppID, abortReq)
 	s.wakeDispatcher()
-	s.publishTaskEvent("task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
+	s.publishTaskEvent(taskNamespace(snap), "task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -695,6 +694,11 @@ func (s *Server) fetchTaskSnapshot(w http.ResponseWriter, ctx context.Context, t
 const clientTaskStatusDecisionAnswered = "DECISION_ANSWERED"
 
 func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return
+	}
 	if _, ok := parseRequestQuery(w, r); !ok {
 		return
 	}
@@ -711,169 +715,7 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadGateway, "REGISTRY_SERVICE_ERROR", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, buildWorkersResponse(resp, includeDead))
-}
-
-func buildWorkersResponse(resp *registry.ListProcessesResp, includeDead bool) client.WorkersResponse {
-	out := client.WorkersResponse{
-		Workers:       make([]client.WorkerView, 0),
-		PendingClaims: make([]client.WorkerPendingClaimView, 0),
-	}
-	if resp == nil {
-		return out
-	}
-	leasesByProcess := groupWorkerLeases(resp.Leases)
-	if resp.ActiveDrain != nil {
-		out.ActiveDrain = workerActiveDrainView(resp.ActiveDrain)
-	}
-	for _, proc := range resp.Processes {
-		if !includeDead && proc.Status == registry.StatusDead {
-			continue
-		}
-		leases := sortedWorkerLeases(leasesByProcess[proc.ProcessID])
-		out.Workers = append(out.Workers, buildWorkerView(proc, leases, resp.ActiveDrain))
-	}
-	sort.SliceStable(out.Workers, func(i, j int) bool {
-		return out.Workers[i].ProcessID < out.Workers[j].ProcessID
-	})
-	out.PendingQueueDepth = len(resp.PendingQueue)
-	for i := range resp.PendingQueue {
-		out.PendingClaims = append(out.PendingClaims, workerPendingClaimView(&resp.PendingQueue[i]))
-	}
-	return out
-}
-
-func buildWorkerView(
-	proc registry.ProcessRecord,
-	leases []registry.SlotLease,
-	drain *registry.DrainReservation,
-) client.WorkerView {
-	view := workerViewFromRecord(proc)
-	view.ActiveLeases = make([]client.WorkerLeaseView, 0, len(leases))
-	for _, lease := range leases {
-		view.UsedMilliCPU += lease.MilliCPU
-		view.UsedMemoryBytes += lease.MemoryBytes
-		view.ActiveLeases = append(view.ActiveLeases, workerLeaseView(lease))
-	}
-	if drain != nil && drain.TargetProcessID == proc.ProcessID {
-		view.ReservedForDrain = workerReservedForDrain(drain)
-	}
-	return view
-}
-
-func groupWorkerLeases(leases []registry.SlotLease) map[string][]registry.SlotLease {
-	grouped := make(map[string][]registry.SlotLease, len(leases))
-	for _, lease := range leases {
-		grouped[lease.ProcessID] = append(grouped[lease.ProcessID], lease)
-	}
-	return grouped
-}
-
-func sortedWorkerLeases(leases []registry.SlotLease) []registry.SlotLease {
-	sort.SliceStable(leases, func(i, j int) bool {
-		if leases[i].AcquiredAt.Equal(leases[j].AcquiredAt) {
-			return leases[i].LeaseKey < leases[j].LeaseKey
-		}
-		return leases[i].AcquiredAt.Before(leases[j].AcquiredAt)
-	})
-	return leases
-}
-
-func workerLeaseView(lease registry.SlotLease) client.WorkerLeaseView {
-	return client.WorkerLeaseView{
-		LeaseKey:    lease.LeaseKey,
-		RunID:       lease.RunID,
-		NodeAddr:    lease.NodeAddr,
-		MilliCPU:    lease.MilliCPU,
-		MemoryBytes: lease.MemoryBytes,
-		DeviceIDs:   append([]string(nil), lease.DeviceIDs...),
-	}
-}
-
-func workerReservedForDrain(drain *registry.DrainReservation) *client.WorkerReservedForDrain {
-	if drain == nil {
-		return nil
-	}
-	return &client.WorkerReservedForDrain{
-		LeaseKey:          drain.LeaseKey,
-		RunID:             drain.RunID,
-		NodeAddr:          drain.NodeAddr,
-		MilliCPU:          drain.MilliCPU,
-		MemoryBytes:       drain.MemoryBytes,
-		RequestedGPUCount: requestedWorkerDeviceCount(drain.RequestedDevices),
-	}
-}
-
-func workerActiveDrainView(drain *registry.DrainReservation) *client.WorkerActiveDrainView {
-	if drain == nil {
-		return nil
-	}
-	return &client.WorkerActiveDrainView{
-		LeaseKey:          drain.LeaseKey,
-		RunID:             drain.RunID,
-		NodeAddr:          drain.NodeAddr,
-		TargetProcessID:   drain.TargetProcessID,
-		MilliCPU:          drain.MilliCPU,
-		MemoryBytes:       drain.MemoryBytes,
-		RequestedGPUCount: requestedWorkerDeviceCount(drain.RequestedDevices),
-		ReservedAt:        drain.ReservedAt,
-	}
-}
-
-func workerPendingClaimView(claim *registry.PendingClaim) client.WorkerPendingClaimView {
-	return client.WorkerPendingClaimView{
-		LeaseKey:           claim.LeaseKey,
-		RunID:              claim.RunID,
-		NodeAddr:           claim.NodeAddr,
-		MilliCPU:           claim.MilliCPU,
-		MemoryBytes:        claim.MemoryBytes,
-		RequestedGPUCount:  requestedWorkerDeviceCount(claim.RequestedDevices),
-		RequiredArch:       claim.RequiredArch,
-		RequireHostSandbox: claim.RequireHostSandbox,
-		RequestedAt:        claim.RequestedAt,
-		Attempts:           claim.Attempts,
-		LastRejections: client.WorkerPlacementRejections{
-			UnhealthyOrDead: claim.LastRejections.UnhealthyOrDead,
-			HostDisabled:    claim.LastRejections.HostDisabled,
-			Constraint:      claim.LastRejections.Constraint,
-			CPUMemory:       claim.LastRejections.CPUMemory,
-			Device:          claim.LastRejections.Device,
-			ActiveDrain:     claim.LastRejections.ActiveDrain,
-			Tainted:         claim.LastRejections.Tainted,
-		},
-	}
-}
-
-func requestedWorkerDeviceCount(devices []sched.RequestedDevice) int {
-	total := 0
-	for _, device := range devices {
-		if device.Count > 0 {
-			total += device.Count
-		}
-	}
-	return total
-}
-
-func workerViewFromRecord(proc registry.ProcessRecord) client.WorkerView {
-	return client.WorkerView{
-		ProcessID:              proc.ProcessID,
-		AppID:                  proc.AppID,
-		Status:                 string(proc.Status),
-		ActiveSlots:            proc.ActiveSlots,
-		MaxConcurrency:         proc.MaxConcurrency,
-		Arch:                   proc.Arch,
-		TotalMilliCPU:          proc.TotalMilliCPU,
-		AllocatableMilliCPU:    proc.AllocatableMilliCPU,
-		TotalMemoryBytes:       proc.TotalMemoryBytes,
-		AllocatableMemoryBytes: proc.AllocatableMemoryBytes,
-		Attributes:             cloneStringMap(proc.Attributes),
-		Devices:                append([]sched.NodeDeviceGroup(nil), proc.Devices...),
-		AllowHostSandbox:       proc.AllowHostSandbox,
-		SupportedExecutors:     append([]string(nil), proc.SupportedExecutors...),
-		Taints:                 append([]string(nil), proc.Taints...),
-		RegisteredAt:           proc.RegisteredAt,
-		LastHeartbeatAt:        proc.LastHeartbeatAt,
-	}
+	writeJSON(w, http.StatusOK, buildWorkersResponseForPrincipal(resp, includeDead, principal))
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
@@ -888,6 +730,9 @@ func cloneStringMap(in map[string]string) map[string]string {
 }
 
 func (s *Server) handleUpdateWorkerTaints(w http.ResponseWriter, r *http.Request) {
+	if !requireClusterAdmin(w, r) {
+		return
+	}
 	if !s.requireRegistryClient(w) {
 		return
 	}
@@ -1107,7 +952,7 @@ func (s *Server) createDecisionOwned(
 	if err := store.Save(r.Context(), decision); err != nil {
 		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 	}
-	s.publishTaskEvent("decision_created", map[string]any{
+	s.publishTaskEvent(decision.OwnerRef.Namespace, "decision_created", map[string]any{
 		"decision_id": decision.ID,
 		"owner_ref":   decision.OwnerRef,
 		"task_id":     decision.TaskID,
@@ -1285,7 +1130,7 @@ func (s *Server) answerDecisionOwned(
 	if err != nil {
 		return *decisionFailure(http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 	}
-	s.publishTaskEvent("decision_answered", map[string]any{
+	s.publishTaskEvent(saved.OwnerRef.Namespace, "decision_answered", map[string]any{
 		"decision_id": decisionID,
 		"owner_ref":   saved.OwnerRef,
 		"task_id":     saved.TaskID,
@@ -1477,7 +1322,14 @@ func (s *Server) answeredAt(value time.Time) time.Time {
 	return value.UTC()
 }
 
-func (s *Server) publishTaskEvent(eventType string, payload any) {
+func taskNamespace(snap *task.GetTaskResp) string {
+	if snap == nil {
+		return ""
+	}
+	return snap.Spec.Owner.Namespace
+}
+
+func (s *Server) publishTaskEvent(namespace, eventType string, payload any) {
 	if s.hub == nil {
 		return
 	}
@@ -1485,12 +1337,13 @@ func (s *Server) publishTaskEvent(eventType string, payload any) {
 	if err != nil {
 		return
 	}
-	s.hub.Publish(WSEvent{
+	s.hub.publishTenant(WSEvent{
+		Namespace: namespace,
 		Topic:     TopicTaskEvents,
 		Type:      eventType,
 		Timestamp: s.now(),
 		Payload:   raw,
-	})
+	}, namespace)
 }
 
 func decodeJSONStream(body io.Reader, dst any) (trailing bool, err error) {

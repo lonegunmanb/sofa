@@ -694,8 +694,6 @@ func TestAuthPrincipalWebSocketHandshakeFailsClosed(t *testing.T) {
 	}{
 		{"missing token", "", server.WebSocketSubprotocol, "UNAUTHORIZED", http.StatusUnauthorized},
 		{"invalid token", "unregistered-fixture", server.WebSocketSubprotocol, "UNAUTHORIZED", http.StatusUnauthorized},
-		{"scoped bearer token", principalToken, server.WebSocketSubprotocol, "FORBIDDEN_NAMESPACE", http.StatusForbidden},
-		{"scoped subprotocol token", "", server.WebSocketSubprotocol + ", " + server.WebSocketBearerPrefix + base64.RawURLEncoding.EncodeToString([]byte(principalToken)), "FORBIDDEN_NAMESPACE", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			headers := map[string]string{
@@ -707,6 +705,41 @@ func TestAuthPrincipalWebSocketHandshakeFailsClosed(t *testing.T) {
 			requirePrincipalResponseRedacted(t, rec)
 			requirePrincipalError(t, rec, tc.status, tc.code)
 			require.Empty(t, rec.Header().Get("Sec-WebSocket-Protocol"))
+		})
+	}
+}
+
+func TestAuthPrincipalWebSocketScopedUpgrades(t *testing.T) {
+	srv := newTestServer(t, server.Config{DevMode: true, AuthPrincipals: []server.AuthPrincipal{principalFixture(server.RoleController, principalHome)}})
+	loopback := httptest.NewServer(srv.PublicHandler())
+	defer loopback.Close()
+	bearerProtocol := server.WebSocketBearerPrefix + base64.RawURLEncoding.EncodeToString([]byte(principalToken))
+	for _, tc := range []struct {
+		name string
+		opts websocket.DialOptions
+	}{
+		{"authorization header", websocket.DialOptions{
+			HTTPHeader:   http.Header{"Authorization": {"Bearer " + principalToken}},
+			Subprotocols: []string{server.WebSocketSubprotocol},
+		}},
+		{"bearer subprotocol", websocket.DialOptions{Subprotocols: []string{bearerProtocol, server.WebSocketSubprotocol}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, resp, err := websocket.Dial(ctx, wsEndpoint(loopback), &tc.opts)
+			if conn != nil {
+				defer func() { _ = conn.CloseNow() }()
+			}
+			if err != nil {
+				require.False(t, strings.Contains(err.Error(), bearerProtocol) || strings.Contains(err.Error(), principalToken), "upgrade error exposed a token")
+			} else {
+				require.NotNil(t, resp)
+			}
+			require.NoError(t, err)
+			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+			require.Equal(t, []string{server.WebSocketSubprotocol}, resp.Header.Values("Sec-WebSocket-Protocol"))
+			require.Equal(t, server.WebSocketSubprotocol, conn.Subprotocol())
 		})
 	}
 }

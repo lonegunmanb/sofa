@@ -107,18 +107,20 @@ func taskEventForAssignment(
 		createdAt = w.opts.Clock()
 	}
 	return task.TaskEvent{
-		TaskID:     assign.TaskID,
-		Generation: assign.Generation,
-		Attempt:    assign.Attempt,
-		LeaseID:    assign.LeaseID,
-		ProcessID:  w.ProcessID(),
-		AppID:      w.appID,
-		RunID:      runID,
-		NodeAddr:   nodeAddr,
-		Epoch:      epoch,
-		Type:       eventType,
-		Payload:    append(json.RawMessage(nil), payload...),
-		CreatedAt:  createdAt.UTC(),
+		Namespace:     strings.TrimSpace(assign.Spec.Owner.Namespace),
+		AuthNamespace: assign.Spec.Owner.Namespace,
+		TaskID:        assign.TaskID,
+		Generation:    assign.Generation,
+		Attempt:       assign.Attempt,
+		LeaseID:       assign.LeaseID,
+		ProcessID:     w.ProcessID(),
+		AppID:         w.appID,
+		RunID:         runID,
+		NodeAddr:      nodeAddr,
+		Epoch:         epoch,
+		Type:          eventType,
+		Payload:       append(json.RawMessage(nil), payload...),
+		CreatedAt:     createdAt.UTC(),
 	}
 }
 

@@ -29,7 +29,8 @@ func (s *Server) EmitTaskEvent(_ context.Context, event task.TaskEvent) error {
 		return fmt.Errorf("nib server: encode task event: %w", err)
 	}
 	if s.hub != nil {
-		s.hub.Publish(WSEvent{
+		s.hub.publishTenant(WSEvent{
+			Namespace: stored.Namespace,
 			Topic:     TopicTaskLogs,
 			Type:      stored.Type,
 			RunID:     stored.RunID,
@@ -37,7 +38,7 @@ func (s *Server) EmitTaskEvent(_ context.Context, event task.TaskEvent) error {
 			Epoch:     stored.Epoch,
 			Timestamp: stored.CreatedAt,
 			Payload:   raw,
-		})
+		}, stored.AuthNamespace)
 	}
 	return nil
 }
@@ -85,8 +86,102 @@ func (s *Server) handleListTaskEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		tailLines = parsed
 	}
-	resp, _ := s.ListTaskEvents(taskID, generation, tailLines)
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return
+	}
+	if principal.IsWildcard() {
+		resp, _ := s.ListTaskEvents(taskID, generation, tailLines)
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp, ok := s.scopedTaskEventsResponse(w, r, taskID, generation, tailLines, principal)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) scopedTaskEventsResponse(
+	w http.ResponseWriter,
+	r *http.Request,
+	taskID string,
+	generation uint64,
+	tailLines int,
+	principal *AuthPrincipal,
+) (task.ListTaskEventsResp, bool) {
+	all := s.listAllTaskEvents(taskID, generation)
+	if s.cfg.Tasks == nil {
+		if !allTaskEventsAllowed(all.Events, principal) {
+			writeAPIError(w, http.StatusForbidden, "FORBIDDEN_NAMESPACE", "principal cannot access task events in the requested namespace")
+			return task.ListTaskEventsResp{}, false
+		}
+		return trimTaskEventWindow(all, tailLines), true
+	}
+	snap, err := s.cfg.Tasks.GetTask(r.Context(), &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return task.ListTaskEventsResp{}, false
+	}
+	if snap == nil || !snap.Found {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return task.ListTaskEventsResp{}, false
+	}
+	if !principal.AllowsNamespace(snap.Spec.Owner.Namespace) {
+		writeAPIError(w, http.StatusForbidden, "FORBIDDEN_NAMESPACE", "principal cannot access task events in the requested namespace")
+		return task.ListTaskEventsResp{}, false
+	}
+	all.Events = filterScopedTaskEvents(all.Events, principal)
+	return trimTaskEventWindow(all, tailLines), true
+}
+
+func (s *Server) listAllTaskEvents(taskID string, generation uint64) task.ListTaskEventsResp {
+	all, _ := s.ListTaskEvents(taskID, generation, 0)
+	if all.Events == nil {
+		all.Events = []task.TaskEvent{}
+	}
+	return all
+}
+
+func allTaskEventsAllowed(events []task.TaskEvent, principal *AuthPrincipal) bool {
+	if len(events) == 0 {
+		return false
+	}
+	for _, ev := range events {
+		ns := ev.AuthNamespace
+		if strings.TrimSpace(ns) == "" || !principal.AllowsNamespace(ns) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterScopedTaskEvents(events []task.TaskEvent, principal *AuthPrincipal) []task.TaskEvent {
+	filtered := make([]task.TaskEvent, 0, len(events))
+	for _, ev := range events {
+		ns := ev.AuthNamespace
+		if strings.TrimSpace(ns) != "" && !principal.AllowsNamespace(ns) {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	return filtered
+}
+
+func trimTaskEventWindow(resp task.ListTaskEventsResp, tailLines int) task.ListTaskEventsResp {
+	events := resp.Events
+	if events == nil {
+		events = []task.TaskEvent{}
+	}
+	truncated := false
+	if tailLines > 0 && len(events) > tailLines {
+		events = events[len(events)-tailLines:]
+		truncated = true
+	}
+	resp.Events = events
+	resp.Truncated = truncated
+	return resp
 }
 
 func (s *Server) taskEventLog() *task.TaskEventBuffer {
@@ -99,9 +194,26 @@ func (s *Server) taskEventLog() *task.TaskEventBuffer {
 }
 
 func (s *Server) handleTaskLogsPubSub(ctx context.Context, raw []byte) error {
-	var event task.TaskEvent
-	if err := json.Unmarshal(raw, &event); err != nil {
+	event, err := decodeTaskLogsPubSubEvent(raw)
+	if err != nil {
 		return fmt.Errorf("nib server: decode task event on %q: %w", TopicTaskLogs, err)
 	}
 	return s.EmitTaskEvent(ctx, event)
+}
+
+func decodeTaskLogsPubSubEvent(raw []byte) (task.TaskEvent, error) {
+	var wire struct {
+		*task.TaskEvent
+		AuthNamespace *string `json:"auth_namespace"`
+	}
+	event := &task.TaskEvent{}
+	wire.TaskEvent = event
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return task.TaskEvent{}, err
+	}
+	if wire.AuthNamespace == nil {
+		return event.WithAmbiguousAuthorizationProvenance(), nil
+	}
+	event.AuthNamespace = *wire.AuthNamespace
+	return *event, nil
 }

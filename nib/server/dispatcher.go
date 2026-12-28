@@ -1599,13 +1599,19 @@ func (d *Dispatcher) publishDispatched(
 	if err != nil {
 		return
 	}
-	d.Hub.Publish(WSEvent{
+	namespace, runID := "", ""
+	if taskResp != nil {
+		namespace = taskResp.Spec.Owner.Namespace
+		runID = taskResp.Spec.Owner.ID
+	}
+	d.Hub.publishTenant(WSEvent{
+		Namespace: namespace,
 		Topic:     TopicTaskEvents,
 		Type:      "task_dispatched",
-		RunID:     taskResp.Spec.Owner.ID,
+		RunID:     runID,
 		Timestamp: d.clock(),
 		Payload:   payload,
-	})
+	}, namespace)
 }
 
 func (d *Dispatcher) dueSnapshot(taskID string) (trackedTask, bool) {
