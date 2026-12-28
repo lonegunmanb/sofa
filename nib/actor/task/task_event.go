@@ -18,19 +18,31 @@ const (
 
 // TaskEvent is one fenced work-plane event emitted by a nib worker for a specific task assignment.
 type TaskEvent struct {
-	EventID    string          `json:"event_id,omitempty"`
-	TaskID     string          `json:"task_id"`
-	Generation uint64          `json:"generation"`
-	Attempt    uint64          `json:"attempt,omitempty"`
-	LeaseID    string          `json:"lease_id,omitempty"`
-	ProcessID  string          `json:"process_id,omitempty"`
-	AppID      string          `json:"app_id,omitempty"`
-	RunID      string          `json:"run_id,omitempty"`
-	NodeAddr   string          `json:"node_addr,omitempty"`
-	Epoch      uint64          `json:"epoch,omitempty"`
-	Type       string          `json:"type"`
-	Payload    json.RawMessage `json:"payload,omitempty"`
-	CreatedAt  time.Time       `json:"created_at"`
+	Namespace     string          `json:"namespace,omitempty"`
+	AuthNamespace string          `json:"auth_namespace,omitempty"`
+	EventID       string          `json:"event_id,omitempty"`
+	TaskID        string          `json:"task_id"`
+	Generation    uint64          `json:"generation"`
+	Attempt       uint64          `json:"attempt,omitempty"`
+	LeaseID       string          `json:"lease_id,omitempty"`
+	ProcessID     string          `json:"process_id,omitempty"`
+	AppID         string          `json:"app_id,omitempty"`
+	RunID         string          `json:"run_id,omitempty"`
+	NodeAddr      string          `json:"node_addr,omitempty"`
+	Epoch         uint64          `json:"epoch,omitempty"`
+	Type          string          `json:"type"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+
+	authProvenanceAmbiguous bool
+}
+
+// WithAmbiguousAuthorizationProvenance marks ev as lacking the exact stored
+// owner namespace so scoped authorization fails closed while wire labels stay
+// normalized.
+func (e TaskEvent) WithAmbiguousAuthorizationProvenance() TaskEvent {
+	e.authProvenanceAmbiguous = true
+	return e
 }
 
 // ListTaskEventsResp is the REST projection of one task's retained event history.
@@ -79,8 +91,15 @@ func (b *TaskEventBuffer) Append(ev TaskEvent, now time.Time) (TaskEvent, bool) 
 	if b == nil {
 		return TaskEvent{}, false
 	}
+	if ev.authProvenanceAmbiguous {
+		ev.AuthNamespace = ""
+	} else if ev.AuthNamespace == "" {
+		ev.AuthNamespace = ev.Namespace
+	}
+	ev.authProvenanceAmbiguous = false
 	ev.TaskID = strings.TrimSpace(ev.TaskID)
 	ev.Type = strings.TrimSpace(ev.Type)
+	ev.Namespace = strings.TrimSpace(ev.Namespace)
 	if ev.TaskID == "" || ev.Type == "" {
 		return TaskEvent{}, false
 	}

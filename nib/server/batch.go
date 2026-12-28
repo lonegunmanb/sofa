@@ -469,7 +469,7 @@ func (s *Server) submitDependentTask(w http.ResponseWriter, r *http.Request, req
 		writeDependencyProbeError(w, err)
 		return
 	}
-	s.publishTaskEvent("task_submitted", map[string]any{
+	s.publishTaskEvent(namespace, "task_submitted", map[string]any{
 		"task_id":    resp.TaskID,
 		"generation": resp.Generation,
 		"status":     resp.Status,

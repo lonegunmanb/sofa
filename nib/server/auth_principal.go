@@ -409,6 +409,29 @@ func (s *Server) requireGlobalAdmin(w http.ResponseWriter, r *http.Request) bool
 	return true
 }
 
+// requireClusterAdmin restricts shared-cluster mutations to wildcard admins.
+// A missing principal gets 401; every other caller gets 403 FORBIDDEN_ROLE.
+func requireClusterAdmin(w http.ResponseWriter, r *http.Request) bool {
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
+		return false
+	}
+	if !principal.IsAdmin() || !principal.IsWildcard() {
+		writeAPIError(w, http.StatusForbidden, "FORBIDDEN_ROLE", "cluster admin role required")
+		return false
+	}
+	return true
+}
+
+func wildcardAdminPrincipal() *AuthPrincipal {
+	return &AuthPrincipal{
+		ID:         legacyAPITokenID,
+		Role:       RoleAdmin,
+		Namespaces: []string{wildcardNamespace},
+	}
+}
+
 const decisionIDGuardStripes = 64
 
 // decisionIDGuard serializes decision ownership check-and-write operations per

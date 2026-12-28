@@ -879,7 +879,7 @@ func (s *Server) applyNamespacePendingActionsLocked(
 	statuses := make(map[string]model.TaskStatus)
 	var errs []error
 	for _, pending := range s.pendingActionsForNamespace(namespace, depgate.ActionKindFail) {
-		status, applied, err := s.applyGateAction(ctx, deps, pending.action)
+		status, applied, err := s.applyGateAction(ctx, deps, namespace, pending.action)
 		if applied {
 			s.removePendingGateAction(pending.key())
 		}
@@ -898,7 +898,7 @@ func (s *Server) applyNamespacePendingActionsLocked(
 		if blocked {
 			continue
 		}
-		status, applied, err := s.applyGateAction(ctx, deps, pending.action)
+		status, applied, err := s.applyGateAction(ctx, deps, namespace, pending.action)
 		if applied {
 			s.removePendingGateAction(pending.key())
 		}
@@ -968,11 +968,12 @@ func (s *Server) releaseBlockedByPendingFail(
 func (s *Server) applyGateAction(
 	ctx context.Context,
 	deps TaskDepsClient,
+	namespace string,
 	action depgate.GateAction,
 ) (model.TaskStatus, bool, error) {
 	switch action.Kind {
 	case depgate.ActionKindRelease:
-		return s.applyReleaseAction(ctx, deps, action)
+		return s.applyReleaseAction(ctx, deps, namespace, action)
 	case depgate.ActionKindFail:
 		return s.applyFailAction(ctx, deps, action)
 	default:
@@ -983,6 +984,7 @@ func (s *Server) applyGateAction(
 func (s *Server) applyReleaseAction(
 	ctx context.Context,
 	deps TaskDepsClient,
+	namespace string,
 	action depgate.GateAction,
 ) (model.TaskStatus, bool, error) {
 	resp, err := deps.DependenciesSatisfied(ctx, &task.DependenciesSatisfiedReq{
@@ -1007,7 +1009,7 @@ func (s *Server) applyReleaseAction(
 		status = model.TaskStatusQueued
 	}
 	if !resp.AlreadyReleased {
-		s.queueReleasedTask(ctx, action)
+		s.queueReleasedTask(ctx, namespace, action)
 	} else {
 		s.ensureReleasedTaskTracked(ctx, action, status)
 	}
@@ -1047,14 +1049,14 @@ func (s *Server) applyFailAction(
 	return model.TaskStatusCanceled, true, nil
 }
 
-func (s *Server) queueReleasedTask(ctx context.Context, action depgate.GateAction) {
+func (s *Server) queueReleasedTask(ctx context.Context, namespace string, action depgate.GateAction) {
 	if s.cfg.Dispatcher != nil {
 		if err := s.cfg.Dispatcher.EnsureQueuedDurable(ctx, action.DownstreamTaskID, action.Generation); err != nil {
 			s.cfg.Dispatcher.TrackTask(action.DownstreamTaskID, action.Generation)
 			s.cfg.Dispatcher.Wake()
 		}
 	}
-	s.publishTaskEvent("task_released", map[string]any{
+	s.publishTaskEvent(namespace, "task_released", map[string]any{
 		"task_id":    action.DownstreamTaskID,
 		"generation": action.Generation,
 		"status":     model.TaskStatusQueued,

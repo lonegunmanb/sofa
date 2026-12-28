@@ -69,16 +69,18 @@ type WorkerView struct {
 
 // WorkerLeaseView is the read-only allocation projection attached to one worker.
 type WorkerLeaseView struct {
-	LeaseKey    string   `json:"lease_key"`
-	RunID       string   `json:"run_id,omitempty"`
-	NodeAddr    string   `json:"node_addr,omitempty"`
-	MilliCPU    int64    `json:"milli_cpu"`
-	MemoryBytes uint64   `json:"memory_bytes"`
-	DeviceIDs   []string `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	OwnerNamespace string   `json:"owner_namespace,omitempty"`
+	LeaseKey       string   `json:"lease_key"`
+	RunID          string   `json:"run_id,omitempty"`
+	NodeAddr       string   `json:"node_addr,omitempty"`
+	MilliCPU       int64    `json:"milli_cpu"`
+	MemoryBytes    uint64   `json:"memory_bytes"`
+	DeviceIDs      []string `json:"device_ids,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
 // WorkerReservedForDrain is the queue-#1 reservation shadowing a target worker.
 type WorkerReservedForDrain struct {
+	OwnerNamespace    string `json:"owner_namespace,omitempty"`
 	LeaseKey          string `json:"lease_key"`
 	RunID             string `json:"run_id,omitempty"`
 	NodeAddr          string `json:"node_addr,omitempty"`
@@ -100,6 +102,7 @@ type WorkerPlacementRejections struct {
 
 // WorkerPendingClaimView is one queued claim projected by the registry snapshot.
 type WorkerPendingClaimView struct {
+	OwnerNamespace     string                    `json:"owner_namespace,omitempty"`
 	LeaseKey           string                    `json:"lease_key"`
 	RunID              string                    `json:"run_id,omitempty"`
 	NodeAddr           string                    `json:"node_addr,omitempty"`
@@ -115,6 +118,7 @@ type WorkerPendingClaimView struct {
 
 // WorkerActiveDrainView is the queue-#1 reservation currently shadowing capacity.
 type WorkerActiveDrainView struct {
+	OwnerNamespace    string    `json:"owner_namespace,omitempty"`
 	LeaseKey          string    `json:"lease_key"`
 	RunID             string    `json:"run_id,omitempty"`
 	NodeAddr          string    `json:"node_addr,omitempty"`
@@ -288,6 +292,7 @@ type EventPage struct {
 
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.
 type WSEvent struct {
+	Namespace string          `json:"namespace,omitempty"`
 	Topic     string          `json:"topic"`
 	Type      string          `json:"type,omitempty"`
 	RunID     string          `json:"run_id,omitempty"`
