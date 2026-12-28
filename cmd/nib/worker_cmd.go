@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	checkpointfailover "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -39,51 +42,62 @@ const (
 	envWorkerExecutorPlugins         = "SOFA_WORKER_EXECUTOR_PLUGINS"
 	envWorkerSecretAllowedNamespaces = "NIB_SECRET_ALLOWED_NAMESPACES"
 	envWorkerSecretSharedSources     = "NIB_SECRET_SHARED_SOURCES"
+	envWorkerServerURL               = "NIB_SERVER_URL"
+	envWorkerServerToken             = "NIB_SERVER_TOKEN" //nolint:gosec // G101: environment variable name constant, not a credential
+	envWorkerBlobSigningKey          = "NIB_BLOB_SIGNING_KEY"
 	defaultExecutorHandshake         = 5 * time.Second
 	executorCloseTimeout             = 5 * time.Second
 )
 
 type workerConfig struct {
-	id                string
-	appID             string
-	listen            string
-	stateDir          string
-	appAPIToken       string
-	daprAPIToken      string
-	daprGRPCPort      string
-	schedulerBin      string
-	daprdBin          string
-	externalScheduler string
-	nameResolutionDB  string
-	taintFlags        []string
-	maxConcurrency    int
-	heartbeatInterval time.Duration
-	arch              string
-	allowHostSandbox  bool
-	memoryReserve     string
-	cpuReserve        string
-	metaFlags         []string
-	executorPlugins   []string
-	executorSocketDir string
-	executorHandshake time.Duration
-	redisHost         string
-	redisPassword     string
-	redisTLS          bool
-	secretAllowed     []string
-	secretShared      []string
-	blob              blobFlags
+	id                 string
+	appID              string
+	listen             string
+	stateDir           string
+	appAPIToken        string
+	daprAPIToken       string
+	daprGRPCPort       string
+	schedulerBin       string
+	daprdBin           string
+	externalScheduler  string
+	nameResolutionDB   string
+	taintFlags         []string
+	maxConcurrency     int
+	heartbeatInterval  time.Duration
+	arch               string
+	allowHostSandbox   bool
+	memoryReserve      string
+	cpuReserve         string
+	metaFlags          []string
+	executorPlugins    []string
+	executorSocketDir  string
+	executorHandshake  time.Duration
+	redisHost          string
+	redisPassword      string
+	redisTLS           bool
+	secretAllowed      []string
+	secretShared       []string
+	serverURL          string
+	serverToken        string
+	blobSigningKey     string
+	blobLegacyPrefixes []string
+	blob               blobFlags
 }
 
 type workerPrepared struct {
-	stateDir                string
-	nameResolutionDB        string
-	processID               string
-	appID                   string
-	taints                  []string
-	secretAllowedNamespaces []string
-	secretSharedSources     []string
-	capacity                worker.Capacity
-	blobStore               blob.Store
+	stateDir                 string
+	nameResolutionDB         string
+	processID                string
+	appID                    string
+	taints                   []string
+	secretAllowedNamespaces  []string
+	secretSharedSources      []string
+	capacity                 worker.Capacity
+	blobStore                blob.Store
+	blobPresigner            worker.BlobPresigner
+	blobGrantSigner          *blob.GrantSigner
+	blobLegacyPrefixes       map[string][]string
+	enforceNamespaceBlobKeys bool
 }
 
 func newWorkerCommand() *cobra.Command {
@@ -127,12 +141,21 @@ func newWorkerCommand() *cobra.Command {
 		"allowed Owner.Namespace values for host secret resolution (repeatable or comma-separated; env: NIB_SECRET_ALLOWED_NAMESPACES)")
 	cmd.Flags().StringArrayVar(&cfg.secretShared, "secret-shared-sources", nil,
 		"host secret source names shared across namespaces (repeatable or comma-separated; env: NIB_SECRET_SHARED_SOURCES)")
+	cmd.Flags().StringVar(&cfg.serverURL, "server-url", envDefault(envWorkerServerURL),
+		"nib server URL for distributed blob presigning (env: NIB_SERVER_URL)")
+	cmd.Flags().StringVar(&cfg.serverToken, "server-token", "",
+		"bearer token for the nib server (env: NIB_SERVER_TOKEN)")
+	cmd.Flags().StringVar(&cfg.blobSigningKey, "blob-signing-key", "",
+		"HMAC signing key for embedded blob grant verification (env: NIB_BLOB_SIGNING_KEY)")
+	cmd.Flags().StringArrayVar(&cfg.blobLegacyPrefixes, "blob-legacy-read-prefix", nil,
+		"legacy blob read prefix allowlist entry (<namespace>=<prefix>)")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
 
 func runWorkerCommand(cmd *cobra.Command, cfg workerConfig) error {
 	ctx := cmd.Context()
+	cfg = resolveWorkerBlobConfig(cmd, cfg)
 	prepared, err := prepareWorker(ctx, cmd, cfg)
 	if err != nil {
 		return err
@@ -143,8 +166,28 @@ func runWorkerCommand(cmd *cobra.Command, cfg workerConfig) error {
 	return runManagedWorker(ctx, cmd, cfg, prepared)
 }
 
+func resolveWorkerBlobConfig(cmd *cobra.Command, cfg workerConfig) workerConfig {
+	cfg.serverToken = resolveWorkerFlagEnv(cmd, "server-token", cfg.serverToken, envWorkerServerToken)
+	cfg.blobSigningKey = resolveWorkerFlagEnv(cmd, "blob-signing-key", cfg.blobSigningKey, envWorkerBlobSigningKey)
+	return cfg
+}
+
+func resolveWorkerFlagEnv(cmd *cobra.Command, flagName, current, envName string) string {
+	if cmd != nil && cmd.Flags().Changed(flagName) {
+		return current
+	}
+	if value, ok := os.LookupEnv(envName); ok {
+		return value
+	}
+	return current
+}
+
 func prepareWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig) (*workerPrepared, error) {
 	stateDir, err := ensureStateDir(cfg.stateDir)
+	if err != nil {
+		return nil, err
+	}
+	blobPresigner, blobGrantSigner, blobLegacyPrefixes, err := resolveWorkerBlobAuth(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -194,16 +237,129 @@ func prepareWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig) (*
 		appID = "nib-worker-" + processID
 	}
 	return &workerPrepared{
-		stateDir:                stateDir,
-		nameResolutionDB:        resolveNameResolutionDB(cfg.nameResolutionDB, stateDir),
-		processID:               processID,
-		appID:                   appID,
-		taints:                  taints,
-		secretAllowedNamespaces: allowedNamespaces,
-		secretSharedSources:     sharedSources,
-		capacity:                capacity,
-		blobStore:               blobStore,
+		stateDir:                 stateDir,
+		nameResolutionDB:         resolveNameResolutionDB(cfg.nameResolutionDB, stateDir),
+		processID:                processID,
+		appID:                    appID,
+		taints:                   taints,
+		secretAllowedNamespaces:  allowedNamespaces,
+		secretSharedSources:      sharedSources,
+		capacity:                 capacity,
+		blobStore:                blobStore,
+		blobPresigner:            blobPresigner,
+		blobGrantSigner:          blobGrantSigner,
+		blobLegacyPrefixes:       blobLegacyPrefixes,
+		enforceNamespaceBlobKeys: len(blobLegacyPrefixes) > 0,
 	}, nil
+}
+
+func resolveWorkerBlobAuth(cfg workerConfig) (worker.BlobPresigner, *blob.GrantSigner, map[string][]string, error) {
+	serverURL, err := validateWorkerServerURL(cfg.serverURL)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	legacyPrefixes, err := parseWorkerBlobLegacyReadPrefixes(cfg.blobLegacyPrefixes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var presigner worker.BlobPresigner
+	if serverURL != "" {
+		apiClient := client.New(serverURL, cfg.serverToken)
+		apiClient.HTTPClient = newWorkerPresignHTTPClient()
+		presigner = &clientBlobPresigner{client: apiClient}
+	}
+	var grantSigner *blob.GrantSigner
+	if strings.TrimSpace(cfg.blobSigningKey) != "" {
+		grantSigner, err = blob.NewGrantSigner([]byte(cfg.blobSigningKey), nil)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("--blob-signing-key: %w", err)
+		}
+	}
+	return presigner, grantSigner, legacyPrefixes, nil
+}
+
+func newWorkerPresignHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       client.DefaultHTTPTimeout,
+		CheckRedirect: workerPresignRedirect,
+	}
+}
+
+func workerPresignRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("nib worker: stopped after 10 blob presign redirects")
+	}
+	if req == nil || req.URL == nil || len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return errors.New("nib worker: invalid blob presign redirect")
+	}
+	if req.URL.User != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") ||
+		!sameWorkerOrigin(via[0].URL, req.URL) {
+		return errors.New("nib worker: refusing blob presign redirect outside configured server origin")
+	}
+	return nil
+}
+
+func sameWorkerOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		workerEffectivePort(a) == workerEffectivePort(b)
+}
+
+func workerEffectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		if number, err := strconv.Atoi(port); err == nil {
+			return strconv.Itoa(number)
+		}
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func validateWorkerServerURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", errors.New("--server-url must be a valid http or https URL with a host")
+	}
+	return trimmed, nil
+}
+
+func parseWorkerBlobLegacyReadPrefixes(raw []string) (map[string][]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	result := make(map[string][]string, len(raw))
+	for _, entry := range raw {
+		ns, prefix, ok := strings.Cut(entry, "=")
+		if !ok || ns == "" || prefix == "" {
+			return nil, fmt.Errorf("--blob-legacy-read-prefix: invalid entry %q: expected <namespace>=<prefix>", entry)
+		}
+		if blob.ValidateKey(ns) != nil || strings.Contains(ns, "/") {
+			return nil, fmt.Errorf("--blob-legacy-read-prefix: invalid namespace %q", ns)
+		}
+		normalized, err := blob.ValidateLegacyCompatPrefix(prefix)
+		if err != nil {
+			return nil, fmt.Errorf("--blob-legacy-read-prefix: invalid prefix %q for namespace %q: %w", prefix, ns, err)
+		}
+		result[ns] = append(result[ns], normalized)
+	}
+	return result, nil
 }
 
 func resolveWorkerTaints(flagValues []string, flagChanged bool) ([]string, error) {
@@ -469,26 +625,78 @@ func newTaskWorker(
 		return nil, err
 	}
 	w, err := worker.NewTaskWorker(worker.Options{
-		ProcessID:         prep.processID,
-		AppID:             prep.appID,
-		Executors:         executors,
-		Capacity:          prep.capacity,
-		Taints:            append([]string(nil), prep.taints...),
-		HeartbeatInterval: cfg.heartbeatInterval,
-		Registry:          worker.DaprRegistryClient{ClientProvider: provider},
-		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
-		ShutdownPublisher: worker.DaprShutdownPublisher{ClientProvider: provider},
-		BlobStore:         prep.blobStore,
-		SecretResolver:    newWorkerSecretResolver(prep),
-		HostHelpers:       workerHostHelpers(),
-		SandboxEngine:     sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
-		SandboxPolicy:     sandboxPolicy,
+		ProcessID:                prep.processID,
+		AppID:                    prep.appID,
+		Executors:                executors,
+		Capacity:                 prep.capacity,
+		Taints:                   append([]string(nil), prep.taints...),
+		HeartbeatInterval:        cfg.heartbeatInterval,
+		Registry:                 worker.DaprRegistryClient{ClientProvider: provider},
+		Tasks:                    worker.DaprTaskClient{ClientProvider: provider},
+		ShutdownPublisher:        worker.DaprShutdownPublisher{ClientProvider: provider},
+		BlobStore:                prep.blobStore,
+		BlobPresigner:            prep.blobPresigner,
+		BlobGrantSigner:          prep.blobGrantSigner,
+		BlobLegacyReadPrefixes:   prep.blobLegacyPrefixes,
+		EnforceNamespaceBlobKeys: prep.enforceNamespaceBlobKeys,
+		SecretResolver:           newWorkerSecretResolver(prep),
+		HostHelpers:              workerHostHelpers(),
+		SandboxEngine:            sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
+		SandboxPolicy:            sandboxPolicy,
 	})
 	if err != nil {
 		closeWorkerExecutors(executors)
 		return nil, err
 	}
 	return w, nil
+}
+
+type clientBlobPresigner struct {
+	client *client.Client
+}
+
+func (p *clientBlobPresigner) PresignBlob(ctx context.Context, req worker.BlobPresignRequest) (blob.PresignedURL, error) {
+	if p == nil || p.client == nil {
+		return blob.PresignedURL{}, fmt.Errorf("%w: blob presigner unavailable", blob.ErrAccessDenied)
+	}
+	resp, err := p.client.PresignBlob(ctx, client.PresignBlobRequest{
+		Key:        req.Key,
+		GrantToken: req.GrantToken,
+		Method:     req.Method,
+		SHA256:     req.SHA256,
+		SizeBytes:  req.SizeBytes,
+		TTL:        req.TTL,
+	})
+	if err != nil {
+		return blob.PresignedURL{}, translateClientBlobError(err)
+	}
+	if resp == nil {
+		return blob.PresignedURL{}, fmt.Errorf("%w: empty blob presign response", blob.ErrAccessDenied)
+	}
+	return blob.PresignedURL{
+		URL:       resp.URL,
+		Method:    resp.Method,
+		ExpiresAt: resp.ExpiresAt,
+		Headers:   resp.Headers,
+	}, nil
+}
+
+func translateClientBlobError(err error) error {
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return errors.New("nib worker: blob presign request failed")
+	}
+	switch {
+	case apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("%w: status %d %s", blob.ErrAccessDenied, apiErr.StatusCode, apiErr.Code)
+	case apiErr.StatusCode == http.StatusNotFound:
+		return fmt.Errorf("%w: status %d %s", blob.ErrNotFound, apiErr.StatusCode, apiErr.Code)
+	case apiErr.StatusCode == http.StatusBadRequest &&
+		(strings.EqualFold(apiErr.Code, "DIGEST_MISMATCH") || strings.Contains(strings.ToUpper(apiErr.Message), "DIGEST_MISMATCH")):
+		return fmt.Errorf("%w: status %d %s", blob.ErrDigestMismatch, apiErr.StatusCode, apiErr.Code)
+	default:
+		return fmt.Errorf("nib worker: blob presign failed: status %d %s", apiErr.StatusCode, apiErr.Code)
+	}
 }
 
 func workerSandboxPolicy(prep *workerPrepared) (worker.WorkerSandboxPolicy, error) {

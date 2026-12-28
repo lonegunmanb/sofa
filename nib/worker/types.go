@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -110,19 +111,42 @@ type WorkerSandboxPolicy struct {
 	Namespaces      map[string]NamespaceSandboxPolicy
 }
 
+// BlobPresignRequest describes a request for a short-lived blob URL.
+type BlobPresignRequest struct {
+	Key        string
+	Method     string
+	SHA256     string
+	SizeBytes  int64
+	TTL        time.Duration
+	GrantToken string
+}
+
+// BlobPresigner resolves signed blob URLs. Implementations must wrap
+// blob.ErrAccessDenied for HTTP 401/403, blob.ErrDigestMismatch for HTTP 400
+// DIGEST_MISMATCH, and blob.ErrNotFound for HTTP 404. Errors must never include
+// the request's GrantToken.
+type BlobPresigner interface {
+	PresignBlob(ctx context.Context, req BlobPresignRequest) (blob.PresignedURL, error)
+}
+
 // Options configures a TaskWorker.
 type Options struct {
-	ProcessID         string
-	AppID             string
-	Executors         executor.ExecutorRegistry
-	Capacity          Capacity
-	Taints            []string
-	HeartbeatInterval time.Duration
-	Registry          RegistryClient
-	Tasks             TaskClient
-	BlobStore         blob.Store
-	SandboxEngine     sandboxruntime.GenericSandboxEngine
-	SandboxPolicy     WorkerSandboxPolicy
+	ProcessID                string
+	AppID                    string
+	Executors                executor.ExecutorRegistry
+	Capacity                 Capacity
+	Taints                   []string
+	HeartbeatInterval        time.Duration
+	Registry                 RegistryClient
+	Tasks                    TaskClient
+	BlobStore                blob.Store
+	BlobPresigner            BlobPresigner
+	BlobGrantSigner          *blob.GrantSigner
+	BlobHTTPClient           *http.Client
+	BlobLegacyReadPrefixes   map[string][]string
+	EnforceNamespaceBlobKeys bool
+	SandboxEngine            sandboxruntime.GenericSandboxEngine
+	SandboxPolicy            WorkerSandboxPolicy
 	// TaskBlobStoreForTask resolves an authorized per-task blob store when no
 	// global BlobStore is configured. The resolver receives the active task
 	// assignment (with TaskAssignmentScope attached to ctx) and must return a
