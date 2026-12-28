@@ -8,15 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	dapr "github.com/dapr/go-sdk/client"
+	"github.com/dapr/go-sdk/service/common"
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/nib/client"
@@ -35,16 +39,25 @@ func TestEventJournalHTTPAdversarial(t *testing.T) {
 	t.Run("JSON errors", testEventsJSONErrors)
 	t.Run("namespace and cluster access", testEventsAccess)
 	t.Run("Origin and follow negotiation", testEventsNegotiation)
+	t.Run("Accept values negotiation", testEventsAcceptValues)
 	t.Run("SSE first and later read errors", testEventsSSEErrors)
 	t.Run("SSE resume and gap", testEventsSSEResume)
+	t.Run("SSE read shutdown", testEventsReadShutdown)
+	t.Run("SSE write shutdown", testEventsWriteShutdown)
+	t.Run("SSE initial flush shutdown", testEventsInitialFlushShutdown)
 	t.Run("public and final shutdown", testEventsShutdown)
+	t.Run("concurrent Stop drains journal", testEventsConcurrentStop)
 	t.Run("WebSocket wire compatibility", testEventsWebSocket)
 }
 
 func newEventsHTTPServer(t *testing.T, cfg server.Config) *server.Server {
 	t.Helper()
-	cfg.SSEPollInterval = time.Hour
-	cfg.SSEKeepaliveInterval = time.Hour
+	if cfg.SSEPollInterval == 0 {
+		cfg.SSEPollInterval = time.Hour
+	}
+	if cfg.SSEKeepaliveInterval == 0 {
+		cfg.SSEKeepaliveInterval = time.Hour
+	}
 	srv := newTestServer(t, cfg)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -112,7 +125,6 @@ func testEventsJSONPagination(t *testing.T) {
 	appendEventsFixture(t, store, events...)
 	srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
 	first := eventsRecorder(t, srv, eventsRoute+"?after_cursor=2&limit=1", testAPIToken)
-	t.Skip("pending implementation in next worker")
 	page := requireEventsPage(t, first)
 	require.Len(t, page.Events, 1)
 	require.Equal(t, uint64(3), page.Events[0].Cursor)
@@ -143,7 +155,6 @@ func testEventsJSONErrors(t *testing.T) {
 			script := newEventsScript(t, eventsReadStep{err: errEventsReadFixture})
 			srv := newEventsHTTPServer(t, server.Config{EventJournal: script})
 			rec := eventsRecorder(t, srv, eventsRoute+"?"+tc.query, testAPIToken)
-			t.Skip("pending implementation in next worker")
 			requireEventsAPIError(t, rec.Code, rec.Header(), rec.Body, tc.status, tc.code)
 			if tc.status == http.StatusBadGateway {
 				require.Equal(t, eventsStoreCall{op: "list"}, nextEventsCall(t, script))
@@ -180,7 +191,6 @@ func testEventsAccess(t *testing.T) {
 	for i, p := range principals {
 		t.Run(p.ID, func(t *testing.T) {
 			rec := eventsRecorder(t, srv, eventsRoute, p.Token)
-			t.Skip("pending implementation in next worker")
 			page := requireEventsPage(t, rec)
 			var ids []string
 			for _, ev := range page.Events {
@@ -191,7 +201,6 @@ func testEventsAccess(t *testing.T) {
 	}
 	t.Run("explicit out-of-scope namespace", func(t *testing.T) {
 		rec := eventsRecorder(t, srv, eventsRoute+"?namespace=other", principals[0].Token)
-		t.Skip("pending implementation in next worker")
 		requireEventsAPIError(t, rec.Code, rec.Header(), rec.Body, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 	})
 }
@@ -241,7 +250,6 @@ func testEventsNegotiation(t *testing.T) {
 			}
 			resp := openEventsHTTP(t, loop.Client(), loop.URL+eventsRoute+"?"+tc.query, "",
 				map[string]string{"Origin": origin, "Accept": "text/event-stream"})
-			t.Skip("pending implementation in next worker")
 			if tc.code != "" {
 				apiErr := requireEventsAPIError(t, resp.StatusCode, resp.Header, resp.Body, tc.status, tc.code)
 				if tc.foreignOrigin {
@@ -255,6 +263,41 @@ func testEventsNegotiation(t *testing.T) {
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(&page))
 			require.Empty(t, page.Events)
 			require.Equal(t, eventsStoreCall{op: "list"}, nextEventsCall(t, store))
+		})
+	}
+}
+
+func testEventsAcceptValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, mediaType string
+	}{
+		{name: "separate Accept fields default to SSE", mediaType: "text/event-stream"},
+		{name: "follow false overrides separate SSE Accept", query: "?follow=false", mediaType: "application/json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newEventsScript(t, eventsReadStep{})
+			srv := newEventsHTTPServer(t, server.Config{EventJournal: store, DevMode: true})
+			loop := eventsLoopback(t, srv)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, loop.URL+eventsRoute+tc.query, nil)
+			require.NoError(t, err)
+			req.Header.Add("Accept", "application/json")
+			req.Header.Add("Accept", "text/event-stream")
+			resp, err := loop.Client().Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			requireEventsStatus(t, resp.StatusCode, resp.Header, http.StatusOK, tc.mediaType)
+			if tc.mediaType != "text/event-stream" {
+				var page client.EventPage
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&page))
+				require.Empty(t, page.Events)
+				require.Equal(t, eventsStoreCall{op: "list"}, nextEventsCall(t, store))
+				return
+			}
+			requireEventsSubscribedRead(t, store, 0)
+			require.NoError(t, resp.Body.Close())
+			requireEventsUnsubscribed(t, store)
 		})
 	}
 }
@@ -377,7 +420,6 @@ func testEventsSSEErrors(t *testing.T) {
 		srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
 		loop := eventsLoopback(t, srv)
 		resp := openEventsHTTP(t, loop.Client(), loop.URL+eventsRoute+"?follow=true", testAPIToken, nil)
-		t.Skip("pending implementation in next worker")
 		requireEventsAPIError(t, resp.StatusCode, resp.Header, resp.Body, http.StatusBadGateway, "EVENT_JOURNAL_ERROR")
 		requireEventsSubscribedRead(t, store, 0)
 		requireEventsUnsubscribed(t, store)
@@ -387,7 +429,6 @@ func testEventsSSEErrors(t *testing.T) {
 		srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
 		loop := eventsLoopback(t, srv)
 		resp := openEventsHTTP(t, loop.Client(), loop.URL+eventsRoute, testAPIToken, map[string]string{"Accept": "text/event-stream"})
-		t.Skip("pending implementation in next worker")
 		reader := requireEventsStream(t, resp)
 		requireEventsSubscribedRead(t, store, 0)
 		require.Empty(t, store.calls)
@@ -399,6 +440,7 @@ func testEventsSSEErrors(t *testing.T) {
 		var apiErr client.APIError
 		require.NoError(t, json.Unmarshal([]byte(data), &apiErr))
 		require.Equal(t, "EVENT_JOURNAL_ERROR", apiErr.Code)
+		require.NotContains(t, data, "status_code")
 		_, err := reader.ReadByte()
 		require.ErrorIs(t, err, io.EOF)
 		requireEventsUnsubscribed(t, store)
@@ -422,7 +464,6 @@ func testEventsSSEResume(t *testing.T) {
 			loop := eventsLoopback(t, srv)
 			resp := openEventsHTTP(t, loop.Client(), loop.URL+eventsRoute+"?follow=true"+tc.query, testAPIToken,
 				map[string]string{"Last-Event-ID": tc.lastID})
-			t.Skip("pending implementation in next worker")
 			if tc.invalid {
 				requireEventsAPIError(t, resp.StatusCode, resp.Header, resp.Body, http.StatusBadRequest, "INVALID_INPUT")
 				require.Empty(t, store.calls)
@@ -445,7 +486,6 @@ func testEventsSSEGap(t *testing.T) {
 	srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
 	loop := eventsLoopback(t, srv)
 	resp := openEventsHTTP(t, loop.Client(), loop.URL+eventsRoute+"?follow=true", testAPIToken, map[string]string{"Last-Event-ID": "7"})
-	t.Skip("pending implementation in next worker")
 	reader := requireEventsStream(t, resp)
 	requireEventsSubscribedRead(t, store, 7)
 	store.wake <- struct{}{}
@@ -466,6 +506,240 @@ func testEventsSSEGap(t *testing.T) {
 	requireEventsUnsubscribed(t, store)
 }
 
+type blockingEventJournalDapr struct {
+	delayAfter int32
+	calls      atomic.Int32
+	entered    chan struct{}
+	canceled   chan struct{}
+	release    chan struct{}
+	enterOnce  sync.Once
+	cancelOnce sync.Once
+}
+
+func (s *blockingEventJournalDapr) GetState(ctx context.Context, _, _ string) (*dapr.StateItem, error) {
+	if s.calls.Add(1) <= s.delayAfter {
+		return &dapr.StateItem{}, nil
+	}
+	s.enterOnce.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+		return &dapr.StateItem{}, nil
+	case <-ctx.Done():
+		s.cancelOnce.Do(func() { close(s.canceled) })
+		return nil, ctx.Err()
+	}
+}
+
+func (s *blockingEventJournalDapr) SaveBulkState(context.Context, string, ...*dapr.SetStateItem) error {
+	return errors.New("fixture: unexpected event journal save")
+}
+
+func testEventsReadShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		delayAfter int32
+	}{
+		{name: "initial snapshot", delayAfter: 0},
+		{name: "later poll", delayAfter: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &blockingEventJournalDapr{
+				delayAfter: tc.delayAfter,
+				entered:    make(chan struct{}),
+				canceled:   make(chan struct{}),
+				release:    make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			srv := newEventsHTTPServer(t, server.Config{
+				DevMode:         true,
+				EventJournal:    server.NewDaprEventJournalStore(state, server.EventJournalConfig{}),
+				SSEPollInterval: 10 * time.Millisecond,
+			})
+			t.Cleanup(func() { releaseOnce.Do(func() { close(state.release) }) })
+			require.NoError(t, srv.StartPublic(t.Context()))
+			reqCtx, cancelReq := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancelReq()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+srv.PublicAddr()+eventsRoute+"?follow=true", nil)
+			require.NoError(t, err)
+			type readResult struct {
+				status    int
+				mediaType string
+				body      []byte
+				err       error
+			}
+			results := make(chan readResult, 1)
+			go func() {
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					results <- readResult{err: err}
+					return
+				}
+				defer func() { _ = resp.Body.Close() }()
+				body, err := io.ReadAll(resp.Body)
+				results <- readResult{
+					status:    resp.StatusCode,
+					mediaType: resp.Header.Get("Content-Type"),
+					body:      body,
+					err:       err,
+				}
+			}()
+			select {
+			case <-state.entered:
+			case <-reqCtx.Done():
+				t.Fatal("SSE did not enter delayed journal read")
+			}
+			stopCtx, cancelStop := context.WithTimeout(t.Context(), 450*time.Millisecond)
+			defer cancelStop()
+			require.NoError(t, srv.StopPublic(stopCtx))
+			select {
+			case <-state.canceled:
+			default:
+				t.Fatal("SSE journal read was not canceled by StopPublic")
+			}
+			select {
+			case result := <-results:
+				require.NoError(t, result.err)
+				if tc.delayAfter == 0 {
+					require.Equal(t, http.StatusServiceUnavailable, result.status)
+					require.Equal(t, "application/json", strings.TrimSpace(strings.SplitN(result.mediaType, ";", 2)[0]))
+					var apiErr client.APIError
+					require.NoError(t, json.Unmarshal(result.body, &apiErr))
+					require.Equal(t, "SERVER_SHUTTING_DOWN", apiErr.Code)
+				} else {
+					require.Equal(t, http.StatusOK, result.status)
+					require.Empty(t, string(result.body), "planned shutdown must not emit an SSE error frame")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("SSE response did not reach EOF")
+			}
+		})
+	}
+}
+
+func testEventsWriteShutdown(t *testing.T) {
+	payload := []byte(`{"data":"` + strings.Repeat("a", 1<<20) + `"}`)
+	store := server.NewMemoryEventJournalStore(server.EventJournalConfig{})
+	for i := range 12 {
+		_, _, err := store.Append(t.Context(), client.JournalEvent{
+			EventID: fmt.Sprint(i), Type: "task.terminal", Payload: payload,
+		})
+		require.NoError(t, err)
+	}
+	srv := newEventsHTTPServer(t, server.Config{DevMode: true, EventJournal: store})
+	require.NoError(t, srv.StartPublic(t.Context()))
+	reqCtx, cancelReq := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+srv.PublicAddr()+eventsRoute+"?follow=true", nil)
+	require.NoError(t, err)
+	hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}}}
+	defer hc.CloseIdleConnections()
+	resp, err := hc.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	_, err = resp.Body.Read(make([]byte, 1))
+	require.NoError(t, err)
+	stopCtx, cancelStop := context.WithTimeout(t.Context(), 600*time.Millisecond)
+	defer cancelStop()
+	require.NoError(t, srv.StopPublic(stopCtx))
+	_, _, err = store.Append(t.Context(), client.JournalEvent{EventID: "after-write-stop", Type: "task.terminal"})
+	require.NoError(t, err)
+}
+
+type eventsPausedWriteConn struct {
+	net.Conn
+	writeOnce    sync.Once
+	writeStarted chan struct{}
+}
+
+func (c *eventsPausedWriteConn) Write(p []byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeStarted) })
+	return c.Conn.Write(p)
+}
+
+type eventsPausedWriteListener struct {
+	net.Listener
+	first net.Conn
+}
+
+func (l *eventsPausedWriteListener) Accept() (net.Conn, error) {
+	if l.first != nil {
+		conn := l.first
+		l.first = nil
+		return conn, nil
+	}
+	return l.Listener.Accept()
+}
+
+func testEventsInitialFlushShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(*server.Server, context.Context) error
+	}{
+		{name: "StopPublic", stop: (*server.Server).StopPublic},
+		{name: "Stop", stop: (*server.Server).Stop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runEventsInitialFlushShutdown(t, tc.stop)
+		})
+	}
+}
+
+func runEventsInitialFlushShutdown(t *testing.T, stop func(*server.Server, context.Context) error) {
+	srv := newEventsHTTPServer(t, server.Config{DevMode: true, EventJournal: testEventsMemory(t)})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	httpEnd, peer := net.Pipe()
+	writeStarted := make(chan struct{})
+	handlerDone := make(chan struct{})
+	httpSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		srv.PublicHandler().ServeHTTP(w, r)
+	})}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = httpSrv.Serve(&eventsPausedWriteListener{
+			Listener: ln,
+			first:    &eventsPausedWriteConn{Conn: httpEnd, writeStarted: writeStarted},
+		})
+	}()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = httpSrv.Close()
+		_ = ln.Close()
+		<-serveDone
+	})
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelSetup()
+	require.NoError(t, peer.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	req, err := http.NewRequestWithContext(setupCtx, http.MethodGet, "http://localhost/api/v1/events?follow=true", nil)
+	require.NoError(t, err)
+	require.NoError(t, req.Write(peer))
+	select {
+	case <-writeStarted:
+	case <-setupCtx.Done():
+		t.Fatal("initial SSE response write did not start")
+	}
+	stopCtx, cancelStop := context.WithTimeout(t.Context(), time.Second)
+	defer cancelStop()
+	require.NoError(t, stop(srv, stopCtx))
+	select {
+	case <-handlerDone:
+	case <-stopCtx.Done():
+		t.Fatal("SSE handler did not exit during shutdown while the peer was paused")
+	}
+}
+
 func testEventsFile(t *testing.T) *server.FileEventJournalStore {
 	t.Helper()
 	store, err := server.NewFileEventJournalStore(filepath.Join(t.TempDir(), "journal.jsonl"), server.EventJournalConfig{})
@@ -480,7 +754,6 @@ func testEventsShutdown(t *testing.T) {
 		srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
 		require.NoError(t, srv.StartPublic(t.Context()))
 		resp := openEventsHTTP(t, http.DefaultClient, "http://"+srv.PublicAddr()+eventsRoute+"?follow=true", testAPIToken, nil)
-		t.Skip("pending implementation in next worker")
 		reader := requireEventsStream(t, resp)
 		require.Same(t, store, srv.EventJournal())
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -502,9 +775,101 @@ func testEventsShutdown(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
 		err := srv.Stop(ctx)
-		t.Skip("pending implementation in next worker")
 		require.NoError(t, err)
 		requireEventsClosed(t, store)
+		require.NoError(t, srv.Stop(ctx))
+		requireEventsClosed(t, store)
+	})
+}
+
+func testEventsConcurrentStop(t *testing.T) {
+	t.Run("overlapping Stop waits for internal drain", func(t *testing.T) {
+		store := testEventsFile(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+		appendDone := make(chan error, 1)
+		srv := newEventsHTTPServer(t, server.Config{
+			DevMode:      true,
+			EventJournal: store,
+			RegisterInternal: func(svc common.Service) error {
+				return svc.AddServiceInvocationHandler("append-fixture", func(ctx context.Context, _ *common.InvocationEvent) (*common.Content, error) {
+					close(entered)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					_, _, err := store.Append(ctx, client.JournalEvent{EventID: "callback", Type: "task.terminal"})
+					appendDone <- err
+					return nil, err
+				})
+			},
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, srv.StartInternal(ctx))
+		addr := srv.InternalAddr()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/append-fixture", nil)
+		require.NoError(t, err)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("internal callback did not start")
+		}
+		first := make(chan error, 1)
+		go func() { first <- srv.Stop(ctx) }()
+		require.Eventually(t, func() bool {
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return true
+			}
+			_ = conn.Close()
+			return false
+		}, time.Second, time.Millisecond, "internal listener did not begin draining")
+		secondCtx, cancelSecond := context.WithTimeout(ctx, 180*time.Millisecond)
+		defer cancelSecond()
+		second := make(chan error, 1)
+		go func() { second <- srv.Stop(secondCtx) }()
+		var secondErr error
+		secondDone := false
+		select {
+		case secondErr = <-second:
+			secondDone = true
+		case <-secondCtx.Done():
+		}
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case err := <-appendDone:
+			require.NoError(t, err, "accepted callback must be able to append during shutdown")
+		case <-ctx.Done():
+			t.Fatal("internal callback did not finish")
+		}
+		require.NoError(t, <-first)
+		if !secondDone {
+			select {
+			case secondErr = <-second:
+			case <-time.After(time.Second):
+				t.Fatal("overlapping Stop did not return")
+			}
+		}
+		if secondErr != nil && !errors.Is(secondErr, context.DeadlineExceeded) {
+			t.Fatalf("overlapping Stop returned unexpected error: %v", secondErr)
+		}
+		requireEventsClosed(t, store)
+	})
+	t.Run("never started closes journal", func(t *testing.T) {
+		store := testEventsFile(t)
+		srv := newEventsHTTPServer(t, server.Config{EventJournal: store})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
 		require.NoError(t, srv.Stop(ctx))
 		requireEventsClosed(t, store)
 	})
@@ -523,14 +888,14 @@ func testEventsWebSocket(t *testing.T) {
 	loop := eventsLoopback(t, srv)
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(testAPIToken))
 	for _, tc := range []struct {
-		name                   string
-		offers                 []string
-		want                   string
-		authorization, pending bool
+		name          string
+		offers        []string
+		want          string
+		authorization bool
 	}{
-		{"both with Authorization", []string{"sofa.v1", "nib.v1"}, "nib.v1", true, true},
-		{"nib bearer only", []string{"nib.v1", "nib.bearer." + encoded}, "nib.v1", false, true},
-		{"legacy bearer only", []string{"sofa.v1", "sofa.bearer." + encoded}, "sofa.v1", false, false},
+		{"both with Authorization", []string{"sofa.v1", "nib.v1"}, "nib.v1", true},
+		{"nib bearer only", []string{"nib.v1", "nib.bearer." + encoded}, "nib.v1", false},
+		{"legacy bearer only", []string{"sofa.v1", "sofa.bearer." + encoded}, "sofa.v1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -543,13 +908,10 @@ func testEventsWebSocket(t *testing.T) {
 				HTTPClient: loop.Client(), HTTPHeader: headers, Subprotocols: tc.offers,
 			})
 			if conn != nil {
-				defer conn.CloseNow()
+				defer func() { _ = conn.CloseNow() }()
 			}
 			if resp != nil && resp.Body != nil {
-				defer resp.Body.Close()
-			}
-			if tc.pending {
-				t.Skip("pending implementation in next worker")
+				defer func() { _ = resp.Body.Close() }()
 			}
 			require.NoError(t, err)
 			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)

@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	// WebSocketSubprotocol is the canonical application subprotocol echoed on
+	// NibWebSocketSubprotocol is the canonical application subprotocol echoed on
 	// authenticated upgrades.
 	NibWebSocketSubprotocol  = "nib.v1"
 	NibWebSocketBearerPrefix = "nib.bearer."
-	WebSocketSubprotocol     = "sofa.v1"
+	// WebSocketSubprotocol is the legacy sofa.v1 subprotocol retained for wire compatibility.
+	WebSocketSubprotocol = "sofa.v1"
 	// WebSocketBearerPrefix carries base64url-encoded Bearer tokens in
 	// Sec-WebSocket-Protocol.
 	WebSocketBearerPrefix = "sofa.bearer."
@@ -92,25 +93,41 @@ func extractBearerToken(r *http.Request) (string, bool) {
 	return token, true
 }
 
-func extractWebSocketAuth(r *http.Request) (token string, offerSofaV1 bool, hasToken bool) {
+func extractWebSocketAuth(r *http.Request) (token string, negotiatedSubprotocol string, hasToken bool) {
+	if r == nil {
+		return "", "", false
+	}
 	if tok, ok := extractBearerToken(r); ok {
 		token, hasToken = tok, true
 	}
+	offerNibV1 := false
+	offerSofaV1 := false
 	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
 		for _, part := range strings.Split(hdr, ",") {
 			proto := strings.TrimSpace(part)
-			if proto == WebSocketSubprotocol {
+			switch {
+			case proto == NibWebSocketSubprotocol:
+				offerNibV1 = true
+			case proto == WebSocketSubprotocol:
 				offerSofaV1 = true
-				continue
-			}
-			if !hasToken && strings.HasPrefix(proto, WebSocketBearerPrefix) {
+			case !hasToken && strings.HasPrefix(proto, NibWebSocketBearerPrefix):
+				if decoded, err := decodeBase64URLToken(strings.TrimPrefix(proto, NibWebSocketBearerPrefix)); err == nil && decoded != "" {
+					token, hasToken = decoded, true
+				}
+			case !hasToken && strings.HasPrefix(proto, WebSocketBearerPrefix):
 				if decoded, err := decodeBase64URLToken(strings.TrimPrefix(proto, WebSocketBearerPrefix)); err == nil && decoded != "" {
 					token, hasToken = decoded, true
 				}
 			}
 		}
 	}
-	return token, offerSofaV1, hasToken
+	switch {
+	case offerNibV1:
+		negotiatedSubprotocol = NibWebSocketSubprotocol
+	case offerSofaV1:
+		negotiatedSubprotocol = WebSocketSubprotocol
+	}
+	return token, negotiatedSubprotocol, hasToken
 }
 
 func decodeBase64URLToken(encoded string) (string, error) {
@@ -159,7 +176,7 @@ func requiresOriginCheck(r *http.Request) bool {
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		return true
 	case http.MethodGet:
-		return r.URL != nil && r.URL.Path == "/api/v1/ws"
+		return r.URL != nil && (r.URL.Path == "/api/v1/ws" || r.URL.Path == "/api/v1/events")
 	default:
 		return false
 	}

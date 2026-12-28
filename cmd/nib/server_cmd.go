@@ -101,6 +101,9 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
 	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
 	cmd.Flags().StringArrayVar(&cfg.blobLegacyReadPrefixes, "blob-legacy-read-prefix", nil, "legacy blob read prefix allowlist entry (<namespace>=<prefix>)")
+	cmd.Flags().StringVar(&cfg.eventJournalBackend, "event-journal-backend", "file", "event journal storage backend (file or dapr)")
+	cmd.Flags().IntVar(&cfg.eventJournalMaxEvents, "event-journal-max-events", server.DefaultEventJournalMaxEvents, "maximum retained event journal entries")
+	cmd.Flags().DurationVar(&cfg.eventJournalMaxAge, "event-journal-max-age", server.DefaultEventJournalMaxAge, "maximum retained event journal age")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -130,6 +133,9 @@ func startServerBlobGC(
 }
 
 func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig) error {
+	if err := validateEventJournalConfig(cfg); err != nil {
+		return err
+	}
 	if path := strings.TrimSpace(cfg.authPrincipalsFile); path != "" {
 		principals, err := loadAuthPrincipalsFile(path)
 		if err != nil {
@@ -167,6 +173,20 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 		return runExternalServer(ctx, cmd, cfg, base)
 	}
 	return runManagedServer(ctx, cmd, cfg, base)
+}
+
+func validateEventJournalConfig(cfg serverConfig) error {
+	backend := strings.TrimSpace(cfg.eventJournalBackend)
+	if backend != "file" && backend != "dapr" {
+		return fmt.Errorf("event-journal-backend must be \"file\" or \"dapr\", got %q", cfg.eventJournalBackend)
+	}
+	if cfg.eventJournalMaxEvents <= 0 {
+		return fmt.Errorf("event-journal-max-events must be > 0, got %d", cfg.eventJournalMaxEvents)
+	}
+	if cfg.eventJournalMaxAge <= 0 {
+		return fmt.Errorf("event-journal-max-age must be > 0, got %s", cfg.eventJournalMaxAge)
+	}
+	return nil
 }
 
 func parseBlobLegacyReadPrefixes(raw []string) (map[string][]string, error) {
@@ -310,11 +330,11 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 	}
 	stopBlobGC, err := startServerBlobGC(ctx, base.blobStore, pinStore, cfg, cmd)
 	if err != nil {
-		return fmt.Errorf("initialize blob garbage collector: %w", err)
+		return errors.Join(fmt.Errorf("initialize blob garbage collector: %w", err), stopServer(srv, nil, nil))
 	}
 	defer stopBlobGC()
 	if err := srv.StartInternal(ctx); err != nil {
-		return fmt.Errorf("start internal server: %w", err)
+		return errors.Join(fmt.Errorf("start internal server: %w", err), stopServer(srv, nil, nil))
 	}
 	client, err := mgr.Start(ctx)
 	if err != nil {
@@ -363,13 +383,11 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 	}
 	stopBlobGC, err := startServerBlobGC(ctx, base.blobStore, pinStore, cfg, cmd)
 	if err != nil {
-		client.Close()
-		return fmt.Errorf("initialize blob garbage collector: %w", err)
+		return errors.Join(fmt.Errorf("initialize blob garbage collector: %w", err), stopServer(srv, nil, client))
 	}
 	defer stopBlobGC()
 	if err := srv.StartInternal(ctx); err != nil {
-		client.Close()
-		return fmt.Errorf("start internal server: %w", err)
+		return errors.Join(fmt.Errorf("start internal server: %w", err), stopServer(srv, nil, client))
 	}
 	if err := srv.StartPublic(ctx); err != nil {
 		return errors.Join(fmt.Errorf("start public server: %w", err), stopServer(srv, nil, client))
@@ -400,6 +418,10 @@ func newServerBundle(
 	} else {
 		decisionStore = server.NewMemoryDecisionStore(base.clock)
 	}
+	eventJournal, err := newEventJournalStore(cfg, base, provider)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("initialize event journal: %w", err)
+	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
 		PublicAddr:     cfg.listen,
@@ -422,6 +444,7 @@ func newServerBundle(
 		BlobSigningKey:         base.blobSigningKey,
 		BlobPresignTTL:         cfg.blobPresignTTL,
 		Decisions:              decisionStore,
+		EventJournal:           eventJournal,
 		Clock:                  base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,
@@ -430,9 +453,30 @@ func newServerBundle(
 		},
 	})
 	if err != nil {
+		_ = eventJournal.Close()
 		return nil, nil, nil, fmt.Errorf("create nib server: %w", err)
 	}
 	return srv, dispatcher, pinStore, nil
+}
+
+func newEventJournalStore(
+	cfg serverConfig,
+	base serverBase,
+	provider server.DaprClientProvider,
+) (server.EventJournalStore, error) {
+	journalCfg := server.EventJournalConfig{
+		MaxEvents: cfg.eventJournalMaxEvents,
+		MaxAge:    cfg.eventJournalMaxAge,
+		Clock:     base.clock,
+	}
+	switch backend := strings.TrimSpace(cfg.eventJournalBackend); backend {
+	case "", "file":
+		return server.NewFileEventJournalStore(filepath.Join(base.stateDir, "nib-events.jsonl"), journalCfg)
+	case "dapr":
+		return server.NewDaprEventJournalStore(server.DaprStateClientAdapter{ClientProvider: provider}, journalCfg), nil
+	default:
+		return nil, fmt.Errorf("unsupported backend %q", backend)
+	}
 }
 
 func stopServer(srv *server.Server, mgr *daprhost.Manager, client daprclient.Client) error {

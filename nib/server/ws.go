@@ -306,7 +306,7 @@ func (s *Server) authenticateWebSocket(r *http.Request) (*AuthPrincipal, []strin
 	if s == nil || s.auth == nil {
 		return nil, nil, false
 	}
-	tok, offerSofaV1, hasToken := extractWebSocketAuth(r)
+	tok, negotiated, hasToken := extractWebSocketAuth(r)
 	var principal *AuthPrincipal
 	if s.auth.tokenlessDev {
 		principal = s.auth.devPrincipal()
@@ -320,11 +320,14 @@ func (s *Server) authenticateWebSocket(r *http.Request) (*AuthPrincipal, []strin
 			return nil, nil, false
 		}
 	}
-	var subprotocols []string
-	if offerSofaV1 {
-		subprotocols = []string{WebSocketSubprotocol}
+	return principal, websocketSubprotocols(negotiated), true
+}
+
+func websocketSubprotocols(negotiated string) []string {
+	if negotiated == "" {
+		return nil
 	}
-	return principal, subprotocols, true
+	return []string{negotiated}
 }
 
 func drainWebSocket(conn *websocket.Conn, ctx context.Context, cancel context.CancelFunc) {

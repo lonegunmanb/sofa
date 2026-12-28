@@ -82,7 +82,6 @@ func TestListEventsWire(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			got, err := New(loop.URL, "").ListEvents(ctx, tc.filter)
-			t.Skip("pending implementation in next worker")
 			require.Len(t, requests, 1)
 			requireEventClientRequest(t, <-requests, tc.query)
 			if tc.status == http.StatusBadRequest {
@@ -156,7 +155,6 @@ data: {"cursor":4,"event_id":"e4","type":"task.terminal"}`
 	err := c.StreamEvents(context.Background(), EventFilter{AfterCursor: 2, Namespace: " home ", Types: []string{" task.ready ", " task.terminal "}},
 		func(ev JournalEvent) error { callbacks = append(callbacks, ev); return nil },
 		func(gap EventGap) error { callbacks = append(callbacks, gap); return nil })
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Len(t, requests, 1)
 	got := <-requests
@@ -194,7 +192,6 @@ data: {"cursor":}
 			err := c.StreamEvents(t.Context(), EventFilter{},
 				func(JournalEvent) error { callbacks++; return nil },
 				func(EventGap) error { callbacks++; return nil })
-			t.Skip("pending implementation in next worker")
 			require.Len(t, requests, 1)
 			require.Zero(t, callbacks)
 			require.True(t, body.closed)
@@ -208,6 +205,40 @@ data: {"cursor":}
 			}
 		})
 	}
+}
+
+func TestStreamEventsLeadingBOM(t *testing.T) {
+	newServer := func(t *testing.T, wire string) *Client {
+		t.Helper()
+		loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, wire)
+		}))
+		t.Cleanup(loop.Close)
+		return New(loop.URL, "")
+	}
+	t.Run("gap", func(t *testing.T) {
+		const wire = "\uFEFFevent: gap\r\ndata: {\"earliest_cursor\":9,\"requested_after_cursor\":2}\r\n\r\n"
+		var events int
+		var gaps []EventGap
+		err := newServer(t, wire).StreamEvents(t.Context(), EventFilter{},
+			func(JournalEvent) error { events++; return nil },
+			func(gap EventGap) error { gaps = append(gaps, gap); return nil })
+		require.NoError(t, err)
+		require.Zero(t, events)
+		require.Equal(t, []EventGap{{EarliestCursor: 9, RequestedAfterCursor: 2}}, gaps)
+	})
+	t.Run("error", func(t *testing.T) {
+		const wire = "\uFEFFevent: error\r\ndata: {\"code\":\"EVENT_JOURNAL_ERROR\",\"message\":\"read failed\"}\r\n\r\n"
+		var events, gaps int
+		err := newServer(t, wire).StreamEvents(t.Context(), EventFilter{},
+			func(JournalEvent) error { events++; return nil },
+			func(EventGap) error { gaps++; return nil })
+		require.Zero(t, events)
+		require.Zero(t, gaps)
+		apiErr := requireEventClientError(t, err, "EVENT_JOURNAL_ERROR")
+		require.Equal(t, "read failed", apiErr.Message)
+	})
 }
 
 func TestStreamEventsWireCallbackStop(t *testing.T) {
@@ -225,7 +256,6 @@ data: {"cursor":2,"event_id":"second","type":"task.terminal"}
 		seen = append(seen, ev.EventID)
 		return stop
 	}, nil)
-	t.Skip("pending implementation in next worker")
 	require.Len(t, requests, 1)
 	require.ErrorIs(t, err, stop)
 	require.Equal(t, []string{"first"}, seen)
@@ -247,7 +277,7 @@ func TestWatchEventsDualSubprotocolWire(t *testing.T) {
 				if err != nil {
 					return
 				}
-				defer conn.CloseNow()
+				defer func() { _ = conn.CloseNow() }()
 				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 				defer cancel()
 				// Keep the upgraded connection alive until client cleanup.
@@ -260,7 +290,6 @@ func TestWatchEventsDualSubprotocolWire(t *testing.T) {
 			if stream != nil {
 				defer stream.CloseNow()
 			}
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, err)
 			require.NotNil(t, stream)
 			require.Len(t, requests, 1)

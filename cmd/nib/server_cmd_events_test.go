@@ -24,7 +24,6 @@ func TestServerEventJournalFlags(t *testing.T) {
 		backend, backendErr := flags.GetString("event-journal-backend")
 		maxEvents, countErr := flags.GetInt("event-journal-max-events")
 		maxAge, ageErr := flags.GetDuration("event-journal-max-age")
-		t.Skip("pending implementation in next worker")
 		require.NoError(t, backendErr)
 		require.NoError(t, countErr)
 		require.NoError(t, ageErr)
@@ -52,7 +51,6 @@ func TestServerEventJournalFlags(t *testing.T) {
 			defer cancel()
 			err := cmd.ExecuteContext(ctx)
 			_, statErr := os.Stat(stateDir)
-			t.Skip("pending implementation in next worker")
 			require.ErrorContains(t, err, tc.flag)
 			require.NotContains(t, strings.ToLower(err.Error()), "unknown flag")
 			require.ErrorIs(t, statErr, os.ErrNotExist)
@@ -95,7 +93,6 @@ func TestServerEventJournalBundleBackends(t *testing.T) {
 				require.NoError(t, srv.Stop(ctx))
 			})
 			store := srv.EventJournal()
-			t.Skip("pending implementation in next worker")
 			path := filepath.Join(stateDir, "nib-events.jsonl")
 			if backend == "file" {
 				require.IsType(t, (*server.FileEventJournalStore)(nil), store)

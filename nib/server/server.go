@@ -82,6 +82,12 @@ type Server struct {
 	internalSvc     common.Service
 	appTokenValue   atomic.Value
 	decisionGuard   decisionIDGuard
+	sseDone         chan struct{}
+	sseCloseOnce    sync.Once
+	sseMu           sync.Mutex
+	stopMu          sync.Mutex
+	stopDone        chan struct{}
+	stopErr         error
 
 	mu              sync.Mutex
 	started         bool
@@ -150,6 +156,7 @@ func New(cfg Config) (*Server, error) {
 		hub:             NewWSHub(0),
 		blobSigner:      signer,
 		blobGrantSigner: grantSigner,
+		sseDone:         make(chan struct{}),
 		internalAddr:    strings.TrimSpace(cfg.InternalAddr),
 		taskEvents:      task.NewTaskEventBuffer(512, 2048),
 	}
@@ -245,6 +252,15 @@ func applyServerDefaults(cfg *Config) {
 	if cfg.Decisions == nil {
 		cfg.Decisions = NewMemoryDecisionStore(cfg.Clock)
 	}
+	if cfg.EventJournal == nil {
+		cfg.EventJournal = NewMemoryEventJournalStore(EventJournalConfig{Clock: cfg.Clock})
+	}
+	if cfg.SSEKeepaliveInterval <= 0 {
+		cfg.SSEKeepaliveInterval = 15 * time.Second
+	}
+	if cfg.SSEPollInterval <= 0 {
+		cfg.SSEPollInterval = 500 * time.Millisecond
+	}
 }
 
 func (s *Server) mountEvacuationCoordinator() {
@@ -316,6 +332,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Post("/tasks:batch", s.handleSubmitTasks)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
 		authed.Get("/tasks/{task_id}/events", s.handleListTaskEvents)
+		authed.Get("/events", s.handleEvents)
 		authed.Post("/tasks/{task_id}/pause", s.handlePauseTask)
 		authed.Post("/tasks/{task_id}/resume", s.handleResumeTask)
 		authed.Post("/tasks/{task_id}/cancel", s.handleCancelTask)
@@ -527,7 +544,33 @@ func (s *Server) authenticateBearer(r *http.Request) (*AuthPrincipal, bool) {
 }
 
 // EventJournal returns the configured event journal store.
-func (s *Server) EventJournal() EventJournalStore { return nil }
+func (s *Server) EventJournal() EventJournalStore {
+	if s == nil {
+		return nil
+	}
+	return s.cfg.EventJournal
+}
+
+func (s *Server) closeSSE() {
+	if s == nil || s.sseDone == nil {
+		return
+	}
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	s.sseCloseOnce.Do(func() { close(s.sseDone) })
+}
+
+func (s *Server) sseStopped() bool {
+	if s == nil || s.sseDone == nil {
+		return false
+	}
+	select {
+	case <-s.sseDone:
+		return true
+	default:
+		return false
+	}
+}
 
 // BlobGrantSigner returns the signer used for blob grants.
 func (s *Server) BlobGrantSigner() *blob.GrantSigner {
@@ -673,6 +716,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.closeSSE()
 	s.mu.Lock()
 	pubHTTP := s.publicHTTP
 	pubErr := s.publicErr
@@ -718,6 +762,50 @@ func (s *Server) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.closeSSE()
+	done, owner := s.beginStop()
+	if !owner {
+		return s.waitForStop(ctx, done)
+	}
+	err := s.stopOwned(ctx)
+	s.stopMu.Lock()
+	s.stopErr = err
+	close(done)
+	s.stopMu.Unlock()
+	return err
+}
+
+func (s *Server) beginStop() (chan struct{}, bool) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopDone != nil {
+		return s.stopDone, false
+	}
+	s.stopDone = make(chan struct{})
+	return s.stopDone, true
+}
+
+func (s *Server) waitForStop(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return s.stopResult()
+	default:
+	}
+	select {
+	case <-done:
+		return s.stopResult()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) stopResult() error {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	return s.stopErr
+}
+
+func (s *Server) stopOwned(ctx context.Context) error {
 	s.mu.Lock()
 	notStarted := !s.started && !s.publicStarted && !s.internalStarted
 	pubHTTP := s.publicHTTP
@@ -746,26 +834,36 @@ func (s *Server) Stop(ctx context.Context) error {
 	if err := s.stopDepGateForwarder(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("stop dependency gate forwarder: %w", err))
 	}
-	if !notStarted {
-		if hasInternal && internalSvc != nil {
-			if err := internalSvc.Stop(); err != nil {
-				errs = append(errs, fmt.Errorf("stop internal dapr service: %w", err))
-			}
-			if intErr != nil {
-				select {
-				case err := <-intErr:
-					if err != nil {
-						errs = append(errs, err)
-					}
-				case <-time.After(2 * time.Second):
-				}
-			}
-		}
+	if !notStarted && hasInternal && internalSvc != nil {
+		errs = append(errs, stopInternalDaprService(internalSvc, intErr)...)
 	}
 	if s.actorBus != nil {
 		s.actorBus.Shutdown()
 	}
+	if journal := s.EventJournal(); journal != nil {
+		if err := journal.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close event journal: %w", err))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+func stopInternalDaprService(svc common.Service, errCh chan error) []error {
+	var errs []error
+	if err := svc.Stop(); err != nil {
+		errs = append(errs, fmt.Errorf("stop internal dapr service: %w", err))
+	}
+	if errCh == nil {
+		return errs
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			errs = append(errs, err)
+		}
+	case <-time.After(2 * time.Second):
+	}
+	return errs
 }
 
 func reserveLoopbackPort() (int, error) {
