@@ -1,6 +1,11 @@
 package executor
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"sort"
+	"strings"
+)
 
 // StageDefinition describes a stage reported by a task kind.
 type StageDefinition struct {
@@ -39,8 +44,62 @@ type ExecutorSchema struct {
 }
 
 // CloneExecutorSchemas returns a recursively independent copy of schemas.
-func CloneExecutorSchemas(_ []ExecutorSchema) []ExecutorSchema {
-	return nil // Pending schema clone implementation.
+func CloneExecutorSchemas(in []ExecutorSchema) []ExecutorSchema {
+	if in == nil {
+		return nil
+	}
+	out := make([]ExecutorSchema, len(in))
+	for i, schema := range in {
+		out[i] = cloneExecutorSchema(schema)
+	}
+	return out
+}
+
+func cloneExecutorSchema(in ExecutorSchema) ExecutorSchema {
+	if in.TaskKinds != nil {
+		kinds := make([]TaskKindSchema, len(in.TaskKinds))
+		for i, kind := range in.TaskKinds {
+			kinds[i] = cloneTaskKindSchema(kind)
+		}
+		in.TaskKinds = kinds
+	}
+	return in
+}
+
+func cloneTaskKindSchema(in TaskKindSchema) TaskKindSchema {
+	in.PayloadSchema = bytes.Clone(in.PayloadSchema)
+	if in.Stages != nil {
+		stages := make([]StageDefinition, len(in.Stages))
+		copy(stages, in.Stages)
+		in.Stages = stages
+	}
+	return in
+}
+
+type schemaKey struct {
+	service  string
+	executor string
+}
+
+func normalizeSchemaIdentity(in ExecutorSchema) (ExecutorSchema, schemaKey, bool) {
+	cloned := cloneExecutorSchema(in)
+	service := strings.TrimSpace(cloned.Service)
+	executorName := strings.TrimSpace(cloned.Executor)
+	if service == "" || executorName == "" {
+		return ExecutorSchema{}, schemaKey{}, false
+	}
+	cloned.Service = service
+	cloned.Executor = executorName
+	return cloned, schemaKey{service: service, executor: executorName}, true
+}
+
+func sortExecutorSchemas(schemas []ExecutorSchema) {
+	sort.Slice(schemas, func(i, j int) bool {
+		if schemas[i].Service != schemas[j].Service {
+			return schemas[i].Service < schemas[j].Service
+		}
+		return schemas[i].Executor < schemas[j].Executor
+	})
 }
 
 // SchemaProvider is an optional extension for executors and registries.

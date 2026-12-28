@@ -86,6 +86,54 @@ func (c *CompositeExecutor) Lookup(name string) (TaskExecutor, bool) {
 	return nil, false
 }
 
+// ExecutorSchemas returns schemas for the first source that owns each
+// executor name, matching Lookup and Execute precedence.
+func (c *CompositeExecutor) ExecutorSchemas() []ExecutorSchema {
+	if c == nil {
+		return nil
+	}
+	sources := c.snapshot()
+	ownerByExecutor := ownerIndexes(sources)
+	seen := make(map[schemaKey]struct{})
+	var out []ExecutorSchema
+	for index, source := range sources {
+		provider, ok := source.(SchemaProvider)
+		if !ok || provider == nil {
+			continue
+		}
+		for _, raw := range provider.ExecutorSchemas() {
+			schema, key, valid := normalizeSchemaIdentity(raw)
+			owner, owned := ownerByExecutor[key.executor]
+			if !valid || !owned || owner != index {
+				continue
+			}
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, schema)
+		}
+	}
+	sortExecutorSchemas(out)
+	return out
+}
+
+func ownerIndexes(sources []ExecutorRegistry) map[string]int {
+	owners := make(map[string]int)
+	for index, source := range sources {
+		for _, rawName := range source.SupportedExecutors() {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				continue
+			}
+			if _, exists := owners[name]; !exists {
+				owners[name] = index
+			}
+		}
+	}
+	return owners
+}
+
 // Execute dispatches the task to the first source that claims the executor and
 // falls through when a live plugin vanished before accepting the call.
 func (c *CompositeExecutor) Execute(ctx context.Context, task AssignedTask, rt Runtime) (Outcome, error) {

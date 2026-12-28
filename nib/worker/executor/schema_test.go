@@ -40,10 +40,6 @@ func TestCloneExecutorSchemasDeepCopy(t *testing.T) {
 	source := []executor.ExecutorSchema{schemaFixture("alpha", "a", "First"), {Executor: "no kinds"}}
 	want := []executor.ExecutorSchema{schemaFixture("alpha", "a", "First"), {Executor: "no kinds"}}
 	got := executor.CloneExecutorSchemas(source)
-	if got == nil {
-		// PENDING_IMPL: independently own the slices and payload bytes at every level.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, want, got)
 	mutateSchemaSnapshot(got)
 	require.Equal(t, want, source)
@@ -66,10 +62,6 @@ func TestBuiltinExecutorSchemaAggregation(t *testing.T) {
 	require.NoError(t, registry.Register("plain", &schemaRoute{route: "plain"}))
 	require.Equal(t, []string{"a", "plain", "z"}, registry.SupportedExecutors())
 	provider, ok := any(registry).(executor.SchemaProvider)
-	if !ok {
-		// PENDING_IMPL: expose only normalized, unique schemas for registered owners.
-		t.Skip("pending implementation in next worker")
-	}
 	require.True(t, ok, "builtin must implement SchemaProvider")
 	want := []executor.ExecutorSchema{schemaFixture("alpha", "a", "A"), schemaFixture("alpha", "z", "Z in alpha"), schemaFixture("zeta", "z", "Z")}
 	got := provider.ExecutorSchemas()
@@ -109,15 +101,29 @@ func TestCompositeExecutorSchemaSnapshotOwnership(t *testing.T) {
 	want := []executor.ExecutorSchema{schemaFixture("alpha", "job", "Job")}
 	require.Equal(t, want, source.ExecutorSchemas())
 	provider, ok := any(c).(executor.SchemaProvider)
-	if !ok {
-		// PENDING_IMPL: the composite must copy even when a child retains its storage.
-		t.Skip("pending implementation in next worker")
-	}
+	require.True(t, ok, "composite must implement SchemaProvider")
 	got := provider.ExecutorSchemas()
 	require.Equal(t, want, got)
 	mutateSchemaSnapshot(got)
 	require.Equal(t, want, source.ExecutorSchemas(), "composite result aliases the child registry")
 	require.Equal(t, want, provider.ExecutorSchemas(), "composite result aliases a subsequent snapshot")
+}
+
+func TestCompositeExecutorSchemaExcludesRetiredExecutor(t *testing.T) {
+	source := &retainedSchemaRegistry{
+		BuiltinExecutor: executor.NewBuiltinExecutor(),
+		schemas: []executor.ExecutorSchema{
+			schemaFixture("alpha", "live", "Live"),
+			schemaFixture("alpha", "retired", "Retired"),
+		},
+	}
+	require.NoError(t, source.Register("live", &schemaRoute{route: "live"}))
+	composite := executor.NewCompositeExecutor(source)
+	_, ok := composite.Lookup("retired")
+	require.False(t, ok, "retired executor must not be routable")
+	provider, ok := any(composite).(executor.SchemaProvider)
+	require.True(t, ok, "composite must implement SchemaProvider")
+	require.Equal(t, []executor.ExecutorSchema{schemaFixture("alpha", "live", "Live")}, provider.ExecutorSchemas())
 }
 
 func TestCompositeExecutorSchemaAdversarial(t *testing.T) {
@@ -152,10 +158,6 @@ func TestCompositeExecutorSchemaAdversarial(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.route, out.ErrorMessage)
 			provider, ok := any(c).(executor.SchemaProvider)
-			if !ok {
-				// PENDING_IMPL: a shadowed source must never publish for the winning executor.
-				t.Skip("pending implementation in next worker")
-			}
 			require.True(t, ok, "composite must implement SchemaProvider")
 			got := provider.ExecutorSchemas()
 			require.Equal(t, tc.want, got)

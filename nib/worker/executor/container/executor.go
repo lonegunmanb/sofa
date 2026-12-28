@@ -17,10 +17,117 @@ var keepAliveCommand = []string{"/bin/sh", "-c", "trap 'exit 0' TERM INT; while 
 
 const stageTerminalEventTimeout = 5 * time.Second
 
+const (
+	containerOneshotModeSchema = `{"type":["string","null"],"enum":["","oneshot",null]}`
+	containerServiceModeSchema = `{"type":"string","enum":["service"]}`
+)
+
+const containerPayloadSchemaTemplate = `{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "command"],
+  "properties": {
+    "runtime": {"type": "string", "enum": ["", "podman", "docker", "nerdctl", "katacontainer"]},
+    "driver": {"type": "string"},
+    "image": {"type": "string", "minLength": 1},
+    "command": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "args": {"type": "array", "items": {"type": "string"}},
+    "working_dir": {
+      "type": ["string", "null"],
+      "pattern": "^(?:|/|(?:/[^/]+)+)$",
+      "allOf": [
+        {"not": {"type": "string", "pattern": "[\\\\\u0000\r\n]"}},
+        {"not": {"type": "string", "pattern": "(?:^|/)\\.\\.?(?:/|$)"}}
+      ]
+    },
+    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "network": {"type": "string", "enum": ["", "none", "bridge"]},
+    "mode": __MODE_SCHEMA__,
+    "expose_ports": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+    "readiness_probe": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "interval_seconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 300},
+        "timeout_seconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 60},
+        "success_threshold": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
+        "failure_threshold": {"type": ["integer", "null"], "minimum": 0, "maximum": 10}
+      }
+    },
+    "output_paths": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "rel_path"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "rel_path": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "grace_seconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 300}
+  }__TOP_LEVEL__
+}`
+
+func containerPayloadSchema(kind string) json.RawMessage {
+	mode := containerOneshotModeSchema
+	topLevel := ""
+	if kind == "service" {
+		mode = containerServiceModeSchema
+		topLevel = `,"allOf":[{"required":["mode"]}]`
+	}
+	return json.RawMessage(strings.NewReplacer(
+		"__MODE_SCHEMA__", mode,
+		"__TOP_LEVEL__", topLevel,
+	).Replace(containerPayloadSchemaTemplate))
+}
+
 type containerExecutor struct{}
 
 // New returns the built-in sandbox.container task executor.
 func New() executor.TaskExecutor { return containerExecutor{} }
+
+// ExecutorSchemas reports the built-in sandbox.container task kind catalog.
+func (containerExecutor) ExecutorSchemas() []executor.ExecutorSchema {
+	oneshotStages := []executor.StageDefinition{
+		{ID: "prepare", Label: "Prepare", Color: "#6366f1"},
+		{ID: "pull", Label: "Pull", Color: "#0ea5e9"},
+		{ID: "run", Label: "Run", Color: "#22c55e"},
+		{ID: "collect_outputs", Label: "Collect Outputs", Color: "#f59e0b"},
+	}
+	serviceStages := []executor.StageDefinition{
+		{ID: "prepare", Label: "Prepare", Color: "#6366f1"},
+		{ID: "pull", Label: "Pull", Color: "#0ea5e9"},
+		{ID: "run", Label: "Run", Color: "#22c55e"},
+	}
+	return []executor.ExecutorSchema{{
+		Service:     "nib",
+		Executor:    ExecutorName,
+		DisplayName: "Container Sandbox",
+		Version:     "v1",
+		TaskKinds: []executor.TaskKindSchema{
+			{
+				Kind:          "oneshot",
+				DisplayName:   "One-Shot Job",
+				PayloadSchema: containerPayloadSchema("oneshot"),
+				Stages:        oneshotStages,
+				Capabilities:  executor.TaskCapabilities{Readiness: false},
+			},
+			{
+				Kind:          "service",
+				DisplayName:   "Long-Running Service",
+				PayloadSchema: containerPayloadSchema("service"),
+				Stages:        serviceStages,
+				Capabilities:  executor.TaskCapabilities{Readiness: true},
+			},
+		},
+	}}
+}
 
 func (containerExecutor) Execute(ctx context.Context, task executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
 	payload, err := decodePayload(task.Spec.Payload)

@@ -53,10 +53,6 @@ func TestWorkerSupportedSchemasOwnsSnapshot(t *testing.T) {
 	w, source := newSchemaWorker(t, Options{Registry: &fakeRegistry{}})
 	require.Equal(t, workerSchemaFixture(), source.schemas)
 	got := w.SupportedSchemas()
-	if got == nil {
-		// PENDING_IMPL: publish a snapshot that owns schema bytes and nested stages.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, workerSchemaFixture(), got)
 	got[0].TaskKinds[0].PayloadSchema[0] = '['
 	got[0].TaskKinds[0].Stages[0].ID = "mutated"
@@ -81,10 +77,6 @@ func TestRegisterOnceSchemaSyncBestEffort(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls, warnings = recordWorkerSchemaSync(t, tc.err, tc.waitForTimeout)
 			})
-			if len(calls) == 0 {
-				// PENDING_IMPL: sync once after unlocked registration, with a 5s budget.
-				t.Skip("pending implementation in next worker")
-			}
 			assertWorkerSchemaSync(t, calls, warnings, tc.err)
 		})
 	}
@@ -158,11 +150,17 @@ func recordWorkerSchemaSync(t *testing.T, syncErr error, waitForTimeout bool) ([
 	if waitForTimeout && len(calls) != 0 {
 		require.Len(t, calls, 1)
 		require.Equal(t, start, time.Now(), "registration must return before advancing the clock")
-		require.Empty(t, warnings, "schema sync must still be in flight")
+		mu.Lock()
+		pendingWarnings := append([]string(nil), warnings...)
+		mu.Unlock()
+		require.Empty(t, pendingWarnings, "schema sync must still be in flight")
 		<-time.After(5 * time.Second) // Advance only the synctest clock to the sync deadline.
 		synctest.Wait()
 	}
-	return calls, warnings
+	mu.Lock()
+	warningsSnapshot := append([]string(nil), warnings...)
+	mu.Unlock()
+	return calls, warningsSnapshot
 }
 
 func assertWorkerSchemaSync(t *testing.T, calls []schemaSyncObservation, warnings []string, syncErr error) {
@@ -179,4 +177,105 @@ func assertWorkerSchemaSync(t *testing.T, calls []schemaSyncObservation, warning
 	} else {
 		require.Equal(t, []string{"sync executor schemas: " + syncErr.Error()}, warnings)
 	}
+}
+
+type qc295dReadRegistry struct {
+	*workerSchemaRegistry
+	read func() []executor.ExecutorSchema
+}
+
+func (r qc295dReadRegistry) ExecutorSchemas() []executor.ExecutorSchema { return r.read() }
+
+func TestRegisterOnceDoesNotWaitForSchemaProvider(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseDiscovery := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseDiscovery()
+		readStarted := make(chan struct{})
+		published := make(chan []executor.ExecutorSchema, 1)
+		syncer := workerSchemaSyncFunc(func(_ context.Context, schemas []executor.ExecutorSchema) error {
+			published <- executor.CloneExecutorSchemas(schemas)
+			return nil
+		})
+		w, _ := newSchemaWorker(t, Options{Registry: &fakeRegistry{}, SchemaSyncer: syncer})
+		w.executors = qc295dReadRegistry{w.executors.(*workerSchemaRegistry), func() []executor.ExecutorSchema {
+			close(readStarted)
+			<-release
+			return workerSchemaFixture()
+		}}
+		done := make(chan error, 1)
+		go func() { _, err := w.RegisterOnce(t.Context()); done <- err }()
+		<-readStarted
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			t.Fatal("registration is waiting on schema discovery")
+		}
+		select {
+		case got := <-published:
+			t.Fatalf("schema publication started before discovery completed: %v", got)
+		default:
+		}
+		releaseDiscovery()
+		synctest.Wait()
+		select {
+		case got := <-published:
+			require.Equal(t, workerSchemaFixture(), got)
+		default:
+			t.Fatal("schema was not published after discovery completed")
+		}
+	})
+}
+
+func TestCatalogDoesNotRegressOnReregistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		olderStarted := make(chan struct{})
+		releaseOlder := make(chan struct{})
+		var mu sync.Mutex
+		var attempts []string
+		persisted := ""
+		syncer := workerSchemaSyncFunc(func(ctx context.Context, schemas []executor.ExecutorSchema) error {
+			version := schemas[0].Version
+			if version == "v1" {
+				close(olderStarted)
+				select {
+				case <-releaseOlder:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			mu.Lock()
+			attempts = append(attempts, version)
+			persisted = version
+			mu.Unlock()
+			return nil
+		})
+		w, src := newSchemaWorker(t, Options{Registry: &fakeRegistry{}, SchemaSyncer: syncer})
+		src.schemas[0].Version = "v1"
+		if _, err := w.RegisterOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		<-olderStarted
+		src.schemas = executor.CloneExecutorSchemas(src.schemas)
+		src.schemas[0].Version = "v2"
+		if _, err := w.RegisterOnce(t.Context()); err != nil {
+			close(releaseOlder)
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		mu.Lock()
+		require.Empty(t, attempts, "v1 must still be in flight when re-registration returns")
+		mu.Unlock()
+		close(releaseOlder)
+		synctest.Wait()
+		mu.Lock()
+		gotAttempts := append([]string(nil), attempts...)
+		gotPersisted := persisted
+		mu.Unlock()
+		require.Equal(t, []string{"v1", "v2"}, gotAttempts)
+		require.Equal(t, "v2", gotPersisted)
+	})
 }

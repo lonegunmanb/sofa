@@ -155,10 +155,6 @@ func TestProcessExecutorSchemaHandshakeAdversarial(t *testing.T) {
 	assertSchemaPluginOwner(t, pe, plugs[0])
 	provider, ok := any(pe).(executor.SchemaProvider)
 	t.Run("normalize and retain only owned definitions", func(t *testing.T) {
-		if !ok {
-			// PENDING_IMPL: only schemas owned by the two live, verified plugins are visible.
-			t.Skip("pending implementation in next worker")
-		}
 		require.True(t, ok, "process executor must implement SchemaProvider")
 		want := []executor.ExecutorSchema{schemaFromWireWant("alpha", "removed.exec", "Removed"), schemaFromWireWant("beta", "other.exec", "Other"), wantWinner}
 		got := provider.ExecutorSchemas()
@@ -176,10 +172,6 @@ func TestProcessExecutorSchemaHandshakeAdversarial(t *testing.T) {
 		}
 		assertSchemaPluginOwner(t, pe, plugs[1])
 		require.Equal(t, []string{"other.exec", "shared.exec", "silent.exec"}, pe.SupportedExecutors())
-		if !ok {
-			// PENDING_IMPL: dead plugins lose all of their advertised schemas.
-			t.Skip("pending implementation in next worker")
-		}
 		require.True(t, ok, "process executor must implement SchemaProvider")
 		require.Equal(t, []executor.ExecutorSchema{schemaFromWireWant("beta", "other.exec", "Other"), schemaFromWireWant("beta", "shared.exec", "Fallback"), schemaFromWireWant("beta", "silent.exec", "Silent fallback")}, provider.ExecutorSchemas())
 	})
@@ -204,10 +196,6 @@ func TestProcessExecutorSchemaHandshakeSparseProto(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, pe.attach(inst))
 	provider, ok := any(pe).(executor.SchemaProvider)
-	if !ok {
-		// PENDING_IMPL: skip nil elements, zero nil capabilities, and own the incoming payload bytes.
-		t.Skip("pending implementation in next worker")
-	}
 	require.True(t, ok, "process executor must implement SchemaProvider")
 	kind.PayloadSchemaJson[0] = '['
 	want := schemaFromWireWant("alpha", "sparse.exec", "Sparse")

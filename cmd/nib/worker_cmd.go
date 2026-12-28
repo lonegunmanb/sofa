@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -615,6 +617,10 @@ func newTaskWorker(
 	prep *workerPrepared,
 	provider worker.DaprClientProvider,
 ) (*worker.TaskWorker, error) {
+	schemaSyncer, err := newWorkerSchemaSyncer(cfg)
+	if err != nil {
+		return nil, err
+	}
 	executors, err := buildWorkerExecutors(ctx, cmd, cfg, prep)
 	if err != nil {
 		return nil, err
@@ -624,10 +630,15 @@ func newTaskWorker(
 		closeWorkerExecutors(executors)
 		return nil, err
 	}
+	var warnWriter io.Writer
+	if cmd != nil {
+		warnWriter = cmd.ErrOrStderr()
+	}
 	w, err := worker.NewTaskWorker(worker.Options{
 		ProcessID:                prep.processID,
 		AppID:                    prep.appID,
 		Executors:                executors,
+		SchemaSyncer:             schemaSyncer,
 		Capacity:                 prep.capacity,
 		Taints:                   append([]string(nil), prep.taints...),
 		HeartbeatInterval:        cfg.heartbeatInterval,
@@ -643,12 +654,112 @@ func newTaskWorker(
 		HostHelpers:              workerHostHelpers(),
 		SandboxEngine:            sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
 		SandboxPolicy:            sandboxPolicy,
+		Warnf:                    func(format string, args ...any) { warnWorkerWriter(warnWriter, format, args...) },
 	})
 	if err != nil {
 		closeWorkerExecutors(executors)
 		return nil, err
 	}
 	return w, nil
+}
+
+func newWorkerSchemaSyncer(cfg workerConfig) (worker.SchemaSyncer, error) {
+	serverURL, err := validateWorkerServerURL(cfg.serverURL)
+	if err != nil {
+		return nil, err
+	}
+	if serverURL == "" {
+		return nil, nil
+	}
+	apiClient := client.New(serverURL, cfg.serverToken)
+	apiClient.HTTPClient = newWorkerSchemaHTTPClient()
+	return &clientSchemaSyncer{client: apiClient}, nil
+}
+
+func newWorkerSchemaHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       client.DefaultHTTPTimeout,
+		CheckRedirect: workerSchemaRedirect,
+	}
+}
+
+func workerSchemaRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("nib worker: stopped after 10 schema sync redirects")
+	}
+	if req == nil || req.URL == nil || len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return errors.New("nib worker: invalid schema sync redirect")
+	}
+	if req.URL.User != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") ||
+		!sameWorkerOrigin(via[0].URL, req.URL) {
+		return errors.New("nib worker: refusing schema sync redirect outside configured server origin")
+	}
+	return nil
+}
+
+type clientSchemaSyncer struct {
+	client *client.Client
+}
+
+func (s *clientSchemaSyncer) SyncSchemas(ctx context.Context, schemas []executor.ExecutorSchema) error {
+	if s == nil || s.client == nil {
+		return errors.New("nib worker: schema syncer client is unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var errs []error
+	for _, schema := range schemas {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if _, err := s.client.PutSchema(ctx, schemaToClient(schema)); err != nil {
+			errs = append(errs, fmt.Errorf("sync schema %s/%s: %w",
+				strings.TrimSpace(schema.Service), strings.TrimSpace(schema.Executor), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func schemaToClient(in executor.ExecutorSchema) client.ExecutorSchema {
+	out := client.ExecutorSchema{
+		Service:     in.Service,
+		Executor:    in.Executor,
+		DisplayName: in.DisplayName,
+		Version:     in.Version,
+	}
+	if in.TaskKinds != nil {
+		out.TaskKinds = make([]client.TaskKindSchema, len(in.TaskKinds))
+		for i, kind := range in.TaskKinds {
+			out.TaskKinds[i] = taskKindSchemaToClient(kind)
+		}
+	}
+	return out
+}
+
+func taskKindSchemaToClient(in executor.TaskKindSchema) client.TaskKindSchema {
+	out := client.TaskKindSchema{
+		Kind:          in.Kind,
+		DisplayName:   in.DisplayName,
+		Description:   in.Description,
+		Icon:          in.Icon,
+		PayloadSchema: bytes.Clone(in.PayloadSchema),
+		Capabilities: client.TaskCapabilities{
+			Checkpoint: in.Capabilities.Checkpoint,
+			Pause:      in.Capabilities.Pause,
+			Decision:   in.Capabilities.Decision,
+			LiveQuery:  in.Capabilities.LiveQuery,
+			Readiness:  in.Capabilities.Readiness,
+		},
+	}
+	if in.Stages != nil {
+		out.Stages = make([]client.StageDefinition, len(in.Stages))
+		for i, stage := range in.Stages {
+			out.Stages[i] = client.StageDefinition{ID: stage.ID, Label: stage.Label, Color: stage.Color}
+		}
+	}
+	return out
 }
 
 type clientBlobPresigner struct {
@@ -849,10 +960,17 @@ func printWorkerBanner(cmd *cobra.Command, w *worker.TaskWorker, listen string) 
 }
 
 func warnWorker(cmd *cobra.Command, format string, args ...any) {
-	if cmd == nil || cmd.ErrOrStderr() == nil {
+	if cmd == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "nib worker: warning: "+format+"\n", args...)
+	warnWorkerWriter(cmd.ErrOrStderr(), format, args...)
+}
+
+func warnWorkerWriter(writer io.Writer, format string, args ...any) {
+	if writer == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(writer, "nib worker: warning: "+format+"\n", args...)
 }
 
 func lookupWorkerTaintEnv() (string, bool) {

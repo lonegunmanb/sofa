@@ -46,12 +46,6 @@ func TestContainerExecutorSchemaMatchesPayloadAndStageWire(t *testing.T) {
 				assertContainerDecoderPayloads(t, payloads)
 			})
 			provider, ok := any(exec).(executor.SchemaProvider)
-			if !ok {
-				// PENDING_IMPL: compare discovery to the real payload and events above.
-				// Alias preserves the skip guard for the already completed Slice 287 tests.
-				pending := t
-				pending.Skip("pending implementation in next worker")
-			}
 			require.True(t, ok, "container must implement SchemaProvider")
 			schemas := provider.ExecutorSchemas()
 			require.Len(t, schemas, 1)
@@ -153,4 +147,121 @@ func assertContainerDecoderPayloads(t *testing.T, payloads []containerCatalogPay
 			}
 		})
 	}
+}
+
+func TestContainerCatalogPayloadParityWithDecoder(t *testing.T) {
+	for _, kind := range New().(executor.SchemaProvider).ExecutorSchemas()[0].TaskKinds {
+		t.Run(kind.Kind, func(t *testing.T) {
+			resolved := resolveContainerSchema(t, kind.PayloadSchema)
+			for _, tc := range []struct {
+				name, fields string
+			}{
+				{"explicit grace default", `"grace_seconds":0`},
+				{"explicit grace null", `"grace_seconds":null`},
+				{"negative grace", `"grace_seconds":-1`},
+				{"probe interval zero", `"readiness_probe":{"command":["check"],"interval_seconds":0}`},
+				{"probe timeout zero", `"readiness_probe":{"command":["check"],"timeout_seconds":0}`},
+				{"probe success threshold zero", `"readiness_probe":{"command":["check"],"success_threshold":0}`},
+				{"probe failure threshold zero", `"readiness_probe":{"command":["check"],"failure_threshold":0}`},
+				{"probe all defaults", `"readiness_probe":{"command":["check"],"interval_seconds":0,"timeout_seconds":0,"success_threshold":0,"failure_threshold":0}`},
+				{"null optional probe", `"readiness_probe":null`},
+				{"relative working directory", `"working_dir":"app"`},
+				{"parent working directory", `"working_dir":"/app/../other"`},
+				{"unclean working directory", `"working_dir":"/app/"`},
+				{"absolute working directory", `"working_dir":"/app"`},
+				{"null working directory", `"working_dir":null`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					raw := `{"image":"busybox","command":["work"],"mode":"` + kind.Kind + `",` + tc.fields + `}`
+					var value any
+					require.NoError(t, json.Unmarshal([]byte(raw), &value))
+					_, decoderErr := decodePayload(json.RawMessage(raw))
+					schemaErr := resolved.Validate(value)
+					require.Equal(t, decoderErr == nil, schemaErr == nil,
+						"decoder=%v; catalog=%v", decoderErr, schemaErr)
+				})
+			}
+			for _, tc := range []struct {
+				name, fields string
+				wantAccepted bool
+			}{
+				{"absolute working directory accepted", `"working_dir":"/app"`, true},
+				{"relative working directory rejected", `"working_dir":"app"`, false},
+				{"zero grace accepted", `"grace_seconds":0`, true},
+				{"zero probe settings accepted", `"readiness_probe":{"command":["check"],"interval_seconds":0,"timeout_seconds":0,"success_threshold":0,"failure_threshold":0}`, true},
+				{"null probe accepted", `"readiness_probe":null`, true},
+				{"null working directory accepted", `"working_dir":null`, true},
+				{"negative grace rejected", `"grace_seconds":-1`, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					raw := `{"image":"busybox","command":["work"],"mode":"` + kind.Kind + `",` + tc.fields + `}`
+					var value any
+					require.NoError(t, json.Unmarshal([]byte(raw), &value))
+					require.Equal(t, tc.wantAccepted, resolved.Validate(value) == nil)
+					_, decoderErr := decodePayload(json.RawMessage(raw))
+					require.Equal(t, tc.wantAccepted, decoderErr == nil)
+				})
+			}
+		})
+	}
+}
+
+func TestContainerCatalogKindStageParity(t *testing.T) {
+	schemas := New().(executor.SchemaProvider).ExecutorSchemas()[0].TaskKinds
+	for _, kind := range schemas {
+		t.Run(kind.Kind, func(t *testing.T) {
+			resolved := resolveContainerSchema(t, kind.PayloadSchema)
+			for _, tc := range []struct {
+				name, raw    string
+				wantAccepted bool
+			}{
+				{"mode omitted", `{"image":"busybox","command":["work"]}`, kind.Kind == "oneshot"},
+				{"explicit oneshot", `{"image":"busybox","command":["work"],"mode":"oneshot"}`, kind.Kind == "oneshot"},
+				{"explicit service", `{"image":"busybox","command":["work"],"mode":"service"}`, kind.Kind == "service"},
+				{"null mode", `{"image":"busybox","command":["work"],"mode":null}`, kind.Kind == "oneshot"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var value any
+					require.NoError(t, json.Unmarshal([]byte(tc.raw), &value))
+					schemaErr := resolved.Validate(value)
+					require.Equal(t, tc.wantAccepted, schemaErr == nil, "schema error: %v", schemaErr)
+					if schemaErr != nil {
+						return
+					}
+					task, rt := setup(t, tc.raw)
+					task.Spec.TaskKind = kind.Kind
+					events := &eventSpy{}
+					rt.events = events
+					_, err := New().Execute(t.Context(), task, rt)
+					require.NoError(t, err)
+					var actual []string
+					for _, event := range events.snapshot() {
+						if event.Type != "nib.task.stage" {
+							continue
+						}
+						var stage stageWire
+						require.NoError(t, json.Unmarshal(event.Payload, &stage))
+						if stage.Status == "running" {
+							actual = append(actual, stage.ID)
+						}
+					}
+					assertContainerCatalogStages(t, kind.Stages, actual)
+					if kind.Kind == "oneshot" {
+						require.Contains(t, actual, "collect_outputs")
+					} else {
+						require.NotContains(t, actual, "collect_outputs")
+					}
+				})
+			}
+		})
+	}
+}
+
+func resolveContainerSchema(t *testing.T, raw json.RawMessage) *jsonschema.Resolved {
+	t.Helper()
+	var schema jsonschema.Schema
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	return resolved
 }

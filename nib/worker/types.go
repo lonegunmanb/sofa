@@ -468,6 +468,9 @@ type TaskWorker struct {
 	// publishes drain events. Both are guarded by mu.
 	registrationInFlight int
 	registrationIdle     chan struct{}
+	schemaSyncMu         sync.Mutex
+	schemaSyncPending    context.Context
+	schemaSyncRunning    bool
 }
 
 // WorkerShutdownPublisher publishes graceful-shutdown lifecycle events to the

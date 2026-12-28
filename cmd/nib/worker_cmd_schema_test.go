@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,10 +154,8 @@ func TestWorkerSchemaCatalogBuiltInRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, before.Schemas)
 	warnings := registerSchemaCLIWorker(t, t.Context(), url, workerSchemaAdmin, "")
-	if _, ok := any(container.New()).(executor.SchemaProvider); !ok {
-		// PENDING_IMPL: the real worker CLI writes the actual container schema through 295a validation.
-		t.Skip("pending implementation in next worker")
-	}
+	_, ok := any(container.New()).(executor.SchemaProvider)
+	require.True(t, ok, "container must implement SchemaProvider")
 	assertWorkerSchemaPUT(t, puts, workerSchemaPUT{workerBuiltinSchemaPath, http.StatusOK})
 	catalog, err := api.GetCatalog(t.Context(), "nib", "sandbox.container")
 	require.NoError(t, err)
@@ -189,10 +189,8 @@ func TestWorkerSchemaCatalogPartial403(t *testing.T) {
 	plugin := createWorkerSchemaPlugin(t)
 	url, puts := startWorkerSchemaCatalog(t, nil)
 	warnings := registerSchemaCLIWorker(t, t.Context(), url, workerSchemaController, plugin)
-	if _, ok := any(container.New()).(executor.SchemaProvider); !ok {
-		// PENDING_IMPL: the real 403 is warned about, but a later authorized write succeeds.
-		t.Skip("pending implementation in next worker")
-	}
+	_, ok := any(container.New()).(executor.SchemaProvider)
+	require.True(t, ok, "container must implement SchemaProvider")
 	assertWorkerSchemaPUT(t, puts, workerSchemaPUT{workerBuiltinSchemaPath, http.StatusForbidden})
 	assertWorkerSchemaPUT(t, puts, workerSchemaPUT{workerTeamSchemaPath, http.StatusOK})
 	warning := awaitWorkerSchemaEvent(t, warnings, "schema sync warning after 403")
@@ -221,10 +219,8 @@ func TestWorkerSchemaCatalogStopsOnCancellation(t *testing.T) {
 	defer cancel()
 	url, puts := startWorkerSchemaCatalog(t, cancel)
 	warnings := registerSchemaCLIWorker(t, ctx, url, workerSchemaAdmin, plugin)
-	if _, ok := any(container.New()).(executor.SchemaProvider); !ok {
-		// PENDING_IMPL: cancellation after the first PUT never attempts or persists the second.
-		t.Skip("pending implementation in next worker")
-	}
+	_, ok := any(container.New()).(executor.SchemaProvider)
+	require.True(t, ok, "container must implement SchemaProvider")
 	assertWorkerSchemaPUT(t, puts, workerSchemaPUT{path: workerBuiltinSchemaPath})
 	warning := awaitWorkerSchemaEvent(t, warnings, "schema sync cancellation warning")
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
@@ -237,20 +233,100 @@ func TestWorkerSchemaCatalogStopsOnCancellation(t *testing.T) {
 	require.Empty(t, catalog.Schemas)
 }
 
+func TestWorkerSchemaSyncerStaysOnConfiguredOrigin(t *testing.T) {
+	var crossOriginHits atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossOriginHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer second.Close()
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("schema PUT method = %s, want PUT", r.Method)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer direct.Close()
+	schemas := []executor.ExecutorSchema{{Service: "team", Executor: "team.runner", DisplayName: "Team Runner", Version: "v1"}}
+	syncer, err := newWorkerSchemaSyncer(workerConfig{serverURL: direct.URL})
+	require.NoError(t, err)
+	require.NotNil(t, syncer)
+	require.NoError(t, syncer.SyncSchemas(t.Context(), schemas))
+
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, second.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirecting.Close()
+	syncer, err = newWorkerSchemaSyncer(workerConfig{serverURL: redirecting.URL})
+	require.NoError(t, err)
+	err = syncer.SyncSchemas(t.Context(), schemas)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refusing schema sync redirect")
+	require.Zero(t, crossOriginHits.Load())
+}
+
 func createWorkerSchemaPlugin(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("CLI subprocess fixture uses a POSIX launcher")
-	}
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	path := filepath.Join(t.TempDir(), "catalog-plugin")
-	quotedExe := "'" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "'"
-	script := `#!/bin/sh
-exec ` + quotedExe + ` -test.run='^TestWorkerSchemaCatalogPluginChild$'
-`
-	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+	name := workerSchemaPluginName
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(t.TempDir(), name)
+	if runtime.GOOS != "windows" {
+		if err := os.Link(exe, path); err == nil {
+			return path
+		}
+	}
+	data, err := os.ReadFile(exe)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o700))
 	return path
+}
+
+const workerSchemaPluginName = "slice295d-schema-plugin"
+
+func init() {
+	endpoint := os.Getenv("NIB_EXECUTOR_ENDPOINT")
+	if endpoint == "" || !isWorkerSchemaPluginExecutable() {
+		return
+	}
+	if err := serveWorkerSchemaPlugin(context.Background(), endpoint); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func isWorkerSchemaPluginExecutable() bool {
+	if len(os.Args) == 0 {
+		return false
+	}
+	base := filepath.Base(os.Args[0])
+	return base == workerSchemaPluginName || base == workerSchemaPluginName+".exe"
+}
+
+func serveWorkerSchemaPlugin(ctx context.Context, endpoint string) error {
+	network, address, ok := strings.Cut(endpoint, "://")
+	if !ok || address == "" {
+		return fmt.Errorf("unexpected executor endpoint %q", endpoint)
+	}
+	lis, err := (&net.ListenConfig{}).Listen(ctx, network, address)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lis.Close() }()
+	if network == "unix" {
+		if err := os.Chmod(address, 0o600); err != nil {
+			return err
+		}
+	}
+	grpcServer := grpc.NewServer()
+	pb.RegisterExecutorPluginServer(grpcServer, catalogSchemaPlugin{})
+	return grpcServer.Serve(lis)
 }
 
 func TestWorkerSchemaCatalogPluginChild(t *testing.T) {

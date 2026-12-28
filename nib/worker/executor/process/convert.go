@@ -1,6 +1,7 @@
 package process
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,4 +79,62 @@ func outcomeFromEvent(event *nibexecutorv1.ExecuteEvent) (executor.Outcome, bool
 	}
 	outcome, err := outcomeFromProto(terminal.Outcome)
 	return outcome, true, err
+}
+
+func executorSchemasFromProto(in []*nibexecutorv1.ExecutorSchema) []executor.ExecutorSchema {
+	var out []executor.ExecutorSchema
+	for _, schema := range in {
+		if schema == nil {
+			continue
+		}
+		var kinds []executor.TaskKindSchema
+		for _, kind := range schema.TaskKinds {
+			if converted, ok := taskKindSchemaFromProto(kind); ok {
+				kinds = append(kinds, converted)
+			}
+		}
+		out = append(out, executor.ExecutorSchema{
+			Service:     schema.Service,
+			Executor:    schema.Executor,
+			DisplayName: schema.DisplayName,
+			Version:     schema.Version,
+			TaskKinds:   kinds,
+		})
+	}
+	return out
+}
+
+func taskKindSchemaFromProto(kind *nibexecutorv1.TaskKindSchema) (executor.TaskKindSchema, bool) {
+	if kind == nil {
+		return executor.TaskKindSchema{}, false
+	}
+	var stages []executor.StageDefinition
+	for _, stage := range kind.Stages {
+		if stage == nil {
+			continue
+		}
+		stages = append(stages, executor.StageDefinition{ID: stage.Id, Label: stage.Label, Color: stage.Color})
+	}
+	return executor.TaskKindSchema{
+		Kind:          kind.Kind,
+		DisplayName:   kind.DisplayName,
+		Description:   kind.Description,
+		Icon:          kind.Icon,
+		PayloadSchema: bytes.Clone(kind.PayloadSchemaJson),
+		Stages:        stages,
+		Capabilities:  taskCapabilitiesFromProto(kind.Capabilities),
+	}, true
+}
+
+func taskCapabilitiesFromProto(caps *nibexecutorv1.TaskCapabilities) executor.TaskCapabilities {
+	if caps == nil {
+		return executor.TaskCapabilities{}
+	}
+	return executor.TaskCapabilities{
+		Checkpoint: caps.Checkpoint,
+		Pause:      caps.Pause,
+		Decision:   caps.Decision,
+		LiveQuery:  caps.LiveQuery,
+		Readiness:  caps.Readiness,
+	}
 }
