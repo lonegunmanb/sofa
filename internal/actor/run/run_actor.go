@@ -90,7 +90,10 @@ type RunOptions struct {
 	EventsTopic          string
 	ReconcileInterval    time.Duration
 	ReconcileReminder    string
-	Clock                func() time.Time
+	// ReminderArmTimeout bounds one synchronous reconcile-reminder registration. Zero uses
+	// protocol.DefaultFastActorRPCTimeout.
+	ReminderArmTimeout time.Duration
+	Clock              func() time.Time
 	// TaskDispatcher, when set, moves the slow external side effects of a turn (branch SHA
 	// resolution, `sofa/base` anchor publication, `after` step execution and trap polling) out of
 	// the actor lock. A nil TaskDispatcher keeps every legacy synchronous path.
@@ -1108,17 +1111,7 @@ func (a *RunActor) clearPendingRunProjection(ctx context.Context, status RunStat
 }
 
 func (a *RunActor) armProjectionRetryReminder(ctx context.Context) {
-	if a.opts.ReminderScheduler == nil || a.ID() == "" {
-		return
-	}
-	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-		context.WithoutCancel(ctx),
-		RunActorType,
-		a.ID(),
-		a.opts.ReconcileReminder,
-		a.opts.ReconcileInterval,
-		a.opts.ReconcileInterval,
-	)
+	a.ensureReconcileReminder(ctx)
 }
 
 // retryPendingRunProjection retries an incomplete run projection while the run is parked or
@@ -1737,9 +1730,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		return nil, err
 	}
 	a.syncOperatorAndEvents(ctx, st)
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 
 	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "start_run"})
 	if err != nil {
@@ -1950,9 +1941,7 @@ func (a *RunActor) resumeRunInitialization(ctx context.Context, st persistedRunS
 	}
 
 	a.syncOperatorAndEvents(ctx, st)
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "resume_start_run"})
 	if err != nil {
 		return nil, err
@@ -3625,9 +3614,7 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) (bool, error) {
 	}
 	a.mu.Unlock()
 	a.syncOperatorAndEvents(ctx, cur)
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 	return true, nil
 }
 
@@ -8219,16 +8206,7 @@ func (a *RunActor) retryFallbackAdvance(ctx context.Context, guard *fallbackAdva
 		return
 	}
 	if a.opts.ClientProvider != nil {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-				ctx,
-				RunActorType,
-				a.ID(),
-				a.opts.ReconcileReminder,
-				protocol.DefaultRelayWakeDelay,
-				a.opts.ReconcileInterval,
-			)
-		}
+		a.ensureReconcileReminderDue(ctx, protocol.DefaultRelayWakeDelay)
 		return
 	}
 
@@ -8821,17 +8799,7 @@ func (a *RunActor) runMergeAdvanceAction(ctx context.Context, st persistedRunSta
 // scheduleReconcileReminder defers the post-notification reconcile to a later actor invocation
 // (Dapr reminder in distributed mode, driven explicitly by the embedder in direct mode).
 func (a *RunActor) scheduleReconcileReminder(ctx context.Context) {
-	if a.opts.ReminderScheduler == nil || a.ID() == "" {
-		return
-	}
-	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-		ctx,
-		RunActorType,
-		a.ID(),
-		a.opts.ReconcileReminder,
-		protocol.DefaultRelayWakeDelay,
-		a.opts.ReconcileInterval,
-	)
+	a.ensureReconcileReminderDue(ctx, protocol.DefaultRelayWakeDelay)
 }
 
 // PauseRun transitions the Run into PAUSING (running sessions are asked to hand in their work) or
@@ -10885,9 +10853,7 @@ func (a *RunActor) finishResumeFailedNode(
 			RunStatus:     st.Status,
 		}, nil
 	}
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "resume-failed:" + addr})
 	if err != nil {
 		return nil, err
@@ -11132,9 +11098,7 @@ func (a *RunActor) finishRerunNode(
 	a.syncOperatorAndEvents(ctx, st)
 	a.applyRerunNodeResets(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
 
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
+	a.ensureReconcileReminder(ctx)
 	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "rerun:" + targetAddr})
 	if err != nil {
 		return nil, err
@@ -11733,9 +11697,7 @@ func (a *RunActor) publishSyntheticWake(ctx context.Context, runID, addr string,
 	// An already-RUNNING Run keeps its status, so the shared transition does not schedule the
 	// recovered node on its own; the retry still has to be dispatched.
 	if evt.RunStatus == priorStatus {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-		}
+		a.ensureReconcileReminder(ctx)
 		if _, recErr := a.Reconcile(ctx, &ReconcileReq{Reason: "wake_failed:" + addr}); recErr != nil {
 			return nil, recErr
 		}
@@ -16567,15 +16529,25 @@ func (a *RunActor) resolveWritablePathsRefreshCheckpoints(
 }
 
 func (a *RunActor) ensureReconcileReminder(ctx context.Context) {
+	a.ensureReconcileReminderDue(ctx, a.opts.ReconcileInterval)
+}
+
+func (a *RunActor) ensureReconcileReminderDue(ctx context.Context, due time.Duration) {
 	if a.opts.ReminderScheduler == nil || a.ID() == "" {
 		return
 	}
+	timeout := a.opts.ReminderArmTimeout
+	if timeout <= 0 {
+		timeout = protocol.DefaultFastActorRPCTimeout
+	}
+	armCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), timeout)
+	defer cancel()
 	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-		context.WithoutCancel(ctx),
+		armCtx,
 		RunActorType,
 		a.ID(),
 		a.opts.ReconcileReminder,
-		a.opts.ReconcileInterval,
+		due,
 		a.opts.ReconcileInterval,
 	)
 }

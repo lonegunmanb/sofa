@@ -138,6 +138,19 @@
       "artifact_sha256": "73c266435188b3091e8b4c1de6fd9a867dec6be9e23b7fa4627e2b18ab3850d3",
       "distinct_states": 1161057
     },
+    "RunDispatchLiveness": {
+      "kind": "single",
+      "actors": [
+        "RunDispatchLivenessActor"
+      ],
+      "source_specs": [
+        "contracts/actors/run_dispatch_liveness_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/RunDispatchLiveness.tla",
+      "cfg_file": "verification/tla/generated/RunDispatchLiveness.cfg",
+      "artifact_sha256": "61041db7609731cb877db22df5de617c9c04ad8b528d0346977592ebb44766ec",
+      "distinct_states": 16
+    },
     "RunInterventionGit": {
       "kind": "single",
       "actors": [
