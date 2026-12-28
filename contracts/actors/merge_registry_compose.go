@@ -3,6 +3,7 @@ package actors
 import (
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorspec"
+	nibregistry "github.com/lonegunmanb/sofa/nib/contracts/registry"
 )
 
 // Compose declaration for the M2b cross-actor cluster. The file is not an actor
@@ -17,7 +18,7 @@ import (
 // compile time, so the interaction graph can never silently drift from the
 // actors it describes.
 
-//sofa:compose name=MergeRegistryCluster pattern=owner_registry owner_outbox=merge_outbox result_op=MergeResult owner_prefix=Merge specs=merge_spec.go,registry_spec.go
+//sofa:compose name=MergeRegistryCluster pattern=owner_registry owner_outbox=merge_outbox result_op=MergeResult owner_prefix=Merge specs=merge_spec.go,../../nib/contracts/registry/registry_spec.go
 //tla:model_set Workers = {w1}
 //tla:model_set Tickets = {t1, t2}
 //tla:model_set Claims = {c1, c2}
@@ -115,7 +116,7 @@ func ComposeMergeAndRegistry(c *actorspec.ClusterCtx, merge MergeRegistryBinding
 // claim that is neither held nor awaiting release. PendingReleases carries the
 // durable ticket ids whose exact granted key the domain will release, so the
 // in-flight ticket itself is the local projection of that obligation.
-func ClusterInv_InFlightClaimConsistent(merge MergeRegistryView, reg RegistryCtrl) bool {
+func ClusterInv_InFlightClaimConsistent(merge MergeRegistryView, reg nibregistry.RegistryCtrl) bool {
 	if merge.InFlight == "none" || merge.InFlightClaim == "none" {
 		return merge.InFlight == "none" && merge.InFlightClaim == "none"
 	}
@@ -132,7 +133,7 @@ func ClusterInv_InFlightClaimConsistent(merge MergeRegistryView, reg RegistryCtr
 // The focused merge_claim_timing_spec.go model locks the same ActiveSlots == 0
 // guarantee across retry acquisitions and the immutable first IssuedAt that
 // prevents a lost ClaimSlot RPC from refreshing its deadline.
-func ClusterLive_NoLeakedClaimWhenIdle(merge MergeRegistryView, reg RegistryCtrl, env ClusterEnv) bool {
+func ClusterLive_NoLeakedClaimWhenIdle(merge MergeRegistryView, reg nibregistry.RegistryCtrl, env ClusterEnv) bool {
 	idle := env.Quiet && merge.InFlight == "none" && len(merge.Queue) == 0
 	return actorspec.LeadsTo(idle, actorspec.AllClaimsReleased(reg.ClaimWorker))
 }

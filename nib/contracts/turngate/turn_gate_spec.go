@@ -153,7 +153,7 @@ func OnObservePre(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req 
 		if slot == 0 {
 			actorspec.MapSet(&ctrl.Slots, req.ToolCall, 1)
 			actorspec.MapSet(&ctrl.Accounted, req.ToolCall, true)
-			ctrl.InFlightNonHost = ctrl.InFlightNonHost + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.InFlightNonHost = ctrl.InFlightNonHost + 1
 		}
 		if ctrl.Decision != "DENY" {
 			ctrl.Decision = "ALLOW"
@@ -163,10 +163,10 @@ func OnObservePre(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req 
 			actorspec.MapSet(&ctrl.ApprovedSteps, req.ToolCall, ctrl.ModelStepSeq)
 			actorspec.MapSet(&ctrl.ExpectsStream, req.ToolCall, true)
 			if ctrl.ActiveReservations == 0 {
-				ctrl.ActiveReservations = ctrl.ActiveReservations + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+				ctrl.ActiveReservations = ctrl.ActiveReservations + 1
 			}
 			if ctrl.QuotaCharges == 0 {
-				ctrl.QuotaCharges = ctrl.QuotaCharges + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+				ctrl.QuotaCharges = ctrl.QuotaCharges + 1
 			}
 		}
 		return ObservePreResponse{Decision: ctrl.Decision}
@@ -179,7 +179,7 @@ func OnObservePre(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req 
 		if actorspec.MapGet(ctrl.Accounted, req.ToolCall) {
 			actorspec.MapSet(&ctrl.Accounted, req.ToolCall, false)
 			if ctrl.InFlightNonHost > 0 {
-				ctrl.InFlightNonHost = ctrl.InFlightNonHost - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+				ctrl.InFlightNonHost = ctrl.InFlightNonHost - 1
 			}
 		}
 		return ObservePreResponse{Decision: "DENY"}
@@ -220,7 +220,7 @@ func OnObservePost(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req
 	if actorspec.MapGet(ctrl.Accounted, req.ToolCall) {
 		actorspec.MapSet(&ctrl.Accounted, req.ToolCall, false)
 		if ctrl.InFlightNonHost > 0 {
-			ctrl.InFlightNonHost = ctrl.InFlightNonHost - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.InFlightNonHost = ctrl.InFlightNonHost - 1
 		}
 	}
 	return ObservePostResponse{Recorded: slot != 0}
@@ -230,7 +230,7 @@ func OnObservePost(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req
 func OnObserveModelStep(s *actorspec.Ctx, ctrl *TurnGateCtrl, dom TurnGateDomain, req ObserveModelStepRequest) ObserveModelStepResponse {
 	s.Require(ctrl.ModelStepSeq < 2)
 	dom.ObserveModelStep(ctrl, req)
-	ctrl.ModelStepSeq = ctrl.ModelStepSeq + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+	ctrl.ModelStepSeq = ctrl.ModelStepSeq + 1
 	if ctrl.ModelStepSeq >= 1 {
 		ctrl.HandoffCheckpointReady = true
 	}

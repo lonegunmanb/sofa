@@ -9,7 +9,7 @@
 // PendingReleases obligation. The rich transitions live in
 // nib/actor/task/domain; every control projection below is total so a domain
 // verdict that disagrees can never fail a production turn.
-package actors
+package task
 
 import (
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
@@ -564,7 +564,7 @@ func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			(ctrl.Status == "DECISION_ANSWERED" || ctrl.Status == "PAUSED" ||
 				(ctrl.Status == "PAUSING" && ctrl.DecisionAnswered && ctrl.DecisionPresent) ||
 				(ctrl.Status == "PAUSING" && !ctrl.WaitForHumanAfterRelease && !ctrl.DecisionAnswered)) &&
-			(!(ctrl.Status == "DECISION_ANSWERED" || (ctrl.DecisionPresent && ctrl.DecisionAnswered)) || req.DecisionID == ctrl.DecisionID) {
+			(!(ctrl.Status == "DECISION_ANSWERED" || (ctrl.DecisionPresent && ctrl.DecisionAnswered)) || req.DecisionID == ctrl.DecisionID) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated disjunction for specgen lowering
 			if ctrl.Status == "PAUSING" {
 				ctrl.RequeueAfterRelease = true
 			} else {

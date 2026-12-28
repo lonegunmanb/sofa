@@ -20,7 +20,7 @@
 // projection that disagrees with the domain can never fail a production turn.
 // Input validation and the DEAD re-registration sentinel are domain errors, so
 // they are never modelled as an s.Require firewall.
-package actors
+package registry
 
 import (
 	"time"
@@ -327,7 +327,7 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			}
 		}
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 && proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
-			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.LeaseGen < ctrl.DrainGen) {
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.LeaseGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.LeaseGen)
 		}
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
@@ -381,12 +381,12 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
 			proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			proj.LeaseGen >= ctrl.OwnerPendingGen[proj.OwnerKey] &&
-			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) {
+			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 		}
 		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
-			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
 		}
 	case regtypes.ClaimQueuedDrainRetargeted:
@@ -397,7 +397,7 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 					actorspec.MapSet(&ctrl.OwnerPendingGen, proj.DrainHolderOwner, proj.DrainHolderGen)
 					if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 						(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
-						(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+						(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 						actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
 					}
 					if !ctrl.DrainActive || ctrl.DrainHolder != proj.DrainHolderKey || ctrl.DrainOwner != proj.DrainHolderOwner || ctrl.DrainGen != proj.DrainHolderGen {
@@ -421,12 +421,12 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 		if proj.OwnerKey != "" && proj.LeaseGen > 0 &&
 			proj.LeaseGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			proj.LeaseGen >= ctrl.OwnerPendingGen[proj.OwnerKey] &&
-			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) {
+			!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey && ctrl.DrainGen < proj.LeaseGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerPendingGen, proj.OwnerKey, proj.LeaseGen)
 		}
 		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
-			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
 		}
 		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
@@ -459,7 +459,7 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 		}
 		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
-			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
 		}
 		if ctrl.DrainActive && !ctrl.ClaimHeld[ctrl.DrainHolder] {
@@ -481,7 +481,7 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 		}
 		if proj.OwnerKey != "" && proj.OwnerActiveGen > 0 && proj.OwnerActiveGen > ctrl.OwnerActiveGen[proj.OwnerKey] &&
 			(ctrl.OwnerPendingGen[proj.OwnerKey] == 0 || proj.OwnerActiveGen < ctrl.OwnerPendingGen[proj.OwnerKey]) &&
-			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) {
+			(!(ctrl.DrainActive && ctrl.DrainOwner == proj.OwnerKey) || proj.OwnerActiveGen < ctrl.DrainGen) { //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 			actorspec.MapSet(&ctrl.OwnerActiveGen, proj.OwnerKey, proj.OwnerActiveGen)
 		}
 	case regtypes.ClaimRejectedDrainRetargeted:

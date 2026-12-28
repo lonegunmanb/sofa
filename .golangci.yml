@@ -56,9 +56,15 @@ linters:
         linters:
           - funlen
           - gocognit
-          - gocritic
           - nolintlint
           - staticcheck
+      - path: ^(contracts/actors|nib/contracts)/
+        linters:
+          - gocritic
+      - path: ^nib/contracts/.*_spec\.go$
+        linters:
+          - funlen
+          - gocognit
       - path: _test\.go$
         linters:
           - bodyclose

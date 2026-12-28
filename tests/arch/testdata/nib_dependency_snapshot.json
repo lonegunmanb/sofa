@@ -136,7 +136,45 @@
         "github.com/lonegunmanb/sofa/nib/worker"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/contracts/claimgc": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/controllertask": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/contracts/depgate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/dispatcherregistry": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/registry": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/task": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/taskregistry": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actorspec"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/contracts/taskworker": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actorspec"
       ]
@@ -272,6 +310,7 @@
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/webui",
         "github.com/lonegunmanb/sofa/nib/worker",
         "github.com/lonegunmanb/sofa/nib/worker/executor"
       ]
@@ -332,6 +371,9 @@
     "github.com/lonegunmanb/sofa/nib/turnrt": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/webui": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/worker": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/registry",
@@ -378,6 +420,7 @@
         "github.com/lonegunmanb/sofa/nib/grpcutf8",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1",
+        "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
       ]

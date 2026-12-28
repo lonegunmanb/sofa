@@ -34,7 +34,7 @@ func requireIssue163TLC(t *testing.T) string {
 
 func renderIssue163TaskModel(t *testing.T, root string) ([]byte, []byte) {
 	t.Helper()
-	specPath := filepath.Join(root, "contracts", "actors", "task_spec.go")
+	specPath := filepath.Join(root, "nib", "contracts", "task", "task_spec.go")
 	ir, issues, err := specgen.Check(specPath)
 	if err != nil {
 		t.Fatalf("specgen.Check(%s): %v", specPath, err)

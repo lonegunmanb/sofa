@@ -19,7 +19,7 @@ import (
 func TestFormalTaskWorkerLossNegativeControls(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
-	ir, issues, err := specgen.Check(filepath.Join(root, "contracts", "actors", "task_spec.go"))
+	ir, issues, err := specgen.Check(filepath.Join(root, "nib", "contracts", "task", "task_spec.go"))
 	require.NoError(t, err)
 	require.Empty(t, issues)
 	tla, cfg, err := specgen.GenerateTLA(ir)

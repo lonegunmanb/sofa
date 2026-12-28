@@ -23,7 +23,7 @@ const (
 
 func renderProcessRegistryFormalModel(t *testing.T, root string) ([]byte, []byte) {
 	t.Helper()
-	specPath := filepath.Join(root, "contracts", "actors", "registry_spec.go")
+	specPath := filepath.Join(root, "nib", "contracts", "registry", "registry_spec.go")
 	ir, issues, err := specgen.Check(specPath)
 	if err != nil {
 		t.Fatalf("specgen.Check(%q): %v", specPath, err)

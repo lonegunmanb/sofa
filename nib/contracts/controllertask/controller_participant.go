@@ -1,4 +1,4 @@
-package actors
+package controllertask
 
 // Controller is the upper-layer controller participant composed by
 // ControllerTask. It is a formal-model participant anchor only: nib has no

@@ -14,8 +14,8 @@ const (
 	stage15TaskWorkerLockModel = "TaskWorkerCluster"
 	stage15TaskWorkerSpecPath  = "nib/contracts/workerstate/worker_state_spec.go"
 	stage15TaskWorkerGenPath   = "nib/worker/gen/workerstate/task_worker_machine.gen.go"
-	stage15TaskSpecPath        = "contracts/actors/task_spec.go"
-	stage15TaskComposePath     = "contracts/actors/task_worker_compose.go"
+	stage15TaskSpecPath        = "nib/contracts/task/task_spec.go"
+	stage15TaskComposePath     = "nib/contracts/taskworker/task_worker_compose.go"
 	stage15MergeSpecPath       = "contracts/actors/merge_spec.go"
 )
 

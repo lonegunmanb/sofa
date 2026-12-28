@@ -7,7 +7,7 @@
 // The bounded model uses two tasks and one worker slot (MaxSlots = 1), with a
 // single restart allowed so incarnation 1 and incarnation 2 overlap during
 // stale-dispatcher late release.
-package actors
+package dispatcherregistry
 
 import (
 	"time"
@@ -494,7 +494,7 @@ func OnDrStaleRelease(s *actorspec.Ctx, ctrl *DispatcherRegistryCtrl, dom Dispat
 	s.Require(ctrl.TaskLease[req.Task] == ctrl.StaleLeaseGen)
 	s.Require(ctrl.TaskLease[req.Task] == ctrl.RegistrySlotGen)
 	s.Require(ctrl.TaskStatus[req.Task] != "RUNNING")
-	s.Require(!(ctrl.TaskStatus[req.Task] == "LAUNCHING" && ctrl.SlotPhase == "BOUND"))
+	s.Require(!(ctrl.TaskStatus[req.Task] == "LAUNCHING" && ctrl.SlotPhase == "BOUND")) //nolint:staticcheck // QF1001: TLA+ guard keeps explicit negated conjunction for specgen lowering
 	ctrl.RegistrySlotOwner = "none"
 	ctrl.SlotPhase = "IDLE"
 	actorspec.MapSet(&ctrl.TaskLease, req.Task, 0)
@@ -548,7 +548,7 @@ func Inv_NoDoubleReleaseLiveLease(ctrl *DispatcherRegistryCtrl) bool {
 // Inv_AtMostOneActivePerSlot asserts a single-slot worker never runs or
 // launches two tasks concurrently.
 func Inv_AtMostOneActivePerSlot(ctrl *DispatcherRegistryCtrl) bool {
-	return !((ctrl.TaskStatus["t1"] == "LAUNCHING" || ctrl.TaskStatus["t1"] == "RUNNING") &&
+	return !((ctrl.TaskStatus["t1"] == "LAUNCHING" || ctrl.TaskStatus["t1"] == "RUNNING") && //nolint:staticcheck // QF1001: TLA+ invariant keeps explicit negated conjunction for specgen lowering
 		(ctrl.TaskStatus["t2"] == "LAUNCHING" || ctrl.TaskStatus["t2"] == "RUNNING"))
 }
 

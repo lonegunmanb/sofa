@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	stage15TaskWorkerCompose    = "contracts/actors/task_worker_compose.go"
+	stage15TaskWorkerCompose    = "nib/contracts/taskworker/task_worker_compose.go"
 	stage15TaskWorkerMaxStates  = 400000
 	stage15GracefulPauseOnlyCfg = `SPECIFICATION Spec
 INVARIANTS

@@ -16,8 +16,8 @@ import (
 
 const (
 	stage13FormalTimeout          = 10 * time.Minute
-	stage13TaskRegistryCompose    = "contracts/actors/task_registry_compose.go"
-	stage13ControllerTaskCompose  = "contracts/actors/controller_task_compose.go"
+	stage13TaskRegistryCompose    = "nib/contracts/taskregistry/task_registry_compose.go"
+	stage13ControllerTaskCompose  = "nib/contracts/controllertask/controller_task_compose.go"
 	stage13ClosedNeverReopenedCfg = `SPECIFICATION Spec
 INVARIANTS
   TypeOK

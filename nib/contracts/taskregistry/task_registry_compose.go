@@ -1,6 +1,9 @@
-package actors
+package taskregistry
 
-import "github.com/lonegunmanb/sofa/nib/actorspec"
+import (
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
+)
 
 // Compose declaration for the deterministic TaskActor x ProcessRegistryActor
 // cluster. The model has no logical clock and no consuming outbox: it verifies
@@ -13,7 +16,7 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 // (ClusterInv_NoSupersededPendingOrDrain), and that an unrelated queued task is
 // never starved by a ghost ActiveDrain (ClusterLive_NoGhostDrainStarvation).
 //
-//sofa:compose name=TaskRegistryCluster pattern=task_registry specs=task_spec.go,registry_spec.go
+//sofa:compose name=TaskRegistryCluster pattern=task_registry specs=../task/task_spec.go,../registry/registry_spec.go
 //tla:model_set Workers = {w1, w2}
 //tla:model_set Claims = {c1, c2, c3}
 //tla:wire_reply ClaimSlot = {Granted}
@@ -29,6 +32,24 @@ func (TaskActorRegistryBindings) ClaimSlot() {}
 
 // ReleaseSlot binds TaskActor's lease release edge to ProcessRegistryActor.
 func (TaskActorRegistryBindings) ReleaseSlot() {}
+
+// RegistryActorBindings is the callee side of the TaskActor x
+// ProcessRegistryActor cluster interaction graph. Each method is a type-level
+// anchor: the cluster generator resolves the cross-actor call from the AST, so
+// the bindings are never executed. They name the frozen production protocol
+// types of the shared registry package, so a rename of ProcessRegistryActor's
+// shared DTOs breaks this package at compile time.
+type RegistryActorBindings struct{}
+
+// OnClaimSlot binds ProcessRegistryActor.OnClaimSlot.
+func (RegistryActorBindings) OnClaimSlot(req *regtypes.ClaimSlotReq) *regtypes.ClaimSlotResp {
+	return &regtypes.ClaimSlotResp{}
+}
+
+// OnReleaseSlot binds ProcessRegistryActor.OnReleaseSlot.
+func (RegistryActorBindings) OnReleaseSlot(req *regtypes.ReleaseSlotReq) *regtypes.ReleaseSlotResp {
+	return &regtypes.ReleaseSlotResp{}
+}
 
 // ComposeTaskAndRegistry records the two synchronous TaskActor ->
 // ProcessRegistryActor edges declared by the frozen task_registry pattern.
