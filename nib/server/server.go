@@ -54,6 +54,7 @@ type Config struct {
 	Decisions              DecisionStore
 	EventJournal           EventJournalStore
 	Runs                   RunStore
+	Schemas                SchemaStore
 	StageSnapshotProvider  func(taskID string, generation uint64) json.RawMessage
 	SSEKeepaliveInterval   time.Duration
 	SSEPollInterval        time.Duration
@@ -260,6 +261,9 @@ func applyServerDefaults(cfg *Config) {
 	if cfg.Runs == nil {
 		cfg.Runs = NewMemoryRunStore(RunStoreConfig{Clock: cfg.Clock})
 	}
+	if cfg.Schemas == nil {
+		cfg.Schemas = NewMemorySchemaStore(SchemaStoreConfig{Clock: cfg.Clock})
+	}
 	if cfg.SSEKeepaliveInterval <= 0 {
 		cfg.SSEKeepaliveInterval = 15 * time.Second
 	}
@@ -355,6 +359,8 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Get("/decisions", s.handleListDecisions)
 		authed.Post("/decisions", s.handleCreateDecision)
 		authed.Post("/decisions/{id}/answer", s.handleAnswerDecision)
+		authed.Put("/schemas/{service}/{executor}", s.handlePutSchema)
+		authed.Get("/catalog", s.handleGetCatalog)
 	})
 }
 
@@ -601,6 +607,14 @@ func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
 
 // Runs returns the configured run store.
 func (s *Server) Runs() RunStore { return s.cfg.Runs }
+
+// Schemas returns the configured executor schema store.
+func (s *Server) Schemas() SchemaStore {
+	if s == nil {
+		return nil
+	}
+	return s.cfg.Schemas
+}
 
 // InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
 func (s *Server) InternalHandler() http.Handler { return s.internalMux }
@@ -867,6 +881,11 @@ func (s *Server) stopOwned(ctx context.Context) error {
 	if runs := s.Runs(); runs != nil {
 		if err := runs.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close run store: %w", err))
+		}
+	}
+	if schemas := s.Schemas(); schemas != nil {
+		if err := schemas.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close schema store: %w", err))
 		}
 	}
 	return errors.Join(errs...)

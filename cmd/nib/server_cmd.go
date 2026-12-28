@@ -58,6 +58,8 @@ type serverConfig struct {
 	eventJournalMaxAge      time.Duration
 	runStoreBackend         string
 	runStoreMaxRuns         int
+	schemaStoreBackend      string
+	schemaStoreMaxSchemas   int
 }
 
 type serverBase struct {
@@ -108,6 +110,8 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().DurationVar(&cfg.eventJournalMaxAge, "event-journal-max-age", server.DefaultEventJournalMaxAge, "maximum retained event journal age")
 	cmd.Flags().StringVar(&cfg.runStoreBackend, "run-store-backend", "file", "run store storage backend (file or dapr)")
 	cmd.Flags().IntVar(&cfg.runStoreMaxRuns, "run-store-max-runs", 1000, "maximum run records retained by the Dapr run store (other backends do not evict)")
+	cmd.Flags().StringVar(&cfg.schemaStoreBackend, "schema-store-backend", "file", "schema store storage backend (file or dapr)")
+	cmd.Flags().IntVar(&cfg.schemaStoreMaxSchemas, "schema-store-max-schemas", 256, "maximum retained executor schemas")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -143,6 +147,10 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 	if err := validateRunStoreConfig(cfg); err != nil {
 		return err
 	}
+	if err := validateSchemaStoreConfig(cfg); err != nil {
+		return err
+	}
+	cfg.schemaStoreBackend = strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
 	if path := strings.TrimSpace(cfg.authPrincipalsFile); path != "" {
 		principals, err := loadAuthPrincipalsFile(path)
 		if err != nil {
@@ -203,6 +211,17 @@ func validateRunStoreConfig(cfg serverConfig) error {
 	}
 	if cfg.runStoreMaxRuns <= 0 {
 		return fmt.Errorf("run-store-max-runs must be > 0, got %d", cfg.runStoreMaxRuns)
+	}
+	return nil
+}
+
+func validateSchemaStoreConfig(cfg serverConfig) error {
+	backend := strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
+	if backend != "file" && backend != "dapr" {
+		return fmt.Errorf("schema-store-backend must be \"file\" or \"dapr\", got %q", cfg.schemaStoreBackend)
+	}
+	if cfg.schemaStoreMaxSchemas <= 0 {
+		return fmt.Errorf("schema-store-max-schemas must be > 0, got %d", cfg.schemaStoreMaxSchemas)
 	}
 	return nil
 }
@@ -445,6 +464,12 @@ func newServerBundle(
 		_ = eventJournal.Close()
 		return nil, nil, nil, fmt.Errorf("initialize run store: %w", err)
 	}
+	schemaStore, err := newSchemaStoreForBundle(cfg, base, provider)
+	if err != nil {
+		_ = eventJournal.Close()
+		_ = runStore.Close()
+		return nil, nil, nil, fmt.Errorf("initialize schema store: %w", err)
+	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
 		PublicAddr:     cfg.listen,
@@ -469,6 +494,7 @@ func newServerBundle(
 		Decisions:              decisionStore,
 		EventJournal:           eventJournal,
 		Runs:                   runStore,
+		Schemas:                schemaStore,
 		Clock:                  base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,
@@ -479,6 +505,7 @@ func newServerBundle(
 	if err != nil {
 		_ = eventJournal.Close()
 		_ = runStore.Close()
+		_ = schemaStore.Close()
 		return nil, nil, nil, fmt.Errorf("create nib server: %w", err)
 	}
 	return srv, dispatcher, pinStore, nil
@@ -508,6 +535,33 @@ func newRunStoreForBundle(
 		return server.NewDaprRunStore(server.DaprStateClientAdapter{ClientProvider: provider}, storeCfg), nil
 	default:
 		return nil, fmt.Errorf("unknown run store backend %q", cfg.runStoreBackend)
+	}
+}
+
+func newSchemaStoreForBundle(
+	cfg serverConfig,
+	base serverBase,
+	provider server.DaprClientProvider,
+) (server.SchemaStore, error) {
+	backend := strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
+	if backend == "" {
+		backend = "file"
+	}
+	maxSchemas := cfg.schemaStoreMaxSchemas
+	if maxSchemas <= 0 {
+		maxSchemas = 256
+	}
+	storeCfg := server.SchemaStoreConfig{MaxSchemas: maxSchemas, Clock: base.clock}
+	switch backend {
+	case "file":
+		if strings.TrimSpace(base.stateDir) == "" {
+			return server.NewMemorySchemaStore(storeCfg), nil
+		}
+		return server.NewFileSchemaStore(filepath.Join(base.stateDir, "nib-schemas.json"), storeCfg)
+	case "dapr":
+		return server.NewDaprSchemaStore(server.DaprStateClientAdapter{ClientProvider: provider}, storeCfg), nil
+	default:
+		return nil, fmt.Errorf("unknown schema store backend %q", cfg.schemaStoreBackend)
 	}
 }
 
