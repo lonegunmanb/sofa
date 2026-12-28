@@ -286,7 +286,7 @@ describe('Stage 17 run detail route', () => {
   })
 })
 
-it.skip('refetches the same run topology with the new authorization after Save and Clear', async () => {
+it('refetches the same run topology with the new authorization after Save and Clear', async () => {
   history.replaceState(null, '', '/runs/r1?task=t2')
   window.dispatchEvent(new PopStateEvent('popstate'))
   const fetch = stubViewIO()

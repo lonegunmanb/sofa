@@ -93,7 +93,7 @@ async function advance(ms: number) {
 }
 
 describe('RunDetailView', () => {
-  it.skip('loads topology and catalog concurrently and forwards mixed topology and the schema index', async () => {
+  it('loads topology and catalog concurrently and forwards mixed topology and the schema index', async () => {
     const io = fakeIO()
     const pending = deferred()
     io.topology.mockReturnValueOnce(pending.promise)
@@ -116,7 +116,7 @@ describe('RunDetailView', () => {
     expect(currentRoute.value).toEqual({ name: 'runs' })
   })
 
-  it.skip('preserves topology when catalog loading fails and normalizes malformed topology collections', async () => {
+  it('preserves topology when catalog loading fails and normalizes malformed topology collections', async () => {
     const io = fakeIO()
     io.catalog.mockResolvedValueOnce(failure(503, 'Catalog unavailable'))
     const { wrapper } = detail()
@@ -134,7 +134,7 @@ describe('RunDetailView', () => {
     expect(wrapper.text()).toContain('Render run')
   })
 
-  it.skip('tracks real Back and Forward without rewriting query and only writes on selection changes', async () => {
+  it('tracks real Back and Forward without rewriting query and only writes on selection changes', async () => {
     fakeIO()
     setURL('/runs/r1?task=t1')
     navigate({ name: 'run-detail', runId: 'r1', taskId: 't2' })
@@ -175,7 +175,7 @@ describe('RunDetailView', () => {
     expect(replace).toHaveBeenCalledTimes(2)
   })
 
-  it.skip('displays and closes an unknown task deep link without clearing other query parameters', async () => {
+  it('displays and closes an unknown task deep link without clearing other query parameters', async () => {
     fakeIO()
     setURL('/runs/r1?task=missing%2F%E2%98%83&filter=keep#view')
     const { wrapper } = detail({ selectedTaskId: 'missing/☃' })
@@ -214,7 +214,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     frame(events, { type: 'task_submitted', namespace: 'team-a', payload: { task_ids: ['new-task'] } }),
   ]
 
-  it.skip('subscribes to both topics, rejects unrelated frames, and debounces each eligible frame for 300 ms', async () => {
+  it('subscribes to both topics, rejects unrelated frames, and debounces each eligible frame for 300 ms', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
     detail()
@@ -246,7 +246,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(io.topology).toHaveBeenCalledTimes(acceptedFrames.length + 2)
   })
 
-  it.skip('uses refreshed task membership and accepts taskless decisions only in the run namespace', async () => {
+  it('uses refreshed task membership and accepts taskless decisions only in the run namespace', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
     const { wrapper } = detail()
@@ -300,7 +300,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(socket.close).not.toHaveBeenCalled()
   })
 
-  it.skip('handles namespace-only events before topology exists and still accepts matching run events', async () => {
+  it('handles namespace-only events before topology exists and still accepts matching run events', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
     const pending = deferred()
@@ -320,7 +320,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
   })
 
-  it.skip.each([401, 403, 404])('clears stale topology and offers Retry after a silent %i', async (status) => {
+  it.each([401, 403, 404])('clears stale topology and offers Retry after a silent %i', async (status) => {
     vi.useFakeTimers()
     const io = fakeIO()
     const { wrapper } = detail({ selectedTaskId: 't1' })
@@ -341,7 +341,34 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
   })
 
-  it.skip('shows the initial failure panel for 5xx and retries without stale data', async () => {
+  it('clears topology when an overlapping older silent refresh is denied after a newer manual refresh fails', async () => {
+    vi.useFakeTimers()
+    const io = fakeIO()
+    const { wrapper } = detail({ selectedTaskId: 't1' })
+    await flushPromises()
+    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
+    expect(wrapper.get(inspector).text()).toContain('RUNNING')
+    const silent = deferred()
+    const manual = deferred()
+    io.topology.mockReturnValueOnce(silent.promise).mockReturnValueOnce(manual.promise)
+    io.sockets[0].sendFrame(refreshEvent)
+    await advance(300)
+    expect(io.topology).toHaveBeenCalledTimes(2)
+    await button(wrapper, /^refresh$/i).trigger('click')
+    expect(io.topology).toHaveBeenCalledTimes(3)
+    manual.resolve(failure(503, 'Topology temporarily unavailable'))
+    await flushPromises()
+    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
+    silent.resolve(failure(403, 'Run is unavailable'))
+    await flushPromises()
+    expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
+    expect(wrapper.find(inspector).exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('Run is unavailable')
+    expect(button(wrapper, /back to runs/i).isVisible()).toBe(true)
+    expect(button(wrapper, /^retry$/i).isVisible()).toBe(true)
+  })
+
+  it('shows the initial failure panel for 5xx and retries without stale data', async () => {
     const io = fakeIO()
     io.topology.mockResolvedValueOnce(failure(503, 'Topology unavailable'))
     const { wrapper } = detail()
@@ -354,7 +381,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
   })
 
-  it.skip('keeps the canvas mounted while showing a transient silent refresh warning', async () => {
+  it('keeps the canvas mounted while showing a transient silent refresh warning', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
     const { wrapper } = detail()
@@ -371,7 +398,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.text()).toMatch(/refresh.+(?:fail|unavailable)|(?:fail|unavailable).+refresh|Topology temporarily unavailable/i)
   })
 
-  it.skip.each(['runId', 'authVersion'] as const)('clears topology, timers and old requests when %s changes', async (prop) => {
+  it.each(['runId', 'authVersion'] as const)('clears topology, timers and old requests when %s changes', async (prop) => {
     vi.useFakeTimers()
     const io = fakeIO()
     const { wrapper } = detail()
@@ -407,7 +434,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.text()).toContain('New context')
   })
 
-  it.skip('refetches the catalog on auth changes and ignores a late response from the old context', async () => {
+  it('refetches the catalog on auth changes and ignores a late response from the old context', async () => {
     const io = fakeIO()
     const oldCatalog = deferred()
     const replacementSchema: ExecutorSchema = { ...catalogEntry, display_name: 'Current runner' }
@@ -437,7 +464,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('catalogIndex')).toEqual(expectedIndex)
   })
 
-  it.skip('closes the stream on unmount and cancels pending refreshes and late work', async () => {
+  it('closes the stream on unmount and cancels pending refreshes and late work', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
     const pending = deferred()
