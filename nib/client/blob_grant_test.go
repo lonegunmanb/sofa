@@ -73,8 +73,6 @@ func TestClientCreateBlobGrantWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, wire := newBlobGrantWireClient(t, http.StatusOK, `{"grant_token":"synthetic.payload","key":"ns/source/reports/item","owner_namespace":"source","target_namespace":"target","sha256":"`+digest+`","mode":"ro","expires_at":"2026-07-05T04:03:02.000000123Z"}`)
 			resp, err := c.CreateBlobGrant(t.Context(), client.CreateBlobGrantRequest{Key: clientGrantKey, TargetNamespace: "target", SHA256: tc.sha, TTL: tc.ttl})
-			// PENDING_IMPL: POST the frozen grant schema and decode all response fields.
-			t.Skip("pending implementation in next worker")
 			requireBlobGrantWireRequest(t, wire, "/api/v1/blobs/grant", tc.request)
 			require.NoError(t, err)
 			require.Equal(t, &client.CreateBlobGrantResponse{GrantToken: clientGrantToken, Key: clientGrantKey,
@@ -92,8 +90,6 @@ func TestClientPresignBlobGrantWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, wire := newBlobGrantWireClient(t, http.StatusOK, `{"url":"https://fixture.example/capability","method":"HEAD","expires_at":"2026-07-05T04:03:02Z","headers":{"X-Fixture":"value"}}`)
 			resp, err := c.PresignBlob(t.Context(), client.PresignBlobRequest{Key: clientGrantKey, Method: http.MethodHead, GrantToken: tc.token})
-			// PENDING_IMPL: carry the optional grant token on the presign JSON wire.
-			t.Skip("pending implementation in next worker")
 			requireBlobGrantWireRequest(t, wire, "/api/v1/blobs/presign", tc.request)
 			require.NoError(t, err)
 			require.Equal(t, &client.PresignBlobResponse{URL: "https://fixture.example/capability", Method: http.MethodHead,
@@ -127,8 +123,6 @@ func TestClientBlobGrantAPIErrors(t *testing.T) {
 				err, hasResponse = callErr, resp != nil
 				req = `{"key":"ns/source/reports/item","method":"GET","grant_token":"synthetic.payload"}`
 			}
-			// PENDING_IMPL: preserve HTTP status and structured API errors across the SDK.
-			t.Skip("pending implementation in next worker")
 			requireBlobGrantWireRequest(t, wire, tc.endpoint, req)
 			require.False(t, hasResponse)
 			var apiErr *client.APIError
@@ -159,8 +153,6 @@ func TestArtifactRefGrantTokenContract(t *testing.T) {
 			var decoded model.ArtifactRef
 			require.NoError(t, json.Unmarshal(raw, &decoded))
 			validationErr := decoded.Validate()
-			// PENDING_IMPL: the optional wire token round-trips and is bounded printable ASCII.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, ref, decoded)
 			if tc.token == "" {
 				require.NotContains(t, wire, "grant_token")

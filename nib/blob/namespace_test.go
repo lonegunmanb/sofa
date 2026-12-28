@@ -18,8 +18,6 @@ func TestNamespaceKeyRoundTrip(t *testing.T) {
 	const namespace, rel, want = "Team-1", "logs.v2/sub_dir/file-1", "ns/Team-1/logs.v2/sub_dir/file-1"
 	key, err := blob.NamespaceKey(namespace, rel)
 	gotNS, gotRel, ok := blob.ParseNamespaceKey(want)
-	// PENDING_IMPL: valid keys round-trip without normalization.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.Equal(t, want, key)
 	require.True(t, ok)
@@ -40,8 +38,6 @@ func TestNamespaceKeyRejectsTraversal(t *testing.T) {
 			// the same wire key can be valid with a different relative path.
 			_, err := blob.NamespaceKey(tc.namespace, tc.rel)
 			_, _, ok := blob.ParseNamespaceKey(candidate)
-			// PENDING_IMPL: reject unsafe segments in both independent APIs.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 			require.Equal(t, tc.namespace == "a/b", ok)
 		})
@@ -49,8 +45,6 @@ func TestNamespaceKeyRejectsTraversal(t *testing.T) {
 	for _, key := range []string{"/ns/a/file", "NS/a/file", "runs/a/file", "ns", "ns/a"} {
 		t.Run(key, func(t *testing.T) {
 			_, _, ok := blob.ParseNamespaceKey(key)
-			// PENDING_IMPL: only complete keys with the exact reserved prefix parse.
-			t.Skip("pending implementation in next worker")
 			require.False(t, ok)
 		})
 	}
@@ -77,8 +71,6 @@ func TestLegacyCompatPrefixAdversarial(t *testing.T) {
 		t.Run(tc.prefix+"|"+tc.key, func(t *testing.T) {
 			got, err := blob.ValidateLegacyCompatPrefix(tc.prefix)
 			match := blob.MatchesLegacyCompatPrefix(tc.key, []string{"/", tc.prefix})
-			// PENDING_IMPL: ignore invalid prefixes and match only valid legacy children.
-			t.Skip("pending implementation in next worker")
 			if tc.normalized == "" {
 				require.Error(t, err)
 			} else {
@@ -122,8 +114,6 @@ func TestGrantSignerDomainSeparation(t *testing.T) {
 	token, mintErr := signer.Mint(claims)
 	_, legacyErr := signer.Verify(legacy, claims.Key, claims.TargetNS, claims.SHA256)
 	got, verifyErr := signer.Verify(token, claims.Key, claims.TargetNS, claims.SHA256)
-	// PENDING_IMPL: both sides enforce the exact domain-separated wire signature.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, newErr)
 	require.NoError(t, mintErr)
 	require.NoError(t, verifyErr)
@@ -171,8 +161,6 @@ func TestGrantSignerVerificationOrder(t *testing.T) {
 			token := grantFixtureToken(grantTestDomain, string(payload))
 			var seen []string
 			got, err := signer.VerifyForAllowedNamespaces(token, tc.key, func(ns string) bool { seen = append(seen, ns); return tc.allow }, tc.digest)
-			// PENDING_IMPL: expiry, key, target and digest checks run in this order.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, newErr)
 			require.ErrorIs(t, err, tc.want)
 			if tc.want == nil {
@@ -232,8 +220,6 @@ func TestGrantSignerRejectsInvalidSignatureJSONAndClaims(t *testing.T) {
 			called := false
 			// Use the claim key here so a later key mismatch cannot hide a missed structural check.
 			_, err = signer.VerifyForAllowedNamespaces(token, claims.Key, func(string) bool { called = true; return true }, "")
-			// PENDING_IMPL: malformed wire data and structurally invalid claims fail before authorization.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, newErr)
 			require.ErrorIs(t, err, blob.ErrInvalidBlobGrant)
 			require.False(t, called)
@@ -257,8 +243,6 @@ func TestGrantSignerNamespaceAndMintBoundaries(t *testing.T) {
 	_, nilErr := signer.VerifyForAllowedNamespaces(token, fresh.Key, nil, "")
 	_, wrongErr := signer.Verify(token, fresh.Key, "other", "")
 	_, invalidErr := signer.Verify(token, fresh.Key, "other/ns", "")
-	// PENDING_IMPL: enforce constructor, mint and target namespace boundaries.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, newErr)
 	require.Error(t, emptyKeyErr)
 	require.NoError(t, defaultClockErr)
@@ -289,8 +273,6 @@ func TestGrantSignerRejectsInvalidMint(t *testing.T) {
 			claims := grantFixtureClaims(now)
 			change(&claims)
 			token, err := signer.Mint(claims)
-			// PENDING_IMPL: invalid claims cannot mint a token.
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, newErr)
 			require.Error(t, err)
 			require.Empty(t, token)

@@ -1,11 +1,14 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,11 +16,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -73,8 +79,6 @@ func TestBlobGrantReservedControlRoutes(t *testing.T) {
 				// If the router falls through, store availability can leak before auth.
 				srv := newTestServer(t, newGrantHTTPConfig(nil, grantFixtureTime()))
 				rec := doJSONRequest(t, srv.PublicHandler(), method, path, "", nil, nil)
-				// PENDING_IMPL: reserved control paths never dispatch object methods.
-				t.Skip("pending implementation in next worker")
 				assertGrantHTTPError(t, rec, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
 			})
 		}
@@ -88,8 +92,6 @@ func TestCreateBlobGrantChecksRoleBeforeStore(t *testing.T) {
 	unauth := doJSONRequest(t, handler, http.MethodPost, grantRoute, "", body, nil)
 	readonly := doJSONRequest(t, handler, http.MethodPost, grantRoute, grantReadToken, body, nil)
 	source := doJSONRequest(t, handler, http.MethodPost, grantRoute, grantSourceToken, body, nil)
-	// PENDING_IMPL: authenticate, then refuse readonly, then disclose store availability.
-	t.Skip("pending implementation in next worker")
 	assertGrantHTTPError(t, unauth, http.StatusUnauthorized, "UNAUTHORIZED")
 	assertGrantHTTPError(t, readonly, http.StatusForbidden, "FORBIDDEN_ROLE")
 	assertGrantHTTPError(t, source, http.StatusServiceUnavailable, "BLOB_STORE_UNAVAILABLE")
@@ -121,8 +123,6 @@ func TestCreateBlobGrantRejectsInvalidRequests(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			srv.PublicHandler().ServeHTTP(rec, req)
-			// PENDING_IMPL: strict grant input validation and namespace authorization.
-			t.Skip("pending implementation in next worker")
 			assertGrantHTTPError(t, rec, tc.status, tc.code)
 		})
 	}
@@ -150,8 +150,6 @@ func TestCreateBlobGrantMintsVerifiableClaims(t *testing.T) {
 			require.NoError(t, err)
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, grantRoute, tc.token,
 				client.CreateBlobGrantRequest{Key: grantObjectKey, TargetNamespace: "target", TTL: tc.ttl, SHA256: " " + digest + " "}, nil)
-			// PENDING_IMPL: mint read-only verified claims with the configured clock and TTL.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			resp := decodeResponse[client.CreateBlobGrantResponse](t, rec)
 			require.NotEmpty(t, resp.GrantToken)
@@ -205,8 +203,6 @@ func TestPresignBlobGrantRejectionsAdversarial(t *testing.T) {
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, grantPresignRoute, tc.caller,
 				client.PresignBlobRequest{Key: tc.key, Method: tc.method, SHA256: tc.digest, GrantToken: tc.grant}, nil)
 			require.True(t, json.Valid(rec.Body.Bytes()), "presign must return a JSON response")
-			// PENDING_IMPL: reject the grant before any store presigning or auth fallback.
-			t.Skip("pending implementation in next worker")
 			assertGrantHTTPError(t, rec, tc.status, tc.code)
 			require.Empty(t, store.getCalls)
 			require.Empty(t, store.headCalls)
@@ -234,8 +230,6 @@ func TestPresignBlobGrantTTLClampsToMinimum(t *testing.T) {
 			handler := srv.PublicHandler()
 			rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
 				client.PresignBlobRequest{Key: grantObjectKey, Method: http.MethodGet, TTL: tc.ask, GrantToken: grant}, nil)
-			// PENDING_IMPL: clamp the capability TTL for grants to any allowed namespace.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			resp := decodeResponse[client.PresignBlobResponse](t, rec)
 			require.Equal(t, now.Add(tc.want), resp.ExpiresAt)
@@ -297,8 +291,6 @@ func TestLocalBlobGrantDeadlineSurvivesClockAdvance(t *testing.T) {
 			require.NotEmpty(t, after.Body.Bytes(), "read must return object bytes or an API error")
 		}
 	}
-	// PENDING_IMPL: bound both the reported expiry and the usable lifetime of the local URL.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.WithinRange(t, response.ExpiresAt, signingTime, deadline)
 	require.NotNil(t, before, "presign response must contain a URL")
@@ -338,20 +330,16 @@ func TestDirectBlobGrantDeadlineSurvivesClockAdvance(t *testing.T) {
 	rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
 		client.PresignBlobRequest{Key: grantObjectKey, Method: http.MethodGet, TTL: time.Minute, GrantToken: grant}, nil)
 	require.True(t, json.Valid(rec.Body.Bytes()), "presign must return a JSON response")
-	// PENDING_IMPL: refuse an overlong store result or return a store URL whose actual expiry is bounded.
-	t.Skip("pending implementation in next worker")
 	require.NotEmpty(t, store.signed, "the unbound GET must exercise direct signing")
+	require.Equal(t, http.StatusOK, rec.Code)
 	response := decodeResponse[client.PresignBlobResponse](t, rec)
-	if rec.Code != http.StatusOK {
-		require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
-		require.Less(t, rec.Code, 600)
-		require.Empty(t, response.URL, "an error must not disclose a signed URL")
-		return
-	}
-	actualExpiry, ok := store.signed[response.URL]
-	require.True(t, ok, "the response must contain a URL returned by the store")
-	require.WithinRange(t, actualExpiry, signingTime, deadline)
-	require.WithinRange(t, response.ExpiresAt, signingTime, deadline)
+	parsed, err := url.Parse(response.URL)
+	require.NoError(t, err)
+	require.Equal(t, "/api/v1/blobs/"+grantObjectKey, parsed.Path)
+	require.NotEmpty(t, parsed.Query().Get("cap"), "unsafe S3 signing must fall back to a server capability")
+	_, direct := store.signed[response.URL]
+	require.False(t, direct, "an unbounded direct URL must not be released")
+	require.Equal(t, deadline, response.ExpiresAt)
 }
 
 // Combine the existing remote presigning spy with a real digest-checking object store.
@@ -395,8 +383,6 @@ func TestDigestBoundBlobGrantPresignsAndEnforcesLocally(t *testing.T) {
 			if strings.HasPrefix(target, "http://example.com/api/v1/blobs/") {
 				download = doJSONRequest(t, handler, method, target, "", nil, nil)
 			}
-			// PENDING_IMPL: digest-bound GET/HEAD never issue a direct store URL and reject the wrong object.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.NotNil(t, download)
 			require.Empty(t, store.getCalls)
@@ -431,8 +417,6 @@ func TestUnboundBlobGrantStillUsesStorePresigner(t *testing.T) {
 			grant := signHTTPGrantFixture(t, grantObjectKey, "source", "target", "", store.expires)
 			rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
 				client.PresignBlobRequest{Key: grantObjectKey, Method: method, TTL: time.Minute, GrantToken: grant}, nil)
-			// PENDING_IMPL: an unbound grant delegates to the store with capped TTL.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			response := decodeResponse[client.PresignBlobResponse](t, rec)
 			require.Equal(t, "https://s3.example/"+grantObjectKey+"?sig="+strings.ToLower(method), response.URL)
@@ -472,8 +456,6 @@ func TestBlobGrantAndObjectCapabilityAreNotInterchangeable(t *testing.T) {
 	grant := signHTTPGrantFixture(t, grantObjectKey, "source", "target", digest, now.Add(time.Minute))
 	target.RawQuery = url.Values{"cap": {grant}}.Encode()
 	asCap := doJSONRequest(t, handler, http.MethodGet, target.String(), "", nil, nil)
-	// PENDING_IMPL: real capability and grant tokens cannot substitute for one another.
-	t.Skip("pending implementation in next worker")
 	assertGrantHTTPError(t, asGrant, http.StatusForbidden, "FORBIDDEN_BLOB_GRANT")
 	assertGrantHTTPError(t, asCap, http.StatusUnauthorized, "UNAUTHORIZED")
 }
@@ -506,8 +488,6 @@ func TestBlobLegacyReadPrefixNamespaceIsolation(t *testing.T) {
 			handler := newTestServer(t, cfg).PublicHandler()
 			rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, tc.token,
 				client.PresignBlobRequest{Key: tc.key, Method: tc.method, SHA256: digest}, nil)
-			// PENDING_IMPL: namespace allowlists grant only read access to legacy children.
-			t.Skip("pending implementation in next worker")
 			calls := len(store.getCalls) + len(store.headCalls) + len(store.putCalls)
 			if tc.allow {
 				require.Equal(t, http.StatusOK, rec.Code)
@@ -517,6 +497,32 @@ func TestBlobLegacyReadPrefixNamespaceIsolation(t *testing.T) {
 				assertGrantHTTPError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 				require.Zero(t, calls)
 			}
+		})
+	}
+}
+
+func TestDevModeRestrictedPrincipalCannotReadNamespacedForeignKey(t *testing.T) {
+	now := grantFixtureTime()
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			store := &fakePresigningStore{expires: now.Add(time.Minute)}
+			cfg := newGrantHTTPConfig(store, now)
+			cfg.DevMode = true
+			handler := newTestServer(t, cfg).PublicHandler()
+			for _, key := range []string{grantObjectKey, "legacy/item"} {
+				rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
+					client.PresignBlobRequest{Key: key, Method: method}, nil)
+				assertGrantHTTPError(t, rec, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
+			}
+			require.Empty(t, store.getCalls)
+			require.Empty(t, store.headCalls)
+			cfg.BlobLegacyReadPrefixes = map[string][]string{"target": {"legacy"}}
+			allowlisted := newTestServer(t, cfg).PublicHandler()
+			legacy := doJSONRequest(t, allowlisted, http.MethodPost, grantPresignRoute, grantTargetToken,
+				client.PresignBlobRequest{Key: "legacy/item", Method: method}, nil)
+			require.Equal(t, http.StatusOK, legacy.Code)
+			require.Equal(t, method, decodeResponse[client.PresignBlobResponse](t, legacy).Method)
+			require.Equal(t, 1, len(store.getCalls)+len(store.headCalls))
 		})
 	}
 }
@@ -531,8 +537,6 @@ func TestBlobLegacyReadPrefixConfigValidation(t *testing.T) {
 			cfg := newGrantHTTPConfig(nil, grantFixtureTime())
 			cfg.BlobLegacyReadPrefixes = map[string][]string{tc.ns: {tc.prefix}}
 			srv, err := server.New(cfg)
-			// PENDING_IMPL: reject illegal namespace or prefix config at construction.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 			require.Nil(t, srv)
 		})
@@ -554,14 +558,13 @@ func TestBlobLegacyReadPrefixConfigDeepCopies(t *testing.T) {
 		client.PresignBlobRequest{Key: "other/item", Method: http.MethodGet}, nil)
 	target := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
 		client.PresignBlobRequest{Key: "runs/item", Method: http.MethodGet}, nil)
-	// PENDING_IMPL: copy both the config map and its prefix slices before serving.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, source.Code)
 	assertGrantHTTPError(t, mutated, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 	assertGrantHTTPError(t, target, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 }
 
 func TestNibServerCLIRejectsLegacyBlobPrefixFlags(t *testing.T) {
+	binary := buildNibCLIForGrantTest(t)
 	for _, flag := range []string{"*=runs/", "team=ns/"} {
 		t.Run(flag, func(t *testing.T) {
 			state := t.TempDir()
@@ -572,17 +575,349 @@ func TestNibServerCLIRejectsLegacyBlobPrefixFlags(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			// The CLI is a main package and cannot be imported across the nib boundary.
-			cmd := exec.CommandContext(ctx, "go", "run", "./cmd/nib", "server", "--dev", "--auth-principals-file=",
+			cmd := exec.CommandContext(ctx, binary, "server", "--dev", "--auth-principals-file=",
 				"--state-dir", state, "--blob-dir", blockedStore, "--blob-legacy-read-prefix", "other=runs/", "--blob-legacy-read-prefix", flag)
 			cmd.Dir = filepath.Join("..", "..")
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, ctx.Err())
-			// PENDING_IMPL: the registered repeatable flag rejects invalid entries before storage setup.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 			require.NotContains(t, string(output), "unknown flag")
 			require.NotContains(t, string(output), "initialize BlobStore")
 			require.Contains(t, strings.ToLower(string(output)), "legacy")
+		})
+	}
+}
+
+func buildNibCLIForGrantTest(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "nib-server-test-bin")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/nib")
+	cmd.Dir = filepath.Join("..", "..")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err())
+	require.NoError(t, err, string(output))
+	return binary
+}
+
+type delayedAWSCredentials struct {
+	delay time.Duration
+	creds aws.Credentials
+}
+
+func (p delayedAWSCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	timer := time.NewTimer(p.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return aws.Credentials{}, ctx.Err()
+	case <-timer.C:
+		return p.creds, nil
+	}
+}
+
+type offlineS3PresignHTTPClient struct{}
+
+func (offlineS3PresignHTTPClient) Do(*http.Request) (*http.Response, error) {
+	return nil, errors.New("offline S3 presign test must not perform network I/O")
+}
+
+type delayedS3PresignStore struct {
+	*fakePresigningStore
+	local     *blob.LocalStore
+	client    *awss3.PresignClient
+	signCalls int
+}
+
+func newDelayedS3PresignStore(t *testing.T, delay time.Duration) *delayedS3PresignStore {
+	t.Helper()
+	local, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	awsCfg := aws.Config{
+		Region: "us-east-1",
+		Credentials: aws.NewCredentialsCache(delayedAWSCredentials{
+			delay: delay,
+			creds: aws.Credentials{AccessKeyID: "AKIDTEST", SecretAccessKey: "secret"},
+		}),
+		HTTPClient: offlineS3PresignHTTPClient{},
+	}
+	client := awss3.NewFromConfig(awsCfg, func(o *awss3.Options) {
+		o.UsePathStyle = true
+		o.BaseEndpoint = aws.String("https://s3.example")
+	})
+	return &delayedS3PresignStore{
+		fakePresigningStore: &fakePresigningStore{},
+		local:               local,
+		client:              awss3.NewPresignClient(client),
+	}
+}
+
+func (s *delayedS3PresignStore) Put(ctx context.Context, key string, r io.Reader, sha string) (blob.ObjectMeta, error) {
+	return s.local.Put(ctx, key, r, sha)
+}
+
+func (s *delayedS3PresignStore) Get(ctx context.Context, key, sha string) (io.ReadCloser, blob.ObjectMeta, error) {
+	return s.local.Get(ctx, key, sha)
+}
+
+func (s *delayedS3PresignStore) Stat(ctx context.Context, key string) (blob.ObjectMeta, error) {
+	return s.local.Stat(ctx, key)
+}
+
+func (s *delayedS3PresignStore) PresignGet(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	reported := time.Now().UTC().Add(ttl)
+	s.signCalls++
+	out, err := s.client.PresignGetObject(ctx, &awss3.GetObjectInput{
+		Bucket: aws.String("sofa-bucket"),
+		Key:    aws.String(key),
+	}, func(o *awss3.PresignOptions) { o.Expires = ttl })
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	return blob.PresignedURL{URL: out.URL, Method: http.MethodGet, ExpiresAt: reported}, nil
+}
+
+func (s *delayedS3PresignStore) PresignHead(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	reported := time.Now().UTC().Add(ttl)
+	s.signCalls++
+	out, err := s.client.PresignHeadObject(ctx, &awss3.HeadObjectInput{
+		Bucket: aws.String("sofa-bucket"),
+		Key:    aws.String(key),
+	}, func(o *awss3.PresignOptions) { o.Expires = ttl })
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	return blob.PresignedURL{URL: out.URL, Method: http.MethodHead, ExpiresAt: reported}, nil
+}
+
+func TestS3GrantPresignBoundsSignedExpiry(t *testing.T) {
+	cases := []struct {
+		name, method            string
+		longLived               bool
+		deadlineTTL, requestTTL time.Duration
+		delay                   time.Duration
+	}{
+		{"GET near expiry falls back", http.MethodGet, false, 3 * time.Second, 2 * time.Second, 2500 * time.Millisecond},
+		{"HEAD near expiry falls back", http.MethodHead, false, 3 * time.Second, 2 * time.Second, 2500 * time.Millisecond},
+		{"GET long-lived returns direct", http.MethodGet, true, 10 * time.Minute, 30 * time.Second, 150 * time.Millisecond},
+		{"HEAD long-lived returns direct", http.MethodHead, true, 10 * time.Minute, 30 * time.Second, 150 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runS3GrantPresignBoundCase(t, tc.method, tc.longLived, tc.deadlineTTL, tc.requestTTL, tc.delay)
+		})
+	}
+}
+
+type clockAdvancingS3PresignStore struct {
+	*delayedS3PresignStore
+	advance func()
+}
+
+func (s *clockAdvancingS3PresignStore) PresignGet(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	defer s.advance()
+	return s.delayedS3PresignStore.PresignGet(ctx, key, ttl)
+}
+
+func (s *clockAdvancingS3PresignStore) PresignHead(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	defer s.advance()
+	return s.delayedS3PresignStore.PresignHead(ctx, key, ttl)
+}
+
+func TestS3GrantPresignRejectsExpiredGrantAfterSigning(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		advance time.Duration
+	}{
+		{"at deadline", 0},
+		{"beyond deadline", time.Nanosecond},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				runS3GrantExpiresDuringSigningCase(t, method, tc.advance)
+			})
+		}
+	}
+}
+
+func runS3GrantExpiresDuringSigningCase(t *testing.T, method string, extra time.Duration) {
+	t.Helper()
+	base := time.Now().UTC()
+	deadline := base.Add(3 * time.Second)
+	clock := base
+	store := &clockAdvancingS3PresignStore{
+		delayedS3PresignStore: newDelayedS3PresignStore(t, 0),
+		advance: func() {
+			clock = deadline.Add(extra)
+		},
+	}
+	cfg := newGrantHTTPConfig(store, base)
+	cfg.Clock = func() time.Time { return clock }
+	handler := newTestServer(t, cfg).PublicHandler()
+	issued := doJSONRequest(t, handler, http.MethodPost, grantRoute, grantSourceToken,
+		client.CreateBlobGrantRequest{Key: grantObjectKey, TargetNamespace: "target", TTL: 3 * time.Second}, nil)
+	require.Equal(t, http.StatusOK, issued.Code)
+	grant := decodeResponse[client.CreateBlobGrantResponse](t, issued)
+	require.Equal(t, deadline, grant.ExpiresAt)
+	response := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
+		client.PresignBlobRequest{Key: grantObjectKey, GrantToken: grant.GrantToken, Method: method, TTL: 2 * time.Second}, nil)
+	require.Equal(t, 1, store.signCalls, "real offline S3 signing must be exercised")
+	require.Equal(t, deadline.Add(extra), clock)
+	assertGrantHTTPError(t, response, http.StatusForbidden, "FORBIDDEN_BLOB_GRANT")
+	require.Empty(t, decodeResponse[client.PresignBlobResponse](t, response).URL)
+}
+
+func runS3GrantPresignBoundCase(t *testing.T, method string, longLived bool, deadlineTTL, requestTTL, delay time.Duration) {
+	t.Helper()
+	store := newDelayedS3PresignStore(t, delay)
+	base := time.Now().UTC()
+	deadline := base.Add(deadlineTTL)
+	cfg := newGrantHTTPConfig(store, base)
+	cfg.Clock = func() time.Time { return time.Now().UTC() }
+	handler := newTestServer(t, cfg).PublicHandler()
+	grant := signHTTPGrantFixture(t, grantObjectKey, "source", "target", "", deadline)
+	rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
+		client.PresignBlobRequest{Key: grantObjectKey, Method: method, TTL: requestTTL, GrantToken: grant}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 1, store.signCalls, "real S3 SDK signing must be exercised")
+	response := decodeResponse[client.PresignBlobResponse](t, rec)
+	require.Equal(t, method, response.Method)
+	require.False(t, response.ExpiresAt.After(deadline), "reported expiry must be bounded by grant")
+	require.True(t, response.ExpiresAt.After(base), "reported expiry must remain live")
+	parsed, err := url.Parse(response.URL)
+	require.NoError(t, err)
+	if longLived {
+		require.Equal(t, "s3.example", parsed.Host, "safely bounded long-lived grant must keep direct signing")
+		signedExpiry := parseS3SignedExpiry(t, parsed)
+		require.False(t, signedExpiry.After(deadline))
+		require.Equal(t, signedExpiry, response.ExpiresAt)
+		return
+	}
+	require.Equal(t, "example.com", parsed.Host, "unsafe S3 signing must fall back to server URL")
+	require.Equal(t, "/api/v1/blobs/"+grantObjectKey, parsed.Path)
+	require.NotEmpty(t, parsed.Query().Get("cap"))
+}
+
+func parseS3SignedExpiry(t *testing.T, u *url.URL) time.Time {
+	t.Helper()
+	query := u.Query()
+	require.NotEmpty(t, query.Get("X-Amz-Signature"))
+	signedAt, err := time.Parse("20060102T150405Z", query.Get("X-Amz-Date"))
+	require.NoError(t, err)
+	seconds, err := strconv.ParseInt(query.Get("X-Amz-Expires"), 10, 64)
+	require.NoError(t, err)
+	return signedAt.Add(time.Duration(seconds) * time.Second)
+}
+
+type eofDigestReader struct {
+	r        *bytes.Reader
+	mismatch bool
+}
+
+func (r *eofDigestReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if errors.Is(err, io.EOF) && n == 0 && r.mismatch {
+		return 0, fmt.Errorf("%w: corrupt fixture reached EOF", blob.ErrDigestMismatch)
+	}
+	if errors.Is(err, io.EOF) && n > 0 {
+		return n, nil
+	}
+	return n, err
+}
+
+func (r *eofDigestReader) Close() error { return nil }
+
+type eofDigestBlobStore struct {
+	body     []byte
+	sha256   string
+	mismatch bool
+}
+
+func (s *eofDigestBlobStore) Put(context.Context, string, io.Reader, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errors.New("eof digest store: Put not expected")
+}
+
+func (s *eofDigestBlobStore) Get(_ context.Context, key, expected string) (io.ReadCloser, blob.ObjectMeta, error) {
+	if expected == "" {
+		return nil, blob.ObjectMeta{}, errors.New("eof digest store: expected digest required")
+	}
+	meta := blob.ObjectMeta{Key: key, SHA256: s.sha256, SizeBytes: int64(len(s.body))}
+	return &eofDigestReader{r: bytes.NewReader(s.body), mismatch: s.mismatch}, meta, nil
+}
+
+func (s *eofDigestBlobStore) Stat(context.Context, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errors.New("eof digest store: Stat not expected")
+}
+
+func (s *eofDigestBlobStore) Delete(context.Context, string) error {
+	return errors.New("eof digest store: Delete not expected")
+}
+
+func (s *eofDigestBlobStore) DeletePrefix(context.Context, string) error {
+	return errors.New("eof digest store: DeletePrefix not expected")
+}
+
+func TestDigestBoundBlobGetRejectsCorruptEOFBeforeHeaders(t *testing.T) {
+	now := grantFixtureTime()
+	const good = "verified fixture body"
+	const corrupt = "tampered fixture body"
+	digest := sha256Hex([]byte(good))
+	for _, tc := range []struct {
+		name     string
+		body     string
+		mismatch bool
+	}{
+		{"corrupt EOF digest mismatch", corrupt, true},
+		{"matching content", good, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &eofDigestBlobStore{body: []byte(tc.body), sha256: digest, mismatch: tc.mismatch}
+			handler := newTestServer(t, newGrantHTTPConfig(store, now)).PublicHandler()
+			grant := signHTTPGrantFixture(t, grantObjectKey, "source", "target", digest, now.Add(time.Minute))
+			presign := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, grantTargetToken,
+				client.PresignBlobRequest{Key: grantObjectKey, Method: http.MethodGet, GrantToken: grant}, nil)
+			require.Equal(t, http.StatusOK, presign.Code)
+			target := decodeResponse[client.PresignBlobResponse](t, presign).URL
+			rec := doJSONRequest(t, handler, http.MethodGet, target, "", nil, nil)
+			if tc.mismatch {
+				assertGrantHTTPError(t, rec, http.StatusBadRequest, "INVALID_BLOB")
+				require.NotContains(t, rec.Body.String(), corrupt)
+				require.Empty(t, rec.Header().Get("X-Nib-Sha256"))
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, good, rec.Body.String())
+			require.Equal(t, digest, rec.Header().Get("X-Nib-Sha256"))
+		})
+	}
+}
+
+func TestGrantErrorPrecedenceBeforeValidation(t *testing.T) {
+	now := grantFixtureTime()
+	digest := sha256Hex([]byte("precedence fixture"))
+	valid := signHTTPGrantFixture(t, grantObjectKey, "source", "target", digest, now.Add(time.Minute))
+	expired := signHTTPGrantFixture(t, grantObjectKey, "source", "target", digest, now.Add(-time.Nanosecond))
+	for _, tc := range []struct {
+		name, caller, method, digest, grant, code string
+	}{
+		{"grant PUT omitted digest", grantSourceToken, http.MethodPut, "", valid, "FORBIDDEN_BLOB_WRITE"},
+		{"readonly grant PUT valid digest", grantReadToken, http.MethodPut, digest, valid, "FORBIDDEN_BLOB_WRITE"},
+		{"expired grant GET malformed digest", grantTargetToken, http.MethodGet, "not-a-digest", expired, "FORBIDDEN_BLOB_GRANT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakePresigningStore{expires: now.Add(time.Minute)}
+			handler := newTestServer(t, newGrantHTTPConfig(store, now)).PublicHandler()
+			rec := doJSONRequest(t, handler, http.MethodPost, grantPresignRoute, tc.caller,
+				client.PresignBlobRequest{Key: grantObjectKey, Method: tc.method, SHA256: tc.digest, GrantToken: tc.grant}, nil)
+			assertGrantHTTPError(t, rec, http.StatusForbidden, tc.code)
+			require.Empty(t, store.getCalls)
+			require.Empty(t, store.headCalls)
+			require.Empty(t, store.putCalls)
 		})
 	}
 }
