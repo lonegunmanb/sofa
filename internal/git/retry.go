@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -59,6 +60,7 @@ var transientRemoteGitErrorPatterns = []string{
 	"temporary failure in name resolution",
 	"network is unreachable",
 	"early eof",
+	"waitdelay expired before i/o complete",
 	"unexpected disconnect while reading sideband packet",
 	"the remote end hung up unexpectedly",
 	// libcurl connect failures (Git's HTTPS transport reports TCP refusals this way).
@@ -77,7 +79,6 @@ var transientRemoteGitErrorPatterns = []string{
 var nonRetryableRemoteGitErrorPatterns = []string{
 	"stale info",
 	"non-fast-forward",
-	"permission denied (publickey)",
 	"authentication failed",
 	"repository not found",
 	"http 401",
@@ -158,6 +159,94 @@ func hasAnyPattern(text string, patterns []string) bool {
 	return false
 }
 
+func hasNonRetryableRemoteGitDiagnostic(text string) bool {
+	return hasAnyPattern(text, nonRetryableRemoteGitErrorPatterns) || hasPermissionDeniedRejection(text)
+}
+
+// hasPermissionDeniedRejection reports whether text contains an explicit auth or permission
+// rejection. Nonfatal local warnings such as OpenSSH's failed ~/.ssh directory creation are not
+// rejections, so a concurrent transport failure remains eligible for retry.
+func hasPermissionDeniedRejection(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if isPermissionDeniedRejectionLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPermissionDeniedRejectionLine(line string) bool {
+	line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.ToLower(line)), "."))
+	if line == "" {
+		return false
+	}
+	if strings.Contains(line, "permission denied (") {
+		return true
+	}
+	line = trimRemoteDiagnosticPrefix(line)
+	if strings.HasPrefix(line, "permission denied") {
+		return true
+	}
+	return isBareParenthesizedPermissionDenied(line)
+}
+
+func trimRemoteDiagnosticPrefix(line string) string {
+	for {
+		trimmed := false
+		for _, prefix := range []string{"fatal: ", "error: ", "remote: ", "ssh: "} {
+			if strings.HasPrefix(line, prefix) {
+				line = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+				trimmed = true
+			}
+		}
+		if strings.HasPrefix(line, "git ") {
+			if idx := strings.Index(line, ": "); idx > len("git ") && !strings.ContainsAny(line[len("git "):idx], " \t") {
+				line = strings.TrimSpace(line[idx+2:])
+				trimmed = true
+			}
+		}
+		if !trimmed {
+			return line
+		}
+	}
+}
+
+func isBareParenthesizedPermissionDenied(line string) bool {
+	const marker = "(permission denied)"
+	line = strings.ReplaceAll(line, "(permission denied.)", marker)
+	for offset := 0; offset < len(line); {
+		idx := strings.Index(line[offset:], marker)
+		if idx < 0 {
+			return false
+		}
+		prefix := strings.TrimSpace(line[:offset+idx])
+		if prefix == "" || isExecutionStatusPrefix(prefix) {
+			return true
+		}
+		offset += idx + len(marker)
+	}
+	return false
+}
+
+func isExecutionStatusPrefix(prefix string) bool {
+	if strings.HasPrefix(prefix, "exit status ") {
+		code := strings.TrimPrefix(prefix, "exit status ")
+		if code == "" {
+			return false
+		}
+		for _, c := range code {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if prefix == "signal: killed" || prefix == "signal: terminated" {
+		return true
+	}
+	return prefix == "exec: waitdelay expired before i/o complete"
+}
+
 // isTransientRemoteGitError reports whether err is a retryable remote-network failure. Explicit
 // HTTP status codes are classified before fallbacks, permanent rejection markers are matched
 // outside quoted repository locations, and a context deadline is treated as a per-attempt timeout.
@@ -179,10 +268,13 @@ func isTransientRemoteGitError(err error) bool {
 				return false
 			}
 		}
-		return !hasAnyPattern(sanitized, nonRetryableRemoteGitErrorPatterns)
+		return !hasNonRetryableRemoteGitDiagnostic(sanitized)
 	}
-	if hasAnyPattern(sanitized, nonRetryableRemoteGitErrorPatterns) {
+	if hasNonRetryableRemoteGitDiagnostic(sanitized) {
 		return false
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return true
 	}
 	return hasAnyPattern(sanitized, transientRemoteGitErrorPatterns)
 }

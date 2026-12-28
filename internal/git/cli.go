@@ -250,6 +250,27 @@ func redactSecrets(text string, secrets []string) string {
 	return out
 }
 
+type redactedError struct {
+	err  error
+	text string
+}
+
+func (e *redactedError) Error() string { return e.text }
+
+func (e *redactedError) Unwrap() error { return e.err }
+
+func redactError(err error, secrets []string) error {
+	if err == nil {
+		return nil
+	}
+	raw := err.Error()
+	text := redactSecrets(raw, secrets)
+	if text == raw {
+		return err
+	}
+	return &redactedError{err: err, text: text}
+}
+
 func parseStatusPorcelainZ(raw []byte) ([]ChangedPath, error) {
 	if len(raw) == 0 {
 		return nil, nil
@@ -457,17 +478,23 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 	if errors.As(runErr, &exitErr) {
 		exitCode = exitErr.ExitCode()
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil && !preserveWaitDelayOverDeadline(runErr, ctxErr) {
 		if detail := strings.TrimSpace(stderrStr); detail != "" {
 			return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w (%s)", args[0], ctxErr, detail)
 		}
 		return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w", args[0], ctxErr)
 	}
-	errMsg := redactSecrets(runErr.Error(), secrets)
+	redactedRunErr := redactError(runErr, secrets)
 	if detail := strings.TrimSpace(stderrStr); detail != "" {
-		return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %s (%s)", args[0], errMsg, detail)
+		return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w (%s)", args[0], redactedRunErr, detail)
 	}
-	return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %s", args[0], errMsg)
+	return stdoutStr, stderrStr, exitCode, fmt.Errorf("git %s: %w", args[0], redactedRunErr)
+}
+
+// preserveWaitDelayOverDeadline reports whether cmd.Run's exec.ErrWaitDelay should survive an
+// expired per-attempt deadline rather than being flattened to context.DeadlineExceeded.
+func preserveWaitDelayOverDeadline(runErr, ctxErr error) bool {
+	return errors.Is(ctxErr, context.DeadlineExceeded) && errors.Is(runErr, exec.ErrWaitDelay)
 }
 
 // objectFormatForSHA returns "sha256" for 64-char SHA-256 commit hashes and "" (Git default SHA-1) otherwise.
