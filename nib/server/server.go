@@ -42,6 +42,8 @@ type Config struct {
 	AppAPIToken            string
 	AppAPITokenProvider    func() string
 	DevMode                bool
+	WebUI                  http.Handler
+	DisableWebUI           bool
 	Tasks                  TaskClient
 	DepGate                DepGateClient
 	Registry               RegistryClient
