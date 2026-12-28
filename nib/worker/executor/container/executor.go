@@ -379,19 +379,41 @@ func emitStageEvent(ctx context.Context, sink executor.EventSink, id, status, su
 	_ = sink.Emit(ctx, executor.Event{Type: "nib.task.stage", Payload: payload, CreatedAt: time.Now().UTC()})
 }
 
-func readinessChangeHandler(rt executor.Runtime) func(context.Context, bool, string) {
-	return func(ctx context.Context, ready bool, message string) {
-		if sink := rt.Events(); !executor.IsNilCapability(sink) {
-			payload, err := json.Marshal(struct {
-				Ready   bool   `json:"ready"`
-				Message string `json:"message"`
-			}{Ready: ready, Message: message})
-			if err == nil {
-				_ = sink.Emit(ctx, executor.Event{Type: "nib.task.readiness", Payload: payload, CreatedAt: time.Now().UTC()})
-			}
+func readinessChangeHandler(rt executor.Runtime) func(context.Context, bool, string) error {
+	var (
+		mu          sync.Mutex
+		hasEmitted  bool
+		lastEmitted bool
+	)
+	return func(ctx context.Context, ready bool, message string) error {
+		mu.Lock()
+		emitLocal := !hasEmitted || lastEmitted != ready
+		if emitLocal {
+			hasEmitted = true
+			lastEmitted = ready
 		}
-		if reporter, ok := rt.(ReadinessReporter); ok && !executor.IsNilCapability(reporter) {
-			_ = reporter.ReportReadiness(ctx, ready, message)
+		mu.Unlock()
+		if emitLocal {
+			emitReadinessEvent(ctx, rt, ready, message)
 		}
+		if reporter, ok := rt.(executor.ReadinessRuntime); ok && !executor.IsNilCapability(reporter) {
+			return reporter.ReportReadiness(ctx, ready, message, nil)
+		}
+		return nil
 	}
+}
+
+func emitReadinessEvent(ctx context.Context, rt executor.Runtime, ready bool, message string) {
+	sink := rt.Events()
+	if executor.IsNilCapability(sink) {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Ready   bool   `json:"ready"`
+		Message string `json:"message"`
+	}{Ready: ready, Message: message})
+	if err != nil {
+		return
+	}
+	_ = sink.Emit(ctx, executor.Event{Type: "nib.task.readiness", Payload: payload, CreatedAt: time.Now().UTC()})
 }

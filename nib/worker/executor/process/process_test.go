@@ -12,7 +12,9 @@ import (
 	"reflect"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	daprclient "github.com/dapr/go-sdk/client"
@@ -772,8 +774,6 @@ func TestProcessExecutorStatusReportAndLastAttemptReason(t *testing.T) {
 	outcome, err := pe.Execute(ctx, task, rt)
 	require.NoError(t, err)
 	require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
-	// PENDING_IMPL: ExecuteEvent_StatusReport is forwarded to the optional readiness runtime and assignment reason is repaired on the wire.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, "reason:worker lost �", outcome.OutcomeDigest, "reason echoed by the plugin")
 	require.Len(t, rt.calls, 2)
 	first, second := rt.calls[0], rt.calls[1]
@@ -810,8 +810,6 @@ func TestProcessExecutorIgnoresMismatchedStatusReport(t *testing.T) {
 			outcome, err := pe.Execute(ctx, task, rt)
 			require.NoError(t, err)
 			require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
-			// PENDING_IMPL: this stale report is ignored without cancelling the Execute stream.
-			t.Skip("pending implementation in next worker")
 			require.Len(t, rt.calls, 1, "only the valid follow-up may reach the runtime")
 			require.Equal(t, "follow-up", rt.calls[0].message)
 		})
@@ -854,12 +852,120 @@ func TestProcessExecutorStatusReportInheritsCancellation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
 	}
-	// PENDING_IMPL: cancel Execute from inside the real readiness callback and observe its cause there.
-	t.Skip("pending implementation in next worker")
 	require.NotEmpty(t, rt.causes, "readiness callback did not run")
 	for _, observed := range rt.causes {
 		require.ErrorIs(t, observed, cause)
 	}
+}
+
+type scriptedExecuteStream struct {
+	nibexecutorv1.ExecutorPlugin_ExecuteClient
+	ctx    context.Context
+	events chan *nibexecutorv1.ExecuteEvent
+}
+
+func (s *scriptedExecuteStream) Recv() (*nibexecutorv1.ExecuteEvent, error) {
+	select {
+	case event := <-s.events:
+		return event, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+
+type pauseRecordingClient struct {
+	nibexecutorv1.ExecutorPluginClient
+	pauseOnce sync.Once
+	pauseSeen chan struct{}
+}
+
+func (c *pauseRecordingClient) Pause(context.Context, *nibexecutorv1.PauseRequest, ...grpc.CallOption) (*nibexecutorv1.PauseResponse, error) {
+	c.pauseOnce.Do(func() { close(c.pauseSeen) })
+	return &nibexecutorv1.PauseResponse{Accepted: true}, nil
+}
+
+func (c *pauseRecordingClient) Cancel(context.Context, *nibexecutorv1.CancelRequest, ...grpc.CallOption) (*nibexecutorv1.CancelResponse, error) {
+	return &nibexecutorv1.CancelResponse{Accepted: true}, nil
+}
+
+type slowPauseReadiness struct {
+	entered    chan struct{}
+	canceled   chan struct{}
+	enterOnce  sync.Once
+	cancelOnce sync.Once
+}
+
+func (r *slowPauseReadiness) ReportReadiness(ctx context.Context, _ bool, _ string, _ map[string]string) error {
+	r.enterOnce.Do(func() { close(r.entered) })
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		r.cancelOnce.Do(func() { close(r.canceled) })
+		return ctx.Err()
+	case <-timer.C:
+		return status.Error(codes.Unavailable, "sidecar reconnecting")
+	}
+}
+
+type collectExecutionResult struct {
+	outcome executor.Outcome
+	err     error
+}
+
+func TestProcessExecutorSlowReadinessDoesNotBlockPauseOrOutcome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		streamCtx, stopStream := context.WithCancel(t.Context())
+		defer stopStream()
+		events := make(chan *nibexecutorv1.ExecuteEvent, 2)
+		events <- &nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_StatusReport{
+			StatusReport: &nibexecutorv1.StatusReport{TaskId: "service", Ready: true, Message: "ready"},
+		}}
+		readiness := &slowPauseReadiness{entered: make(chan struct{}), canceled: make(chan struct{})}
+		client := &pauseRecordingClient{pauseSeen: make(chan struct{})}
+		p := &pluginInstance{client: client, done: make(chan struct{})}
+		pause := make(chan struct{})
+		result := make(chan collectExecutionResult, 1)
+		go func() {
+			outcome, err := p.collectExecution(
+				ctx,
+				executor.AssignedTask{TaskID: "service"},
+				&scriptedExecuteStream{ctx: streamCtx, events: events},
+				stopStream,
+				pause,
+				readiness,
+			)
+			result <- collectExecutionResult{outcome: outcome, err: err}
+		}()
+		<-readiness.entered
+		close(pause)
+		handoff := time.NewTimer(10 * time.Second)
+		defer handoff.Stop()
+		select {
+		case <-client.pauseSeen:
+		case <-handoff.C:
+			t.Fatal("pause RPC was not sent before the worker handoff deadline")
+		}
+		events <- &nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_Outcome{
+			Outcome: &nibexecutorv1.Outcome{Status: string(model.TaskStatusSucceeded), OutcomeDigest: "paused"},
+		}}
+		var collected collectExecutionResult
+		select {
+		case collected = <-result:
+		case <-handoff.C:
+			t.Fatal("paused outcome was not collected before the worker handoff deadline")
+		}
+		require.NoError(t, collected.err)
+		require.Equal(t, model.TaskStatusSucceeded, collected.outcome.Status)
+		require.Equal(t, "paused", collected.outcome.OutcomeDigest)
+		select {
+		case <-readiness.canceled:
+		case <-handoff.C:
+			t.Fatal("pending readiness report was not canceled promptly")
+		}
+	})
 }
 
 func TestProcessExecutorStatusReportWithLegacyRuntime(t *testing.T) {
@@ -881,8 +987,6 @@ func TestTaskToProtoNormalizesLastAttemptReason(t *testing.T) {
 	wire, err := taskToProto(assignment)
 	require.NoError(t, err)
 	require.Equal(t, assignment.TaskID, wire.GetTaskId())
-	// PENDING_IMPL: normalize the reason before the gRPC interceptor can repair it.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, "worker lost �", wire.GetLastAttemptReason())
 }
 
@@ -918,8 +1022,6 @@ func TestDispatcherSendsLastAttemptReasonOnReplacement(t *testing.T) {
 	require.Equal(t, assignment.Generation, start.Generation)
 	require.Equal(t, uint64(2), start.Attempt)
 	require.Equal(t, grant.LeaseID, start.LeaseID)
-	// PENDING_IMPL: copy the actor's worker-loss reason into the serialized start_task request.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, "WORKER_LOST", start.Reason)
 }
 

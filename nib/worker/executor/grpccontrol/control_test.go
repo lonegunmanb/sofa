@@ -829,10 +829,6 @@ func TestExecuteStatusReportUTF8(t *testing.T) {
 	raw := "warm " + bad + " 雪"
 	report.Message = raw
 	err := send(report)
-	// PENDING_IMPL: StatusReport message is free text; its annotations and identity are not.
-	if len(freeTextFields["nib.executor.v1.StatusReport"]) == 0 {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	var decoded nibexecutorv1.ExecuteEvent
 	require.NoError(t, proto.Unmarshal(wire, &decoded))
@@ -872,10 +868,6 @@ func TestExecuteAssignedTaskLastAttemptReasonUTF8(t *testing.T) {
 	raw := "lost " + bad + " 雪"
 	req.Task.LastAttemptReason = raw
 	err := send(req)
-	// PENDING_IMPL: LastAttemptReason is repaired before the assignment is encoded.
-	if len(freeTextFields["nib.executor.v1.AssignedTask"]) == 0 {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	var decoded nibexecutorv1.ExecuteRequest
 	require.NoError(t, proto.Unmarshal(wire, &decoded))

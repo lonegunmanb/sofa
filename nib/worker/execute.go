@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -649,6 +650,79 @@ func (r *taskRuntime) Artifacts() executor.ArtifactStore {
 		return nil
 	}
 	return blobArtifactStore{Store: r.blobStore}
+}
+
+var _ executor.ReadinessRuntime = (*taskRuntime)(nil)
+
+// ReportReadiness forwards a scrubbed readiness observation to the TaskActor
+// through the optional TaskReadinessClient capability.
+func (r *taskRuntime) ReportReadiness(ctx context.Context, ready bool, message string, annotations map[string]string) error {
+	if r == nil || r.worker == nil || r.worker.opts.Tasks == nil {
+		return nil
+	}
+	client, ok := r.worker.opts.Tasks.(TaskReadinessClient)
+	if !ok || executor.IsNilCapability(client) {
+		return nil
+	}
+	if r.active != nil && r.worker.stopRequested(r.active) {
+		return errors.New("nib worker: readiness report rejected for a stopped attempt")
+	}
+	scrubbed, err := r.scrubReadinessAnnotations(annotations)
+	if err != nil {
+		return err
+	}
+	resp, err := client.ReportReadiness(ctx, &task.ReportReadinessReq{
+		TaskID:      r.assign.TaskID,
+		Generation:  r.assign.Generation,
+		Attempt:     r.assign.Attempt,
+		LeaseID:     r.assign.LeaseID,
+		Ready:       ready,
+		Message:     r.scrubReadinessMessage(message),
+		Annotations: scrubbed,
+		ReportedAt:  r.readinessReportedAt(),
+	})
+	if err != nil {
+		return fmt.Errorf("nib worker: report readiness: %w", err)
+	}
+	if resp == nil {
+		return errors.New("nib worker: report readiness returned no response")
+	}
+	if !resp.Accepted {
+		if reason := strings.TrimSpace(resp.Reason); reason != "" {
+			return fmt.Errorf("nib worker: report readiness rejected: %s", reason)
+		}
+		return errors.New("nib worker: report readiness rejected")
+	}
+	return nil
+}
+
+func (r *taskRuntime) scrubReadinessMessage(message string) string {
+	msg := strings.ToValidUTF8(message, "\uFFFD")
+	if r.secrets != nil {
+		msg = r.secrets.ScrubStrict(msg)
+	}
+	return msg
+}
+
+func (r *taskRuntime) scrubReadinessAnnotations(annotations map[string]string) (map[string]string, error) {
+	if len(annotations) == 0 {
+		return nil, nil
+	}
+	scrubbed := make(map[string]string, len(annotations))
+	for key, value := range annotations {
+		if !utf8.ValidString(key) || (r.secrets != nil && r.secrets.Scrub(key) != key) {
+			return nil, errors.New("nib worker: readiness annotation key is invalid or contains a secret")
+		}
+		scrubbed[key] = r.scrubReadinessMessage(value)
+	}
+	return scrubbed, nil
+}
+
+func (r *taskRuntime) readinessReportedAt() time.Time {
+	if r.worker != nil && r.worker.opts.Clock != nil {
+		return r.worker.opts.Clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 type blobArtifactStore struct {

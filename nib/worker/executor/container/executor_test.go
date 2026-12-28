@@ -21,6 +21,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -1105,8 +1107,6 @@ func TestContainerReadinessThresholds(t *testing.T) {
 		if len(legacy) == 0 {
 			checkReadinessCallbackParity(t, modernWire, modern)
 		}
-		// PENDING_IMPL: report threshold transitions through executor.ReadinessRuntime.
-		t.Skip("pending implementation in next worker")
 		checkReadinessCallbackParity(t, modernWire, modern)
 		for _, report := range modern {
 			if report.annotations != nil {
@@ -1193,6 +1193,215 @@ func runContainerReadinessThresholds(t *testing.T, modern bool) ([]readinessRepo
 	}
 	check(t, "readiness flips", states, []bool{true, false, true})
 	return reports, wire
+}
+
+type readinessProjectionRuntime struct {
+	executor.Runtime
+	events executor.EventSink
+	report func(context.Context, bool, string) error
+}
+
+func (r *readinessProjectionRuntime) Events() executor.EventSink { return r.events }
+
+func (r *readinessProjectionRuntime) ReportReadiness(
+	ctx context.Context,
+	ready bool,
+	message string,
+	_ map[string]string,
+) error {
+	return r.report(ctx, ready, message)
+}
+
+type scriptedProbeSandbox struct {
+	executor.SandboxManager
+	mu       sync.Mutex
+	samples  int
+	sequence func(int) int32
+	cancel   context.CancelFunc
+	cancelAt int
+}
+
+func (s *scriptedProbeSandbox) ExecStream(
+	_ context.Context,
+	_ executor.ExecStreamRequest,
+	_ func(executor.ExecStreamChunk) error,
+) (executor.ExecStreamResult, error) {
+	s.mu.Lock()
+	s.samples++
+	sample := s.samples
+	cancel := s.cancel
+	cancelAt := s.cancelAt
+	code := s.sequence(sample)
+	s.mu.Unlock()
+	if cancel != nil && sample == cancelAt {
+		cancel()
+	}
+	return executor.ExecStreamResult{ExitCode: code}, nil
+}
+
+func readinessEventStates(t *testing.T, events []executor.Event) []bool {
+	t.Helper()
+	var states []bool
+	for _, report := range readinessEvents(t, events) {
+		if report.Ready == nil {
+			t.Fatalf("missing readiness ready field: %+v", report)
+		}
+		states = append(states, *report.Ready)
+	}
+	return states
+}
+
+func checkProbeReportDeadline(t *testing.T, ctx context.Context, timeout time.Duration) {
+	t.Helper()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Error("readiness report context has no deadline")
+		return
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > timeout {
+		t.Errorf("readiness report deadline remaining = %v; want (0, %v]", remaining, timeout)
+	}
+}
+
+func TestContainerReadinessReportContextIsBoundedAndCancelable(t *testing.T) {
+	t.Run("parent cancellation propagates", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			probe := &ReadinessProbe{IntervalSeconds: 1, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 1}
+			entered := make(chan struct{})
+			result := make(chan error, 1)
+			var once sync.Once
+			rt := &readinessProjectionRuntime{report: func(ctx context.Context, _ bool, _ string) error {
+				checkProbeReportDeadline(t, ctx, 2*time.Second)
+				once.Do(func() { close(entered) })
+				<-ctx.Done()
+				result <- ctx.Err()
+				return ctx.Err()
+			}}
+			sandbox := &scriptedProbeSandbox{sequence: func(int) int32 { return 0 }}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runReadinessProbeLoop(parent, sandbox, "container", probe, readinessChangeHandler(rt))
+			}()
+			<-entered
+			cancelParent()
+			<-done
+			if err := <-result; !errors.Is(err, context.Canceled) {
+				t.Errorf("report context error = %v; want context.Canceled", err)
+			}
+		})
+	})
+
+	t.Run("timed out report permits later samples", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			probe := &ReadinessProbe{IntervalSeconds: 1, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 1}
+			sandbox := &scriptedProbeSandbox{
+				sequence: func(int) int32 { return 0 },
+				cancel:   cancelParent,
+				cancelAt: 3,
+			}
+			var calls int
+			var firstErr error
+			rt := &readinessProjectionRuntime{report: func(ctx context.Context, _ bool, _ string) error {
+				checkProbeReportDeadline(t, ctx, 2*time.Second)
+				calls++
+				if calls == 1 {
+					<-ctx.Done()
+					firstErr = ctx.Err()
+					return ctx.Err()
+				}
+				return nil
+			}}
+			runReadinessProbeLoop(parent, sandbox, "container", probe, readinessChangeHandler(rt))
+			if calls < 2 {
+				t.Fatalf("report calls = %d; want at least 2", calls)
+			}
+			if !errors.Is(firstErr, context.DeadlineExceeded) {
+				t.Errorf("first report error = %v; want context.DeadlineExceeded", firstErr)
+			}
+		})
+	})
+}
+
+func TestContainerReadinessRetriesPendingTransition(t *testing.T) {
+	t.Run("false to true", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			probe := &ReadinessProbe{IntervalSeconds: 1, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 1}
+			sandbox := &scriptedProbeSandbox{
+				sequence: func(int) int32 { return 0 },
+				cancel:   cancelParent,
+				cancelAt: 4,
+			}
+			events := &eventSpy{}
+			var calls int
+			var actorReady bool
+			rt := &readinessProjectionRuntime{events: events, report: func(ctx context.Context, ready bool, _ string) error {
+				checkProbeReportDeadline(t, ctx, 2*time.Second)
+				calls++
+				if calls == 1 {
+					return status.Error(codes.Unavailable, "sidecar reconnecting")
+				}
+				actorReady = ready
+				return nil
+			}}
+			runReadinessProbeLoop(parent, sandbox, "container", probe, readinessChangeHandler(rt))
+			if calls < 2 {
+				t.Fatalf("report calls = %d; want at least 2", calls)
+			}
+			if !actorReady {
+				t.Error("actor readiness was not committed after transient failure")
+			}
+			if states := readinessEventStates(t, events.snapshot()); !slices.Equal(states, []bool{true}) {
+				t.Errorf("local readiness flips = %v; want [true]", states)
+			}
+		})
+	})
+
+	t.Run("true to false", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			probe := &ReadinessProbe{IntervalSeconds: 1, TimeoutSeconds: 2, SuccessThreshold: 1, FailureThreshold: 1}
+			sandbox := &scriptedProbeSandbox{
+				sequence: func(sample int) int32 {
+					if sample <= 2 {
+						return 0
+					}
+					return 1
+				},
+				cancel:   cancelParent,
+				cancelAt: 6,
+			}
+			events := &eventSpy{}
+			var calls int
+			var actorReady bool
+			rt := &readinessProjectionRuntime{events: events, report: func(ctx context.Context, ready bool, _ string) error {
+				checkProbeReportDeadline(t, ctx, 2*time.Second)
+				calls++
+				if calls == 2 {
+					return status.Error(codes.Unavailable, "sidecar reconnecting")
+				}
+				actorReady = ready
+				return nil
+			}}
+			runReadinessProbeLoop(parent, sandbox, "container", probe, readinessChangeHandler(rt))
+			if calls < 3 {
+				t.Fatalf("report calls = %d; want at least 3", calls)
+			}
+			if actorReady {
+				t.Error("actor readiness remained true after sustained unhealthy probe")
+			}
+			if states := readinessEventStates(t, events.snapshot()); !slices.Equal(states, []bool{true, false}) {
+				t.Errorf("local readiness flips = %v; want [true false]", states)
+			}
+		})
+	})
 }
 
 func testProbeDrain(t *testing.T) {
@@ -1504,12 +1713,6 @@ func TestContainerSliceHasNoSkippedCases(t *testing.T) {
 		data, err := os.ReadFile(entry.Name())
 		mustOK(t, err)
 		source := string(data)
-		if entry.Name() == "executor_test.go" {
-			// Slice 287's guard stays active; exempt only the new Slice 289b assertion.
-			marker := "// PENDING_IMPL: report threshold transitions through executor.ReadinessRuntime."
-			pending := marker + "\n\t\t" + skipToken + `("pending implementation in next worker")`
-			source = strings.Replace(source, pending, marker, 1)
-		}
 		if strings.Contains(source, skipToken) {
 			t.Errorf("%s contains %s", entry.Name(), skipToken)
 		}

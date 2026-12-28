@@ -510,6 +510,7 @@ func assignedTaskFromRequest(request *executionRequest) (sofaexecutor.AssignedTa
 		CheckpointDigest:  task.GetCheckpointDigest(),
 		CheckpointBlobKey: task.GetCheckpointBlobKey(),
 		DecisionAnswer:    append(json.RawMessage(nil), task.GetDecisionAnswerJson()...),
+		LastAttemptReason: task.GetLastAttemptReason(),
 	}, nil
 }
 

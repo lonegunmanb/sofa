@@ -67,6 +67,8 @@ type DaprTaskClient struct {
 	ClientProvider DaprClientProvider
 }
 
+var _ TaskReadinessClient = DaprTaskClient{}
+
 func (c DaprTaskClient) invoke(ctx context.Context, taskID, method string, req, resp any) error {
 	if c.ClientProvider == nil {
 		return errors.New("nib worker: dapr client provider is nil")
@@ -193,6 +195,18 @@ func (c DaprTaskClient) SubmitDecision(ctx context.Context, req *task.SubmitDeci
 func (c DaprTaskClient) GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
 	var resp task.GetTaskResp
 	if err := c.invoke(ctx, req.TaskID, "GetTask", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ReportReadiness implements TaskReadinessClient.
+func (c DaprTaskClient) ReportReadiness(ctx context.Context, req *task.ReportReadinessReq) (*task.ReportReadinessResp, error) {
+	if req == nil {
+		return nil, errors.New("nib worker: report readiness request is nil")
+	}
+	var resp task.ReportReadinessResp
+	if err := c.invoke(ctx, req.TaskID, "ReportReadiness", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

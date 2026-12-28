@@ -64,10 +64,6 @@ func TestTaskRuntimeReportReadinessLeaseAttemptGenerationBridge(t *testing.T) {
 	notes := map[string]string{"probe": "passed"}
 	err := reportRuntimeReadiness(t.Context(), r, true, "service ready", notes)
 	require.Equal(t, start.LeaseID, r.assign.LeaseID)
-	// PENDING_IMPL: report the exact assignment identity and UTC observation time.
-	if errors.Is(err, errMissingReadinessCapability) {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, start.LastAttemptReason, r.assign.LastAttemptReason)
 	require.NoError(t, err)
 	require.Len(t, tasks.calls, 1)
@@ -103,10 +99,6 @@ func testReadinessRedaction(t *testing.T) {
 	secretErr := reportRuntimeReadiness(t.Context(), r, true, "ready", map[string]string{secretKey: "ok"})
 	badUTF8Err := reportRuntimeReadiness(t.Context(), r, true, "ready", map[string]string{"probe" + badUTF8: "ok"})
 	require.Equal(t, before, notes)
-	// PENDING_IMPL: repair UTF-8 and scrub values on a copy; reject unsafe keys before RPC.
-	if errors.Is(acceptedErr, errMissingReadinessCapability) {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, acceptedErr)
 	require.Error(t, secretErr)
 	require.NotContains(t, secretErr.Error(), keyValue)
@@ -131,10 +123,6 @@ func testReadinessOptionalDependencies(t *testing.T) {
 	var optionalErrs []error
 	for _, rt := range []*taskRuntime{nil, {}, {worker: &TaskWorker{}}, {worker: &TaskWorker{opts: Options{Tasks: &fakeTasks{}}}}} {
 		optionalErrs = append(optionalErrs, reportRuntimeReadiness(t.Context(), rt, true, "ready", nil))
-	}
-	// PENDING_IMPL: fall back to UTC time, handle nil dependencies and reject nil or negative replies.
-	if errors.Is(okErr, errMissingReadinessCapability) {
-		t.Skip("pending implementation in next worker")
 	}
 	require.NoError(t, okErr)
 	require.Error(t, nilRespErr)
@@ -167,10 +155,6 @@ func testReadinessStoppedAttempts(t *testing.T) {
 			r := &taskRuntime{worker: w, active: row.active}
 			require.True(t, w.stopRequested(row.active))
 			err := reportRuntimeReadiness(t.Context(), r, true, "ready", nil)
-			// PENDING_IMPL: refuse attempts the worker has stopped, without invoking the client.
-			if errors.Is(err, errMissingReadinessCapability) {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NotErrorIs(t, err, errMissingReadinessCapability)
 			require.Error(t, err)
 			require.Empty(t, tasks.calls)
@@ -200,10 +184,6 @@ func TestDaprTaskClientReportReadinessContract(t *testing.T) {
 	require.Empty(t, requests, "nil request must never reach the transport")
 	req := &task.ReportReadinessReq{TaskID: "task-1", Generation: 7, Attempt: 3, LeaseID: "lease-1", Ready: true, Message: "ready 雪", Annotations: map[string]string{"probe": "ok"}, ReportedAt: time.Date(2026, 8, 2, 12, 3, 4, 0, time.UTC)}
 	resp, err := reportActorReadiness(t.Context(), client, req)
-	// PENDING_IMPL: validate nil locally and round-trip the JSON request and response.
-	if errors.Is(err, errMissingReadinessCapability) {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Error(t, nilErr)
 	require.NotErrorIs(t, nilErr, errMissingReadinessCapability)
 	require.NoError(t, err)
@@ -287,10 +267,6 @@ func TestContainerReadinessProbeDrivesTaskActorReady(t *testing.T) {
 		require.Equal(t, model.TaskStatusSucceeded, outcome.Status, outcome.ErrorMessage)
 		after, err := actor.GetTask(ctx, query)
 		require.NoError(t, err)
-		// PENDING_IMPL: the real probe must flip readiness through the optional runtime and Dapr adapter.
-		if _, ok := any(rt).(executor.ReadinessRuntime); !ok {
-			t.Skip("pending implementation in next worker")
-		}
 		require.True(t, after.Ready)
 		require.Equal(t, "readiness probe succeeded", after.ReadinessMessage)
 		require.Equal(t, model.TaskStatusRunning, after.Status)
@@ -325,7 +301,11 @@ func newRunningReadinessActor(t *testing.T, ctx context.Context) (*gentask.TaskA
 	spec := model.TaskSpec{TaskID: id, Owner: owner, Generation: 1, Executor: "sandbox.container",
 		Payload: json.RawMessage(`{"image":"fixture","command":["main"],"readiness_probe":{"command":["probe"],"interval_seconds":1}}`),
 	}
-	actor := gentask.NewTaskActor(gentask.Options{Clock: time.Now, SuppressNonDaprOutbox: true})
+	actor := gentask.NewTaskActor(gentask.Options{
+		Clock:                 time.Now,
+		ReminderScheduler:     readinessReminderScheduler{},
+		SuppressNonDaprOutbox: true,
+	})
 	actor.SetID(id)
 	actor.SetStateManager(actorrt.NewMemStateManager())
 	now := time.Now().UTC()
@@ -339,6 +319,16 @@ func newRunningReadinessActor(t *testing.T, ctx context.Context) (*gentask.TaskA
 	require.NoError(t, err)
 	require.True(t, start.Accepted, start.Reason)
 	return actor, executor.AssignedTask{TaskID: id, Spec: spec, Generation: 1, Attempt: bind.Attempt, LeaseID: lease}
+}
+
+type readinessReminderScheduler struct{}
+
+func (readinessReminderScheduler) RegisterReminder(context.Context, string, string, string, time.Duration, time.Duration) error {
+	return nil
+}
+
+func (readinessReminderScheduler) UnregisterReminder(context.Context, string, string, string) error {
+	return nil
 }
 
 func TestTaskRuntimeChangesReadinessDuringLiveAttempt(t *testing.T) {
@@ -367,10 +357,6 @@ func TestTaskRuntimeChangesReadinessDuringLiveAttempt(t *testing.T) {
 	unreadyErr := reportRuntimeReadiness(ctx, rt, false, "probe failed", nil)
 	unready := readRunning()
 	require.NoError(t, ctx.Err())
-	// PENDING_IMPL: both reports must change readiness on the same live, fenced lease.
-	if errors.Is(readyErr, errMissingReadinessCapability) {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, readyErr)
 	require.NoError(t, unreadyErr)
 	require.True(t, ready.Ready)

@@ -670,6 +670,7 @@ func assignedTaskFromReq(req StartTaskReq, processID, appID string) executor.Ass
 		CheckpointDigest:  req.CheckpointDigest,
 		CheckpointBlobKey: req.CheckpointBlobKey,
 		DecisionAnswer:    append(json.RawMessage(nil), req.DecisionAnswer...),
+		LastAttemptReason: req.LastAttemptReason,
 	}
 }
 
