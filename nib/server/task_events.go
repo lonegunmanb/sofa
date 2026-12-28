@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/client"
 )
 
 // EmitTaskEvent stores one fenced task event and fans it out to WebSocket subscribers.
@@ -20,15 +21,14 @@ func (s *Server) EmitTaskEvent(_ context.Context, event task.TaskEvent) error {
 	if s == nil {
 		return nil
 	}
-	stored, accepted := s.taskEventLog().Append(event, s.now())
+	if strings.TrimSpace(event.Type) == client.TaskEventStage && !json.Valid(event.Payload) {
+		event.Payload = nil
+	}
+	stored, accepted := s.appendAndProjectTaskEvent(event)
 	if !accepted {
 		return nil
 	}
-	raw, err := json.Marshal(stored)
-	if err != nil {
-		return fmt.Errorf("nib server: encode task event: %w", err)
-	}
-	if s.hub != nil {
+	if raw, ok := encodeTaskEventFrame(stored); ok && s.hub != nil {
 		s.hub.publishTenant(WSEvent{
 			Namespace: stored.Namespace,
 			Topic:     TopicTaskLogs,
@@ -41,6 +41,39 @@ func (s *Server) EmitTaskEvent(_ context.Context, event task.TaskEvent) error {
 		}, stored.AuthNamespace)
 	}
 	return nil
+}
+
+// appendAndProjectTaskEvent serializes buffer acceptance with stage projection
+// so the aggregator observes events in the exact order the buffer accepts them.
+// Without that ordering a delayed older attempt can project after a newer retry
+// start and resurrect a ghost stage.
+func (s *Server) appendAndProjectTaskEvent(event task.TaskEvent) (task.TaskEvent, bool) {
+	s.taskEventIngestMu.Lock()
+	defer s.taskEventIngestMu.Unlock()
+	stored, accepted := s.taskEventLog().Append(event, s.now())
+	if !accepted {
+		return task.TaskEvent{}, false
+	}
+	if s.afterTaskEventAppend != nil {
+		s.afterTaskEventAppend()
+	}
+	s.stageAggregator().Observe(stored)
+	return stored, true
+}
+
+// encodeTaskEventFrame marshals a task event for live fan-out. Malformed raw
+// payload bytes are dropped instead of blocking the read-only event pipeline.
+func encodeTaskEventFrame(ev task.TaskEvent) (json.RawMessage, bool) {
+	raw, err := json.Marshal(ev)
+	if err == nil {
+		return raw, true
+	}
+	ev.Payload = nil
+	raw, err = json.Marshal(ev)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 // ListTaskEvents returns the bounded retained event window for one task.

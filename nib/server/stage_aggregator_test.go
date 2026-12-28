@@ -21,13 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func skipPendingStage295c(t *testing.T) {
-	t.Helper()
-	if !t.Skipped() {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func stageTime295c(offset int) time.Time {
 	return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).Add(time.Duration(offset) * time.Second)
 }
@@ -59,8 +52,6 @@ func TestTaskStageAggregatorOrderedTimeline(t *testing.T) {
 	} {
 		a.Observe(stageEvent295c(t, id, i, payload))
 	}
-	// PENDING_IMPL: merge in place by stage and iteration, preserving the first start.
-	skipPendingStage295c(t)
 	want := client.TaskStageSnapshot{
 		TaskID: id, Generation: 1, Attempt: 1, CurrentStage: "build:v1.0_linux-amd64", UpdatedAt: stageTime295c(4),
 		Stages: []client.TaskStageEntry{
@@ -121,8 +112,6 @@ func testStageFence295c(t *testing.T, generation, attempt uint64) {
 	a.Observe(wrongLease)
 	fenced, hadGhost := a.Snapshot(id, 0)
 	a.Observe(current)
-	// PENDING_IMPL: a newer non-stage event clears and advances the fence immediately.
-	skipPendingStage295c(t)
 	require.True(t, hadOld)
 	require.Equal(t, "orphan", before.CurrentStage)
 	require.False(t, foundCleared)
@@ -151,8 +140,6 @@ func testStageTaskQuota295c(t *testing.T) {
 	}
 	retained, hadFirst := a.Snapshot(first.TaskID, 1)
 	a.Observe(stageEvent295c(t, "second", 1, client.TaskStageEvent{StageID: "build", Status: client.StageStatusSucceeded}))
-	// PENDING_IMPL: only stage-bearing tasks consume a slot in the LRU.
-	skipPendingStage295c(t)
 	require.True(t, hadFirst)
 	require.Equal(t, first.TaskID, retained.TaskID)
 	require.Len(t, retained.Stages, 1)
@@ -170,8 +157,6 @@ func testStageEntryQuota295c(t *testing.T) {
 	a.Observe(stageEvent295c(t, id, 1, client.TaskStageEvent{StageID: "retained", Status: client.StageStatusSucceeded}))
 	before, hadBefore := a.Snapshot(id, 1)
 	a.Observe(stageEvent295c(t, id, 2, client.TaskStageEvent{StageID: "tail", Status: client.StageStatusFailed}))
-	// PENDING_IMPL: evict the oldest entry and recompute the current stage from retained entries.
-	skipPendingStage295c(t)
 	require.True(t, hadBefore)
 	require.Equal(t, "old-running", before.CurrentStage)
 	got, found := a.Snapshot(id, 1)
@@ -206,8 +191,6 @@ func testStageInvalidPayload295c(t *testing.T) {
 				bad.Payload = json.RawMessage(tc.raw)
 			}
 			a.Observe(bad)
-			// PENDING_IMPL: invalid stage payloads leave a valid timeline unmodified.
-			skipPendingStage295c(t)
 			got, found := a.Snapshot(first.TaskID, 1)
 			require.True(t, found)
 			require.Equal(t, "keep", got.CurrentStage)
@@ -222,8 +205,6 @@ func TestTaskStageAggregatorSummaryUTF8(t *testing.T) {
 	prefix := strings.Repeat("阶", 170) + "a" // 511 bytes; the next rune cannot fit.
 	ev := stageEvent295c(t, "summary", 0, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning, Summary: prefix + "段tail"})
 	a.Observe(ev)
-	// PENDING_IMPL: truncate to the longest valid UTF-8 prefix within 512 bytes.
-	skipPendingStage295c(t)
 	snap, found := a.Snapshot(ev.TaskID, 1)
 	require.True(t, found)
 	require.Len(t, snap.Stages, 1)
@@ -246,8 +227,6 @@ func TestSanitizeStageMetrics(t *testing.T) {
 			input[k] = v
 		}
 		got := sanitizeStageMetrics(input)
-		// PENDING_IMPL: reject invalid keys and non-finite values, preserving all other keys.
-		skipPendingStage295c(t)
 		require.Nil(t, none)
 		require.Nil(t, sanitizeStageMetrics(nil))
 		require.Equal(t, map[string]float64{validBoundary: 2, "with space": -1, "zero": 0}, got)
@@ -263,8 +242,6 @@ func TestSanitizeStageMetrics(t *testing.T) {
 		}
 		input["!invalid-first"] = math.NaN()
 		got := sanitizeStageMetrics(input)
-		// PENDING_IMPL: filter before retaining the same first 16 keys on every call.
-		skipPendingStage295c(t)
 		require.Equal(t, want, got)
 		for range 24 {
 			require.Equal(t, want, sanitizeStageMetrics(input))
@@ -277,8 +254,6 @@ func testStageSnapshotCopy295c(t *testing.T) {
 	first := stageEvent295c(t, "isolation", 0, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning, Metrics: map[string]float64{"count": 1}})
 	a.Observe(first)
 	caller, found := a.Snapshot(first.TaskID, 1)
-	// PENDING_IMPL: snapshot slices, metrics maps, and JSON bytes never alias the projection.
-	skipPendingStage295c(t)
 	require.True(t, found)
 	require.Len(t, caller.Stages, 1)
 	require.Contains(t, caller.Stages[0].Metrics, "count")
@@ -392,8 +367,6 @@ func testStageEmitMalformed295c(t *testing.T) {
 			require.Len(t, logs.Events, 1)
 			require.Equal(t, valid.EventID, logs.Events[0].EventID)
 			projected := stageTopologyNode295c(t, srv, path, id)
-			// PENDING_IMPL: invalid payloads are ignored without failing ingestion or affecting subsequent valid stages.
-			skipPendingStage295c(t)
 			require.NoError(t, emitErr)
 			require.Empty(t, rejected.StageSnapshot)
 			var got client.TaskStageSnapshot
@@ -424,8 +397,6 @@ func testStageTopology295c(t *testing.T) {
 	require.Equal(t, "nib.task.stage", logs.Events[0].Type)
 	require.Equal(t, stageTime295c(0), logs.Events[0].CreatedAt)
 	node := stageTopologyNode295c(t, srv, path, id)
-	// PENDING_IMPL: default server wiring projects only accepted, normalized events into real topology JSON.
-	skipPendingStage295c(t)
 	expected := client.TaskStageSnapshot{TaskID: id, Generation: 1, Attempt: 1, CurrentStage: "build", UpdatedAt: stageTime295c(0),
 		Stages: []client.TaskStageEntry{{StageID: "build", Status: "RUNNING", StartedAt: stageTime295c(0), UpdatedAt: stageTime295c(0), Metrics: map[string]float64{"count": 1}}},
 	}
@@ -463,4 +434,240 @@ func requireStageTopologyConcurrent295c(t *testing.T, srv *Server, path string, 
 	node := stageTopologyNode295c(t, srv, path, before.TaskID)
 	require.NoError(t, json.Unmarshal(node.StageSnapshot, &final))
 	require.Equal(t, after, final)
+}
+
+func TestTaskStageIngestOrder(t *testing.T) {
+	t.Run("delayed stage attempt before retry start", testStageRetryStartIngestOrder295c)
+	t.Run("overlapping RUNNING then SUCCEEDED", testStageUpdateIngestOrder295c)
+}
+
+func pauseFirstTaskEventAppend295c(srv *Server) (paused <-chan struct{}, release func()) {
+	pausedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var mu sync.Mutex
+	claimed := false
+	srv.afterTaskEventAppend = func() {
+		mu.Lock()
+		first := !claimed
+		if first {
+			claimed = true
+		}
+		mu.Unlock()
+		if !first {
+			return
+		}
+		close(pausedCh)
+		<-releaseCh
+	}
+	var releaseOnce sync.Once
+	return pausedCh, func() {
+		releaseOnce.Do(func() { close(releaseCh) })
+	}
+}
+
+func waitForOrTimeout295c(t *testing.T, result <-chan error) (finished bool) {
+	t.Helper()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+		return true
+	case <-time.After(100 * time.Millisecond):
+		return false
+	}
+}
+
+func testStageRetryStartIngestOrder295c(t *testing.T) {
+	srv, id, path := newStageServer295c(t)
+	oldStage := stageEvent295c(t, id, 0, client.TaskStageEvent{StageID: "ghost", Status: client.StageStatusRunning})
+	retryStart := task.TaskEvent{
+		TaskID: id, Generation: 1, Attempt: 2, LeaseID: "lease-2",
+		EventID: "retry-start", Type: task.TaskEventTaskStarted, CreatedAt: stageTime295c(1),
+	}
+	paused, release := pauseFirstTaskEventAppend295c(srv)
+	t.Cleanup(release)
+
+	oldResult := make(chan error, 1)
+	go func() { oldResult <- srv.EmitTaskEvent(t.Context(), oldStage) }()
+	<-paused
+
+	retryResult := make(chan error, 1)
+	go func() { retryResult <- srv.EmitTaskEvent(t.Context(), retryStart) }()
+	retryFinished := waitForOrTimeout295c(t, retryResult)
+	release()
+	require.NoError(t, <-oldResult)
+	if !retryFinished {
+		require.NoError(t, <-retryResult)
+	}
+
+	logs, found := srv.ListTaskEvents(id, 1, 0)
+	require.True(t, found)
+	require.Len(t, logs.Events, 1)
+	require.Equal(t, uint64(2), logs.Events[0].Attempt)
+	require.Equal(t, task.TaskEventTaskStarted, logs.Events[0].Type)
+	require.Empty(t, stageTopologyNode295c(t, srv, path, id).StageSnapshot)
+
+	lateStage := stageEvent295c(t, id, 2, client.TaskStageEvent{StageID: "late", Status: client.StageStatusRunning})
+	lateStage.Attempt = 1
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), lateStage))
+	logs, found = srv.ListTaskEvents(id, 1, 0)
+	require.True(t, found)
+	require.Len(t, logs.Events, 1)
+	require.Empty(t, stageTopologyNode295c(t, srv, path, id).StageSnapshot)
+}
+
+func testStageUpdateIngestOrder295c(t *testing.T) {
+	srv, id, path := newStageServer295c(t)
+	running := stageEvent295c(t, id, 0, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning})
+	succeeded := stageEvent295c(t, id, 1, client.TaskStageEvent{StageID: "build", Status: client.StageStatusSucceeded, FinishedAt: stageTime295c(1)})
+	paused, release := pauseFirstTaskEventAppend295c(srv)
+	t.Cleanup(release)
+
+	runningResult := make(chan error, 1)
+	go func() { runningResult <- srv.EmitTaskEvent(t.Context(), running) }()
+	<-paused
+
+	succeededResult := make(chan error, 1)
+	go func() { succeededResult <- srv.EmitTaskEvent(t.Context(), succeeded) }()
+	succeededFinished := waitForOrTimeout295c(t, succeededResult)
+	release()
+	require.NoError(t, <-runningResult)
+	if !succeededFinished {
+		require.NoError(t, <-succeededResult)
+	}
+
+	var final client.TaskStageSnapshot
+	require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &final))
+	require.Len(t, final.Stages, 1)
+	require.Equal(t, "build", final.Stages[0].StageID)
+	require.Equal(t, client.StageStatusSucceeded, final.Stages[0].Status)
+}
+
+func TestTaskStageInvalidFirstStageDoesNotEvict(t *testing.T) {
+	a := NewTaskStageAggregator(1, 4)
+	first := stageEvent295c(t, "active", 0, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning})
+	a.Observe(first)
+	before, found := a.Snapshot(first.TaskID, 1)
+	require.True(t, found)
+	for _, payload := range []json.RawMessage{
+		json.RawMessage(`{"stage_id":"verify","status":"running"}`),
+		json.RawMessage(`{`),
+		json.RawMessage(`{"stage_id":"","status":"RUNNING"}`),
+	} {
+		bad := stageEvent295c(t, "other", 1, client.TaskStageEvent{})
+		bad.Payload = payload
+		a.Observe(bad)
+		require.Nil(t, a.SnapshotJSON(bad.TaskID, 1))
+		a.mu.Lock()
+		_, tracked := a.tasks[bad.TaskID]
+		a.mu.Unlock()
+		require.False(t, tracked, "an invalid first stage must not allocate a bucket")
+		after, found := a.Snapshot(first.TaskID, 1)
+		require.True(t, found, "an ignored event must not evict another task")
+		require.Equal(t, before, after)
+	}
+
+	malformed := stageEvent295c(t, first.TaskID, 2, client.TaskStageEvent{})
+	malformed.Attempt = 2
+	malformed.LeaseID = "lease-2"
+	malformed.Payload = json.RawMessage(`{"stage_id":"verify","status":"running"}`)
+	a.Observe(malformed)
+	_, found = a.Snapshot(first.TaskID, 0)
+	require.False(t, found, "a newer attempt must clear stale stages even when its body is invalid")
+	require.Nil(t, a.SnapshotJSON(first.TaskID, 1))
+}
+
+func TestTaskStageMalformedStagePreservesHistoryJSON(t *testing.T) {
+	srv, id, path := newStageServer295c(t)
+	bad := stageEvent295c(t, id, 0, client.TaskStageEvent{})
+	bad.Payload = json.RawMessage(`{`)
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), bad))
+	good := stageEvent295c(t, id, 1, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning})
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), good))
+
+	rec := httptest.NewRecorder()
+	srv.PublicHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+id+"/events", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var response task.ListTaskEventsResp
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+	require.Len(t, response.Events, 2)
+	require.Equal(t, bad.EventID, response.Events[0].EventID)
+	require.Nil(t, response.Events[0].Payload)
+	require.Equal(t, good.EventID, response.Events[1].EventID)
+	require.Equal(t, good.Payload, response.Events[1].Payload)
+
+	var snapshot client.TaskStageSnapshot
+	require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &snapshot))
+	require.Len(t, snapshot.Stages, 1)
+	require.Equal(t, "build", snapshot.Stages[0].StageID)
+}
+
+func TestTaskStageUnencodableTimestampIgnored(t *testing.T) {
+	srv, id, path := newStageServer295c(t)
+	first := stageEvent295c(t, id, 0, client.TaskStageEvent{StageID: "build", Status: client.StageStatusRunning})
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), first))
+	for i, field := range []string{"started_at", "finished_at"} {
+		bad := stageEvent295c(t, id, i+1, client.TaskStageEvent{})
+		bad.EventID = "unencodable-" + field
+		bad.Payload = json.RawMessage(`{"stage_id":"verify","status":"RUNNING","` + field + `":"2026-12-28T12:00:00+24:00"}`)
+		require.NoError(t, srv.EmitTaskEvent(t.Context(), bad))
+		var after client.TaskStageSnapshot
+		require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &after))
+		require.Len(t, after.Stages, 1)
+		require.Equal(t, "build", after.Stages[0].StageID)
+	}
+	good := stageEvent295c(t, id, 3, client.TaskStageEvent{StageID: "verify", Status: client.StageStatusRunning})
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), good))
+	var final client.TaskStageSnapshot
+	require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &final))
+	require.Len(t, final.Stages, 2)
+	require.Equal(t, "verify", final.Stages[1].StageID)
+
+	newer := stageEvent295c(t, id, 4, client.TaskStageEvent{})
+	newer.Attempt = 2
+	newer.LeaseID = "lease-2"
+	newer.Payload = json.RawMessage(`{"stage_id":"verify","status":"RUNNING","started_at":"2026-12-28T12:00:00+24:00"}`)
+	require.NoError(t, srv.EmitTaskEvent(t.Context(), newer))
+	require.Empty(t, stageTopologyNode295c(t, srv, path, id).StageSnapshot)
+}
+
+func TestTaskStageMalformedWireUTF8(t *testing.T) {
+	t.Run("invalid metric key does not collide", func(t *testing.T) {
+		srv, id, path := newStageServer295c(t)
+		ev := stageEvent295c(t, id, 0, client.TaskStageEvent{})
+		raw := append([]byte(`{"stage_id":"build","status":"RUNNING","metrics":{"`+"\uFFFD"+`":1,"`), 0xff)
+		raw = append(raw, []byte(`":99,"count":3}}`)...)
+		ev.Payload = raw
+		require.NoError(t, srv.EmitTaskEvent(t.Context(), ev))
+		var snapshot client.TaskStageSnapshot
+		require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &snapshot))
+		require.Len(t, snapshot.Stages, 1)
+		require.Equal(t, map[string]float64{"\uFFFD": 1, "count": 3}, snapshot.Stages[0].Metrics)
+	})
+	t.Run("summary normalizes before truncating", func(t *testing.T) {
+		srv, id, path := newStageServer295c(t)
+		ev := stageEvent295c(t, id, 0, client.TaskStageEvent{})
+		prefix := strings.Repeat("a", 506)
+		raw := append([]byte(`{"stage_id":"build","status":"RUNNING","summary":"`+prefix), 0xfe, 0xff)
+		raw = append(raw, []byte(`段"}`)...)
+		ev.Payload = raw
+		require.NoError(t, srv.EmitTaskEvent(t.Context(), ev))
+		var snapshot client.TaskStageSnapshot
+		require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &snapshot))
+		require.Len(t, snapshot.Stages, 1)
+		require.Equal(t, prefix+"\uFFFD段", snapshot.Stages[0].Summary)
+		require.Len(t, snapshot.Stages[0].Summary, 512)
+	})
+	t.Run("escaped strings and nested unknown fields", func(t *testing.T) {
+		srv, id, path := newStageServer295c(t)
+		ev := stageEvent295c(t, id, 0, client.TaskStageEvent{})
+		raw := append([]byte(`{"extra":{"a":[1,{"b":"x\"y"}]},"status":"RUNNING","metrics":{"a":1,"b":2},"summary":"esc \" \\ \u0041 \ud83d\ude00 \n `), 0xff)
+		raw = append(raw, []byte(`","stage_id":"build"}`)...)
+		ev.Payload = raw
+		require.NoError(t, srv.EmitTaskEvent(t.Context(), ev))
+		var snapshot client.TaskStageSnapshot
+		require.NoError(t, json.Unmarshal(stageTopologyNode295c(t, srv, path, id).StageSnapshot, &snapshot))
+		require.Len(t, snapshot.Stages, 1)
+		require.Equal(t, "esc \" \\ A 😀 \n \uFFFD", snapshot.Stages[0].Summary)
+		require.Equal(t, map[string]float64{"a": 1, "b": 2}, snapshot.Stages[0].Metrics)
+	})
 }
