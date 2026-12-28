@@ -17,7 +17,9 @@ import (
 const (
 	// WebSocketSubprotocol is the canonical application subprotocol echoed on
 	// authenticated upgrades.
-	WebSocketSubprotocol = "sofa.v1"
+	NibWebSocketSubprotocol  = "nib.v1"
+	NibWebSocketBearerPrefix = "nib.bearer."
+	WebSocketSubprotocol     = "sofa.v1"
 	// WebSocketBearerPrefix carries base64url-encoded Bearer tokens in
 	// Sec-WebSocket-Protocol.
 	WebSocketBearerPrefix = "sofa.bearer."

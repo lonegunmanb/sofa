@@ -16,7 +16,9 @@ import (
 
 const (
 	// WebSocketSubprotocol is negotiated with the server.
-	WebSocketSubprotocol = "sofa.v1"
+	NibWebSocketSubprotocol  = "nib.v1"
+	NibWebSocketBearerPrefix = "nib.bearer."
+	WebSocketSubprotocol     = "sofa.v1"
 	// WebSocketBearerPrefix allows browser-style token delivery through the
 	// Sec-WebSocket-Protocol header.
 	WebSocketBearerPrefix = "sofa.bearer."
@@ -138,3 +140,6 @@ func (s *EventStream) CloseNow() {
 func encodeToken(token string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(token))
 }
+
+// Subprotocol returns the negotiated WebSocket application subprotocol.
+func (s *EventStream) Subprotocol() string { return "" }

@@ -53,6 +53,9 @@ type serverConfig struct {
 	blobLegacyReadPrefixMap map[string][]string
 	blobGCInterval          time.Duration
 	blobGCPrefix            string
+	eventJournalBackend     string
+	eventJournalMaxEvents   int
+	eventJournalMaxAge      time.Duration
 }
 
 type serverBase struct {

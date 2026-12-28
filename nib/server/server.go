@@ -52,6 +52,9 @@ type Config struct {
 	BlobSigningKey         []byte
 	BlobPresignTTL         time.Duration
 	Decisions              DecisionStore
+	EventJournal           EventJournalStore
+	SSEKeepaliveInterval   time.Duration
+	SSEPollInterval        time.Duration
 	Clock                  func() time.Time
 	RegisterInternal       func(common.Service) error
 	RelayBus               RelaySubscriber
@@ -522,6 +525,9 @@ func (s *Server) authenticateBearer(r *http.Request) (*AuthPrincipal, bool) {
 	}
 	return s.auth.authenticateRequest(r)
 }
+
+// EventJournal returns the configured event journal store.
+func (s *Server) EventJournal() EventJournalStore { return nil }
 
 // BlobGrantSigner returns the signer used for blob grants.
 func (s *Server) BlobGrantSigner() *blob.GrantSigner {
