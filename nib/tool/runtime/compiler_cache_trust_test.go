@@ -291,7 +291,7 @@ func TestCompilerDefaultCacheFallsBackWhenUserCacheLocationIsUnusable(t *testing
 		t.Skip("HOME/XDG_CACHE_HOME user cache resolution is Unix-specific")
 	}
 	tmpRoot := t.TempDir()
-	t.Setenv("TMPDIR", tmpRoot)
+	t.Setenv("TMPDIR", tmpRoot) //nolint:tmgocheck // POSIX cache trust test redirects os.TempDir via TMPDIR
 	blockingFile := filepath.Join(t.TempDir(), "not-a-directory")
 	require.NoError(t, os.WriteFile(blockingFile, []byte("file"), 0o600))
 	unusable := filepath.Join(blockingFile, "cache")

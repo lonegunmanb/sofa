@@ -55,7 +55,7 @@ func testIssue121QC007BoundedReopenStaysLive(t *testing.T) {
 	}
 	pluginBin := buildIssue121LoopbackPlugin(t)
 	tmpDir := t.TempDir()
-	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TMPDIR", tmpDir) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	opener, err := runtime.NewHostSubprocessOpener(pluginBin, t.TempDir(), os.Environ(), runtime.OpenerOptions{StartTimeout: 15 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = opener.Close() })
@@ -102,7 +102,7 @@ func testIssue121QC008StalePhaseReopenKeepsReplacement(t *testing.T) {
 		t.Skip("Unix socket restart applies to Unix hosts")
 	}
 	pluginBin := buildIssue121LoopbackPlugin(t)
-	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir()) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	opener, err := runtime.NewHostSubprocessOpener(pluginBin, t.TempDir(), os.Environ(), runtime.OpenerOptions{StartTimeout: 15 * time.Second})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = opener.Close() })
@@ -144,7 +144,7 @@ func testIssue121QC009CancelDuringOldShutdown(t *testing.T) {
 		t.Skip("go-plugin controller shutdown test applies to Unix hosts")
 	}
 	pluginBin := buildIssue121LoopbackPlugin(t)
-	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir()) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	shutdownEntered := make(chan struct{}, 1)
 	shutdownFinished := make(chan struct{}, 1)
 	releaseShutdown := make(chan struct{})

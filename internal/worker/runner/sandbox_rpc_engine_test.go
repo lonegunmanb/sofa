@@ -1246,7 +1246,7 @@ func TestSandboxRPCEngineRequireCleanWorktreeDelta(t *testing.T) {
 			mode := info.Mode().Perm()
 			if runtime.GOOS == "windows" {
 				if mode&0o200 != 0 {
-					return os.Chmod(path, 0o444)
+					return os.Chmod(path, 0o444) //nolint:tmgocheck // Windows branch intentionally maps the read-only bit to 0o444
 				}
 				return os.Chmod(path, 0o666)
 			}

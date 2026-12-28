@@ -164,7 +164,7 @@ func TestHostEngineRunCommandsRequireCleanWorktreeRestoresDirtyFiles(t *testing.
 	runGitCmd(t, ws, "commit", "-m", "init")
 
 	snapRoot := t.TempDir()
-	t.Setenv("TMPDIR", snapRoot)
+	t.Setenv("TMPDIR", snapRoot) //nolint:tmgocheck // POSIX host test redirects os.TempDir via TMPDIR
 
 	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
 	failure, err := runCommands(eng, t.Context(), runtime.CommandBatchSpec{

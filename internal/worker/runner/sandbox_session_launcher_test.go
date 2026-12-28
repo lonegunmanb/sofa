@@ -95,7 +95,7 @@ func test288cEnvironment(t *testing.T) {
 			ctx, host := context288c(t), newRecordingSandboxRPC(t)
 			r := runner288c(host)
 			r.useTCP = tcp
-			r.cmd.Env = []string{"NIB_HARNESS_PLUGIN=1", "SOFA_HARNESS_PLUGIN=1", "PLUGIN_CLIENT_CERT=fixture-certificate",
+			r.cmd.Env = []string{"NIB_HARNESS_PLUGIN=1", "SOFA_HARNESS_PLUGIN=1", "PLUGIN_CLIENT_CERT=fixture-certificate", //nolint:tmgocheck // stubbed RPC records scrubbed child env; no Windows process is launched
 				"PLUGIN_OTHER=kept", "PLUGIN_UNIX_SOCKET_DIR=/old-dir", "PLUGIN_MIN_PORT=1", "PLUGIN_MAX_PORT=2",
 				"HOME=/home/inherited", "SOFA_LLM_PROXY_TOKEN=fixture", "NIB_LLM_PROXY_SOCKET=/old-proxy"}
 			err := r.Start(ctx)
@@ -981,7 +981,7 @@ func test288cOpener(t *testing.T) {
 	req, l := request288c(t, host, true)
 	root := rpcTestDir(t, "/tmp", filepath.Base(t.TempDir()), "288c-opener")
 	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
-	t.Setenv("TMPDIR", root)
+	t.Setenv("TMPDIR", root) //nolint:tmgocheck // POSIX short UDS path fixture redirects os.TempDir via TMPDIR
 	host.forwarded = map[uint32]uint32{19500: port288c(t)}
 	host.onExec = loopback288c(t, host, "")
 	cfg, err := l.clientConfig(req, harnessruntime.OpenerOptions{StartTimeout: req.StartTimeout})

@@ -44,7 +44,7 @@ func TestExecRunnerContainerPluginPort(t *testing.T) {
 			}
 			cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
 			cmd := exec.Command("ignored")
-			cmd.Env = []string{
+			cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 				"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 				"PLUGIN_UNIX_SOCKET_DIR=/host/socket",
 				"PLUGIN_MIN_PORT=10000",

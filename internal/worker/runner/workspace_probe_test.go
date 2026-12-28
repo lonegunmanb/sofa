@@ -190,7 +190,7 @@ func TestGitWorkspaceProbe_NeverCreatesIndexLock(t *testing.T) {
 		require.ErrorIs(t, statErr, os.ErrNotExist)
 	}
 
-	require.NoError(t, os.WriteFile(lockPath, []byte("locked by another git process"), 0o444))
+	require.NoError(t, os.WriteFile(lockPath, []byte("locked by another git process"), 0o444)) //nolint:tmgocheck // test asserts POSIX read-only lock detection and restores 0o644 before cleanup
 	t.Cleanup(func() {
 		_ = os.Chmod(lockPath, 0o644)
 		_ = os.Remove(lockPath)

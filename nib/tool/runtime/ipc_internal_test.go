@@ -25,7 +25,7 @@ func TestScrubToolIPCDirRemovesEveryLeftover(t *testing.T) {
 	root := t.TempDir()
 	inner := filepath.Join(root, "call-deadbeef", "nested")
 	require.NoError(t, os.MkdirAll(inner, 0o755))
-	require.NoError(t, os.Chmod(inner, 0o500))
+	require.NoError(t, os.Chmod(inner, 0o500)) //nolint:tmgocheck // POSIX test asserts 0o500 call-dir removal and restores permissions during cleanup
 	require.NoError(t, os.WriteFile(filepath.Join(inner, "left.json"), []byte("{}"), 0o644))
 
 	require.NoError(t, ScrubToolIPCDir(root, false))

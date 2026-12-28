@@ -687,7 +687,7 @@ func TestGRPCClientOpenerAutoRoutesV2SubprocessHandshake(t *testing.T) {
 	t.Parallel()
 	cfg := baseClientConfig(OpenerOptions{})
 	cmd := exec.Command(os.Args[0], "-test.run=^TestV2PluginHelperProcess$")
-	cmd.Env = []string{"SOFA_V2_PLUGIN_HELPER=1"}
+	cmd.Env = []string{"SOFA_V2_PLUGIN_HELPER=1"} //nolint:tmgocheck // helper process uses the test binary and only needs the plugin mode flag
 	cfg.Cmd = cmd
 	opener, err := NewOpenerFromClientConfig(cfg)
 	require.NoError(t, err)

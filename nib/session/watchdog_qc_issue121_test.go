@@ -43,7 +43,7 @@ func TestReopenDeadSessionAfterCrashRelaunchesAndCleansSocket_Issue121(t *testin
 	}
 	pluginBin := buildIssue121LoopbackPlugin(t)
 	tmpDir := t.TempDir()
-	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TMPDIR", tmpDir) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	opener, err := runtime.NewHostSubprocessOpener(pluginBin, t.TempDir(), os.Environ(), runtime.OpenerOptions{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = opener.Close() })

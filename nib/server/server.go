@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/webui"
 )
 
 // RelaySubscriber consumes the actor outbox and wake topics on the internal
@@ -42,6 +45,8 @@ type Config struct {
 	AppAPIToken            string
 	AppAPITokenProvider    func() string
 	DevMode                bool
+	WebUI                  http.Handler
+	DisableWebUI           bool
 	Tasks                  TaskClient
 	DepGate                DepGateClient
 	Registry               RegistryClient
@@ -280,6 +285,11 @@ func applyServerDefaults(cfg *Config) {
 	if cfg.SSEPollInterval <= 0 {
 		cfg.SSEPollInterval = 500 * time.Millisecond
 	}
+	if cfg.DisableWebUI {
+		cfg.WebUI = nil
+	} else if cfg.WebUI == nil {
+		cfg.WebUI = webui.NewHandler()
+	}
 }
 
 func (s *Server) mountEvacuationCoordinator() {
@@ -334,14 +344,50 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	r.HandleFunc("/dapr/*", http.NotFound)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(originAntiCSRFMiddleware())
+		api.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+		})
 		api.Get("/ws", s.handleWebSocket)
 		api.HandleFunc("/blobs/*", s.handleBlobPath)
 		s.mountAuthedRoutes(api)
 	})
-	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
-		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
-	})
+	r.NotFound(s.handlePublicNotFound)
 	return r
+}
+
+func (s *Server) handlePublicNotFound(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.URL == nil {
+		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+		return
+	}
+	raw := r.URL.Path
+	cleaned := path.Clean("/" + raw)
+	if isAPIPath(raw) || isAPIPath(cleaned) {
+		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+		return
+	}
+	if isNonAPIPublicPath(raw) || isNonAPIPublicPath(cleaned) {
+		http.NotFound(w, r)
+		return
+	}
+	if s != nil && s.cfg.WebUI != nil {
+		s.cfg.WebUI.ServeHTTP(w, r)
+		return
+	}
+	writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+}
+
+func isAPIPath(p string) bool {
+	return p == "/api" || strings.HasPrefix(p, "/api/")
+}
+
+func isNonAPIPublicPath(p string) bool {
+	for _, prefix := range []string{"/actors", "/dapr", "/healthz", "/pubsub"} {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) mountAuthedRoutes(api chi.Router) {
@@ -351,8 +397,8 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Post("/tasks:batch", s.handleSubmitTasks)
 		authed.Post("/runs", s.handleUpsertRun)
 		authed.Get("/runs", s.handleListRuns)
-		authed.Get("/runs/{run_id}", s.handleGetRun)
-		authed.Get("/runs/{run_id}/topology", s.handleGetRunTopology)
+		authed.Get("/runs/{run_id}", withNormalizedRunID(s.handleGetRun))
+		authed.Get("/runs/{run_id}/topology", withNormalizedRunID(s.handleGetRunTopology))
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
 		authed.Get("/tasks/{task_id}/events", s.handleListTaskEvents)
 		authed.Get("/events", s.handleEvents)
@@ -372,6 +418,32 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Put("/schemas/{service}/{executor}", s.handlePutSchema)
 		authed.Get("/catalog", s.handleGetCatalog)
 	})
+}
+
+func withNormalizedRunID(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		normalizeRunIDParam(r)
+		next(w, r)
+	}
+}
+
+func normalizeRunIDParam(r *http.Request) {
+	if r == nil || r.URL == nil || r.URL.RawPath == "" {
+		return
+	}
+	rctx := chi.RouteContext(r.Context())
+	if rctx == nil {
+		return
+	}
+	for index := len(rctx.URLParams.Keys) - 1; index >= 0; index-- {
+		if rctx.URLParams.Keys[index] != "run_id" {
+			continue
+		}
+		if decoded, err := url.PathUnescape(rctx.URLParams.Values[index]); err == nil {
+			rctx.URLParams.Values[index] = decoded
+		}
+		return
+	}
 }
 
 func (s *Server) initInternalService() error {
