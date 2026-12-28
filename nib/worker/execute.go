@@ -646,10 +646,14 @@ func (r *taskRuntime) Secrets() executor.SecretAccess {
 }
 
 func (r *taskRuntime) Artifacts() executor.ArtifactStore {
-	if r.blobStore == nil {
+	if r == nil {
 		return nil
 	}
-	return blobArtifactStore{Store: r.blobStore}
+	hasPresigner := r.worker != nil && !executor.IsNilCapability(r.worker.opts.BlobPresigner)
+	if r.blobStore == nil && !hasPresigner {
+		return nil
+	}
+	return newScopedArtifactStore(r)
 }
 
 var _ executor.ReadinessRuntime = (*taskRuntime)(nil)
@@ -723,10 +727,6 @@ func (r *taskRuntime) readinessReportedAt() time.Time {
 		return r.worker.opts.Clock().UTC()
 	}
 	return time.Now().UTC()
-}
-
-type blobArtifactStore struct {
-	blob.Store
 }
 
 type taskCheckpointStore struct {

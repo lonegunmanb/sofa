@@ -3,10 +3,13 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -26,8 +29,17 @@ const (
 	accessForeign = "ns/source/item"
 	accessLegacy  = "old/item"
 	accessContent = "slice 292b artifact"
-	accessToken   = "fixture-only-input-grant"
 )
+
+var accessToken = accessTokenFor(accessOwner)
+
+func accessTokenFor(targetNS string) string {
+	payload, err := json.Marshal(map[string]string{"target_ns": targetNS})
+	if err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(payload) + ".fixture-signature"
+}
 
 func accessDigest(data string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(data))) }
 
@@ -118,9 +130,6 @@ func requireAccessRead(t *testing.T, got accessRead, key string) {
 	require.EqualValues(t, len(accessContent), got.meta.SizeBytes)
 }
 
-// Keep the pending assertions visible to static analysis.
-var blobAccessImplementationPending = true
-
 func TestWorkerArtifactGetAdversarial(t *testing.T) {
 	// Probe 1: Put isolation checks writes against the same keys available to Get.
 	// Probe 2: Same relative object name in target and source; legacy prefix sibling.
@@ -184,10 +193,6 @@ func TestWorkerArtifactGetAdversarial(t *testing.T) {
 				ctx = canceled
 			}
 			got := readAccess(ctx, rt, tc.key, tc.expected)
-			// PENDING_IMPL: authorize each read before selecting exactly one backend.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.True(t, got.available)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, got.openErr, tc.wantErr)
@@ -250,10 +255,6 @@ func TestWorkerArtifactGrantAssignmentIsolation(t *testing.T) {
 	granted := readAccess(ctx, runtimeFor("task-with-grant", accessToken), accessForeign, "")
 	presignsAfterGrant, localGetsAfterGrant := len(presign.calls), len(store.gets)
 	denied := readAccess(ctx, runtimeFor("task-without-grant", ""), accessForeign, "")
-	// PENDING_IMPL: a grant only authorizes the assignment carrying it.
-	if blobAccessImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireAccessRead(t, granted, accessForeign)
 	require.Equal(t, 1, presignsAfterGrant)
 	require.Zero(t, localGetsAfterGrant)
@@ -262,6 +263,28 @@ func TestWorkerArtifactGrantAssignmentIsolation(t *testing.T) {
 	require.Empty(t, denied.data)
 	require.Len(t, presign.calls, presignsAfterGrant)
 	require.Len(t, store.gets, localGetsAfterGrant)
+}
+
+func TestWorkerArtifactDistributedGrantTargetPrecheck(t *testing.T) {
+	digest := accessDigest(accessContent)
+	for _, tc := range []struct {
+		name, token string
+	}{
+		{name: "grant for another namespace", token: accessTokenFor("another")},
+		{name: "missing grant payload", token: "malformed-fixture-grant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := accessLocal(t, accessForeign)
+			presign := &accessPresignSpy{signed: blob.PresignedURL{URL: "https://artifact.invalid/object?cap=fixture-capability", Method: http.MethodGet}}
+			rt := accessRuntime(t, Options{BlobStore: store, BlobPresigner: presign}, accessOwner, accessInput(accessForeign, tc.token, digest))
+			got := readAccess(t.Context(), rt, accessForeign, "")
+			require.ErrorIs(t, got.openErr, blob.ErrAccessDenied)
+			require.NotContains(t, got.openErr.Error(), tc.token)
+			require.Empty(t, got.data)
+			require.Empty(t, presign.calls)
+			require.Empty(t, store.gets)
+		})
+	}
 }
 
 func TestWorkerArtifactGetDuplicateGrants(t *testing.T) {
@@ -288,10 +311,6 @@ func TestWorkerArtifactGetDuplicateGrants(t *testing.T) {
 			second.Name = "another-input"
 			rt := accessRuntime(t, Options{BlobStore: store, BlobPresigner: presign}, accessOwner, first, second, first)
 			got := readAccess(t.Context(), rt, accessForeign, "")
-			// PENDING_IMPL: a later matching duplicate cannot clear an ambiguity.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Empty(t, store.gets)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, got.openErr, tc.wantErr)
@@ -346,10 +365,6 @@ func TestWorkerArtifactPutIsolation(t *testing.T) {
 			var err error
 			if a != nil {
 				got, err = a.Put(ctx, tc.key, strings.NewReader(replacement), digest)
-			}
-			// PENDING_IMPL: neither a read grant nor a legacy allowance authorizes a write.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
 			}
 			require.NotNil(t, a)
 			require.Empty(t, presign.calls)
@@ -410,10 +425,6 @@ func TestWorkerArtifactGetEmbeddedGrant(t *testing.T) {
 			store := accessLocal(t, accessForeign)
 			rt := accessRuntime(t, Options{BlobStore: store, BlobGrantSigner: tc.signer}, accessOwner, accessInput(accessForeign, tc.token, tc.inputDigest))
 			got := readAccess(t.Context(), rt, accessForeign, "")
-			// PENDING_IMPL: verify local authorization and preserve actionable wrapped causes.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.wantErr == nil {
 				requireAccessRead(t, got, accessForeign)
 				require.Equal(t, []accessGetCall{{accessForeign, digest}}, store.gets)
@@ -466,10 +477,6 @@ func TestWorkerPresignedDigestHeaderPrecedence(t *testing.T) {
 			t.Cleanup(web.Close)
 			rt := accessRuntime(t, Options{BlobPresigner: &accessPresignSpy{signed: blob.PresignedURL{URL: web.URL}}}, accessOwner)
 			got := readAccess(t.Context(), rt, accessOwn, digest)
-			// PENDING_IMPL: validate the highest-priority nonempty digest before exposing the body.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.wantErr != nil {
 				require.ErrorIs(t, got.openErr, tc.wantErr)
 				require.Empty(t, got.data)
@@ -511,10 +518,6 @@ func TestWorkerPresignedStreamKeepsTerminalReadResult(t *testing.T) {
 				t.Cleanup(func() { _ = body.Close() })
 				data, readErr = io.ReadAll(body)
 			}
-			// PENDING_IMPL: EOF verification is cached, including failures.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, openErr)
 			require.NotNil(t, body)
 			require.Equal(t, tc.sent, string(data))
@@ -551,10 +554,6 @@ func TestWorkerPresignedRedirectStripsHeaders(t *testing.T) {
 	spy := &accessPresignSpy{signed: blob.PresignedURL{URL: source.URL, Headers: headers}}
 	rt := accessRuntime(t, Options{BlobPresigner: spy}, accessOwner)
 	got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
-	// PENDING_IMPL: the original request gets required headers, but a different host cannot receive them.
-	if blobAccessImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireAccessRead(t, got, accessOwn)
 	require.Len(t, sourceSeen, 1)
 	require.Len(t, targetSeen, 1)
@@ -563,6 +562,153 @@ func TestWorkerPresignedRedirectStripsHeaders(t *testing.T) {
 		require.True(t, first.Get(k) == v, "initial request did not carry %s", k)
 		require.Empty(t, second.Values(k), "redirect forwarded %s", k)
 	}
+}
+
+func TestWorkerPresignedRedirectOriginIsolation(t *testing.T) {
+	const queryMarker = "synthetic-signed-query-marker"
+	signedHeaders := map[string]string{
+		"Accept":           "application/octet-stream",
+		"Range":            "bytes=0-31",
+		"X-Fixture-Signed": "fixture-signed-value",
+		"Authorization":    "Bearer fixture-signed-auth",
+		"Cookie":           "session=fixture-signed-cookie",
+	}
+	for _, tc := range []struct {
+		name        string
+		destination func(string) string
+	}{
+		{name: "cross port", destination: func(raw string) string { return raw }},
+		{name: "cross hostname", destination: func(raw string) string {
+			return strings.Replace(raw, "127.0.0.1", "localhost", 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			destinationSeen := make(chan *http.Request, 1)
+			destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				destinationSeen <- r.Clone(r.Context())
+				w.Header().Set(digestNibHeader, accessDigest(accessContent))
+				_, _ = io.WriteString(w, accessContent)
+			}))
+			t.Cleanup(destination.Close)
+			sourceSeen := make(chan *http.Request, 1)
+			source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sourceSeen <- r.Clone(r.Context())
+				http.Redirect(w, r, tc.destination(destination.URL)+"/artifact", http.StatusFound)
+			}))
+			t.Cleanup(source.Close)
+			signed := blob.PresignedURL{
+				URL:     source.URL + "/artifact?cap=" + queryMarker + "&X-Amz-Signature=synthetic-signature",
+				Method:  http.MethodGet,
+				Headers: signedHeaders,
+			}
+			rt := accessRuntime(t, Options{BlobPresigner: &accessPresignSpy{signed: signed}}, accessOwner)
+			got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
+			requireAccessRead(t, got, accessOwn)
+			first, second := <-sourceSeen, <-destinationSeen
+			require.Equal(t, queryMarker, first.URL.Query().Get("cap"))
+			for name, value := range signedHeaders {
+				require.Equal(t, value, first.Header.Get(name), "first hop did not receive %s", name)
+			}
+			require.Empty(t, second.Referer(), "signed referrer reached the destination origin")
+			require.Empty(t, second.Header.Get("Referer"))
+			for name := range signedHeaders {
+				require.Empty(t, second.Header.Values(name), "cross-origin redirect forwarded %s", name)
+			}
+			for _, values := range second.Header {
+				for _, value := range values {
+					require.NotContains(t, value, queryMarker)
+					require.NotContains(t, value, "fixture-signed")
+				}
+			}
+			require.NotContains(t, second.URL.String(), queryMarker)
+		})
+	}
+}
+
+func TestWorkerPresignedRedirectDropsCallerCookieJar(t *testing.T) {
+	const (
+		queryMarker = "synthetic-signed-query-marker"
+		jarMarker   = "synthetic-caller-jar-marker"
+	)
+	destinationSeen := make(chan *http.Request, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		destinationSeen <- r.Clone(r.Context())
+		w.Header().Set(digestNibHeader, accessDigest(accessContent))
+		_, _ = io.WriteString(w, accessContent)
+	}))
+	t.Cleanup(destination.Close)
+	sourceSeen := make(chan *http.Request, 1)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSeen <- r.Clone(r.Context())
+		http.Redirect(w, r, destination.URL+"/artifact", http.StatusFound)
+	}))
+	t.Cleanup(source.Close)
+	sourceURL, err := url.Parse(source.URL)
+	require.NoError(t, err)
+	destinationURL, err := url.Parse(destination.URL)
+	require.NoError(t, err)
+	require.Equal(t, sourceURL.Hostname(), destinationURL.Hostname())
+	require.NotEqual(t, sourceURL.Port(), destinationURL.Port())
+	jar, err := cookiejar.New(nil)
+	require.NoError(t, err)
+	jar.SetCookies(sourceURL, []*http.Cookie{{Name: "session", Value: jarMarker, Path: "/"}})
+	callerClient := &http.Client{Jar: jar}
+	signed := blob.PresignedURL{
+		URL:    source.URL + "/artifact?cap=" + queryMarker + "&X-Amz-Signature=synthetic-signature",
+		Method: http.MethodGet,
+		Headers: map[string]string{
+			"Authorization":    "Bearer fixture-signed-auth",
+			"Cookie":           "session=fixture-signed-cookie",
+			"X-Fixture-Signed": "fixture-signed-value",
+		},
+	}
+	rt := accessRuntime(t, Options{
+		BlobHTTPClient: callerClient,
+		BlobPresigner:  &accessPresignSpy{signed: signed},
+	}, accessOwner)
+	got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
+	requireAccessRead(t, got, accessOwn)
+	first, second := <-sourceSeen, <-destinationSeen
+	require.Equal(t, queryMarker, first.URL.Query().Get("cap"))
+	require.Equal(t, "session=fixture-signed-cookie", first.Header.Get("Cookie"))
+	require.Empty(t, second.Header.Values("Cookie"), "caller cookie jar reached the destination origin")
+	require.Empty(t, second.Referer(), "signed referrer reached the destination origin")
+	for name := range signed.Headers {
+		require.Empty(t, second.Header.Values(name), "cross-origin redirect forwarded %s", name)
+	}
+	require.Same(t, jar, callerClient.Jar)
+	require.Nil(t, callerClient.CheckRedirect)
+	cookies := jar.Cookies(sourceURL)
+	require.Len(t, cookies, 1)
+	require.Equal(t, jarMarker, cookies[0].Value)
+}
+
+func TestWorkerPresignedSameOriginRedirectSucceeds(t *testing.T) {
+	finalSeen := make(chan *http.Request, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		finalSeen <- r.Clone(r.Context())
+		if r.Header.Get("Range") != "bytes=0-31" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set(digestNibHeader, accessDigest(accessContent))
+		_, _ = io.WriteString(w, accessContent)
+	}))
+	t.Cleanup(server.Close)
+	signed := blob.PresignedURL{
+		URL:     server.URL + "/start?cap=fixture-capability",
+		Method:  http.MethodGet,
+		Headers: map[string]string{"Range": "bytes=0-31"},
+	}
+	rt := accessRuntime(t, Options{BlobPresigner: &accessPresignSpy{signed: signed}}, accessOwner)
+	got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
+	requireAccessRead(t, got, accessOwn)
+	final := <-finalSeen
+	require.Equal(t, "bytes=0-31", final.Header.Get("Range"))
 }
 
 type accessTransport func(*http.Request) (*http.Response, error)
@@ -586,10 +732,6 @@ func TestWorkerPresignedURLTransportErrorScrubsCredentials(t *testing.T) {
 			})}
 			rt := accessRuntime(t, Options{BlobHTTPClient: httpClient, BlobPresigner: &accessPresignSpy{signed: blob.PresignedURL{URL: tc.rawURL}}}, accessOwner)
 			got := readAccess(t.Context(), rt, accessOwn, "")
-			// PENDING_IMPL: URL errors from the client and nested transport do not expose credentials.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, got.openErr)
 			if tc.mustReachTransport {
 				require.Equal(t, 1, calls)
@@ -604,6 +746,80 @@ func TestWorkerPresignedURLTransportErrorScrubsCredentials(t *testing.T) {
 	}
 }
 
+type accessMarkedBody struct {
+	readErr, closeErr error
+	closed            bool
+}
+
+func (b *accessMarkedBody) Read([]byte) (int, error) { return 0, b.readErr }
+
+func (b *accessMarkedBody) Close() error {
+	b.closed = true
+	return b.closeErr
+}
+
+func requireErrorChainOmits(t *testing.T, err error, forbidden ...string) {
+	t.Helper()
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		text := fmt.Sprintf("%v %+v", current, current)
+		for _, marker := range forbidden {
+			require.NotContains(t, text, marker)
+		}
+	}
+}
+
+func TestWorkerPresignedDownloadErrorsRedactTransportDiagnostics(t *testing.T) {
+	t.Run("malformed redirect location", func(t *testing.T) {
+		const marker = "synthetic-malformed-redirect-marker"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://127.0.0.1:bad%zz/object?cap="+marker)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(server.Close)
+		signed := blob.PresignedURL{URL: server.URL + "/object?cap=" + marker, Method: http.MethodGet}
+		rt := accessRuntime(t, Options{BlobPresigner: &accessPresignSpy{signed: signed}}, accessOwner)
+		got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
+		require.Error(t, got.openErr)
+		require.Empty(t, got.data)
+		requireErrorChainOmits(t, got.openErr, marker, "?cap=", "cap=")
+	})
+	t.Run("marked stream read and close errors", func(t *testing.T) {
+		const marker = "synthetic-stream-transport-marker"
+		body := &accessMarkedBody{
+			readErr:  errors.New("read diagnostic: https://artifact.invalid/object?cap=" + marker),
+			closeErr: errors.New("close diagnostic: " + marker),
+		}
+		client := &http.Client{Transport: accessTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{digestNibHeader: []string{accessDigest(accessContent)}},
+				Body:          body,
+				ContentLength: -1,
+				Request:       r,
+			}, nil
+		})}
+		signed := blob.PresignedURL{URL: "https://artifact.invalid/object?cap=" + marker, Method: http.MethodGet}
+		rt := accessRuntime(t, Options{BlobHTTPClient: client, BlobPresigner: &accessPresignSpy{signed: signed}}, accessOwner)
+		got := readAccess(t.Context(), rt, accessOwn, accessDigest(accessContent))
+		require.NoError(t, got.openErr)
+		require.Error(t, got.readErr)
+		require.Error(t, got.closeErr)
+		require.True(t, body.closed)
+		requireErrorChainOmits(t, got.readErr, marker, "?cap=", "cap=")
+		requireErrorChainOmits(t, got.closeErr, marker, "?cap=", "cap=")
+	})
+	t.Run("keeps safe cancellation cause", func(t *testing.T) {
+		const marker = "synthetic-cancel-marker"
+		client := &http.Client{Transport: accessTransport(func(*http.Request) (*http.Response, error) {
+			return nil, &url.Error{Op: "Get", URL: "https://artifact.invalid/?cap=" + marker, Err: context.Canceled}
+		})}
+		rt := accessRuntime(t, Options{BlobHTTPClient: client, BlobPresigner: &accessPresignSpy{signed: blob.PresignedURL{URL: "https://artifact.invalid/?cap=" + marker}}}, accessOwner)
+		got := readAccess(t.Context(), rt, accessOwn, "")
+		require.ErrorIs(t, got.openErr, context.Canceled)
+		requireErrorChainOmits(t, got.openErr, marker, "?cap=", "cap=")
+	})
+}
+
 func TestWorkerBlobOptionsDefensiveCopy(t *testing.T) {
 	prefixes := []string{"old"}
 	supplied := map[string][]string{accessOwner: prefixes}
@@ -613,10 +829,6 @@ func TestWorkerBlobOptionsDefensiveCopy(t *testing.T) {
 	prefixes[0] = "changed"
 	supplied[accessOwner] = []string{"other"}
 	got := rt.worker.opts.BlobLegacyReadPrefixes[accessOwner]
-	// PENDING_IMPL: retain a normalized copy without changing caller-owned data.
-	if blobAccessImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, []string{"old/"}, got)
 	require.Equal(t, time.Second, httpClient.Timeout)
 	require.Nil(t, httpClient.CheckRedirect)
@@ -657,10 +869,6 @@ func TestWorkerPresignedHTTPFailuresAreBounded(t *testing.T) {
 			signed := blob.PresignedURL{URL: "https://artifact.invalid/object?cap=fixture-capability"}
 			rt := accessRuntime(t, Options{BlobHTTPClient: httpClient, BlobPresigner: &accessPresignSpy{signed: signed}}, accessOwner)
 			got := readAccess(t.Context(), rt, accessOwn, "")
-			// PENDING_IMPL: only 200 exposes a stream, and error responses drain at most 4 KiB.
-			if blobAccessImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, got.openErr)
 			if tc.want != nil {
 				require.ErrorIs(t, got.openErr, tc.want)
@@ -671,6 +879,38 @@ func TestWorkerPresignedHTTPFailuresAreBounded(t *testing.T) {
 			require.True(t, body.closed)
 			require.LessOrEqual(t, body.drained, 4<<10)
 			require.False(t, strings.Contains(got.openErr.Error(), "fixture-capability"), "HTTP error exposed signed URL")
+		})
+	}
+}
+
+func TestWorkerPresignedDigestErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"digest mismatch envelope", http.StatusBadRequest, `{"code":"INVALID_BLOB","message":"blob: digest mismatch"}`, blob.ErrDigestMismatch},
+		{"verified digest envelope", http.StatusBadRequest, `{"code":"INVALID_BLOB","message":"blob: digest mismatch: stored content does not match verified digest"}`, blob.ErrDigestMismatch},
+		{"legacy digest code", http.StatusBadRequest, `{"code":"DIGEST_MISMATCH","message":"digest mismatch"}`, blob.ErrDigestMismatch},
+		{"unrelated invalid blob", http.StatusBadRequest, `{"code":"INVALID_BLOB","message":"blob: invalid key"}`, nil},
+		{"unrelated size mismatch", http.StatusBadRequest, `{"code":"INVALID_BLOB","message":"size mismatch"}`, nil},
+		{"non-400 digest message", http.StatusInternalServerError, `{"code":"INVALID_BLOB","message":"blob: digest mismatch"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: tc.status,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			err := presignedStatusError(resp)
+			require.Error(t, err)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+			} else {
+				require.NotErrorIs(t, err, blob.ErrDigestMismatch)
+			}
+			require.NotContains(t, err.Error(), "blob: invalid key")
 		})
 	}
 }

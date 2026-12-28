@@ -41,6 +41,7 @@ const (
 	workerBlobProcessID     = "slice-292b-worker"
 	workerBlobSourceBearer  = "fixture-source-bearer"
 	workerBlobTargetBearer  = "fixture-target-bearer"
+	workerBlobMultiBearer   = "fixture-multi-namespace-bearer"
 	workerBlobSigningKey    = "synthetic public 292b signing fixture"
 	workerBlobPresignPath   = "/api/v1/blobs/presign"
 )
@@ -51,9 +52,6 @@ func clearWorkerBlobEnv(t *testing.T) {
 		t.Setenv(name, "")
 	}
 }
-
-// Keep the pending assertions visible to static analysis.
-var workerBlobImplementationPending = true
 
 func TestWorkerBlobStartupValidation(t *testing.T) {
 	clearWorkerBlobEnv(t)
@@ -83,10 +81,6 @@ func TestWorkerBlobStartupValidation(t *testing.T) {
 			var err error
 			if tc.env == "" || cmd.Flags().Lookup(tc.flag) != nil {
 				err = cmd.ExecuteContext(t.Context())
-			}
-			// PENDING_IMPL: actual worker option validation rejects bad flags before touching the blob directory.
-			if workerBlobImplementationPending {
-				t.Skip("pending implementation in next worker")
 			}
 			require.NotNil(t, cmd.Flags().Lookup(tc.flag))
 			require.Error(t, err)
@@ -164,15 +158,25 @@ type workerBlobWireCall struct {
 type workerBlobHTTPFixture struct {
 	url, dir, digest string
 	issuer           *client.Client
+	store            blob.Store
 	calls            chan workerBlobWireCall
 	downloads        atomic.Int32
 }
 
 func newWorkerBlobHTTPFixture(t *testing.T, echoErrorGrant bool) *workerBlobHTTPFixture {
 	t.Helper()
+	return newWorkerBlobHTTPFixtureWithPrincipals(t, echoErrorGrant, []server.AuthPrincipal{
+		{ID: "source", Token: workerBlobSourceBearer, Role: server.RoleController, Namespaces: []string{"source"}},
+		{ID: "target", Token: workerBlobTargetBearer, Role: server.RoleController, Namespaces: []string{"target"}},
+	})
+}
+
+func newWorkerBlobHTTPFixtureWithPrincipals(t *testing.T, echoErrorGrant bool, principals []server.AuthPrincipal) *workerBlobHTTPFixture {
+	t.Helper()
 	f := &workerBlobHTTPFixture{dir: t.TempDir(), calls: make(chan workerBlobWireCall, 8)}
 	store, err := blob.NewLocalStore(f.dir)
 	require.NoError(t, err)
+	f.store = store
 	data, err := json.Marshal(checkpointfailover.CheckpointState{CompletedSteps: 1, TotalSteps: 1, ProgressDigest: checkpointfailover.ProgressDigest(1)})
 	require.NoError(t, err)
 	f.digest = fmt.Sprintf("%x", sha256.Sum256(data))
@@ -181,10 +185,7 @@ func newWorkerBlobHTTPFixture(t *testing.T, echoErrorGrant bool) *workerBlobHTTP
 	srv, err := server.New(server.Config{
 		PublicAddr: "127.0.0.1:0", InternalAddr: "127.0.0.1:0", BlobStore: store,
 		BlobSigningKey: []byte(workerBlobSigningKey),
-		AuthPrincipals: []server.AuthPrincipal{
-			{ID: "source", Token: workerBlobSourceBearer, Role: server.RoleController, Namespaces: []string{"source"}},
-			{ID: "target", Token: workerBlobTargetBearer, Role: server.RoleController, Namespaces: []string{"target"}},
-		},
+		AuthPrincipals: principals,
 	})
 	require.NoError(t, err)
 	h := srv.PublicHandler()
@@ -309,15 +310,16 @@ func workerBlobAssignment(token, digest string) worker.StartTaskReq {
 func TestWorkerBlobCrossNamespaceCLI(t *testing.T) {
 	clearWorkerBlobEnv(t)
 	for _, tc := range []struct {
-		name                                                    string
-		embedded, useEnv, wrongTarget, wrongDigest, wrongBearer bool
-		status                                                  int
-		code                                                    string
-		wantError                                               error
+		name                                                                          string
+		embedded, useEnv, wrongTarget, wrongDigest, wrongBearer, wrongNamespaceBearer bool
+		status                                                                        int
+		code                                                                          string
+		wantError                                                                     error
 	}{
 		{name: "distributed succeeds through flags", status: http.StatusOK},
 		{name: "distributed succeeds through environment", useEnv: true, status: http.StatusOK},
 		{name: "distributed forbidden grant is redacted", wrongTarget: true, status: http.StatusForbidden, code: "FORBIDDEN_BLOB_GRANT", wantError: blob.ErrAccessDenied},
+		{name: "distributed namespace-denied bearer is redacted", wrongNamespaceBearer: true, status: http.StatusForbidden, code: "FORBIDDEN_BLOB_GRANT", wantError: blob.ErrAccessDenied},
 		{name: "distributed digest mismatch", wrongDigest: true, status: http.StatusBadRequest, code: "DIGEST_MISMATCH", wantError: blob.ErrDigestMismatch},
 		{name: "distributed invalid bearer", wrongBearer: true, status: http.StatusUnauthorized, code: "UNAUTHORIZED", wantError: blob.ErrAccessDenied},
 		{name: "embedded succeeds through signing key flag", embedded: true},
@@ -325,7 +327,7 @@ func TestWorkerBlobCrossNamespaceCLI(t *testing.T) {
 		{name: "embedded rejects grant for another tenant", embedded: true, wrongTarget: true, wantError: blob.ErrAccessDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newWorkerBlobHTTPFixture(t, tc.wrongTarget && !tc.embedded)
+			f := newWorkerBlobHTTPFixture(t, (tc.wrongTarget || tc.wrongNamespaceBearer) && !tc.embedded)
 			target, grantDigest := "target", f.digest
 			if tc.wrongTarget {
 				target = "another"
@@ -339,20 +341,27 @@ func TestWorkerBlobCrossNamespaceCLI(t *testing.T) {
 			require.Equal(t, target, issued.TargetNamespace)
 			require.Equal(t, grantDigest, issued.SHA256)
 			flags := []string{"--blob-legacy-read-prefix", "target=old", "--blob-legacy-read-prefix", "target=older/"}
-			dir := configureWorkerBlobMode(t, tc.embedded, tc.useEnv, tc.wrongBearer, f, &flags)
+			bearer := workerBlobTargetBearer
+			if tc.wrongBearer {
+				bearer = "wrong-fixture-bearer"
+			}
+			if tc.wrongNamespaceBearer {
+				bearer = workerBlobSourceBearer
+			}
+			dir := configureWorkerBlobMode(t, tc.embedded, tc.useEnv, bearer, f, &flags)
 			result, wired := runWorkerBlobAssignment(t, dir, flags, workerBlobAssignment(issued.GrantToken, f.digest))
 			require.Equal(t, workerBlobTaskID, result.TaskID)
-			// PENDING_IMPL: CLI wiring authorizes the task, and the production adapter maps the real API result.
-			if workerBlobImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.True(t, wired, "worker blob flags are not registered")
 			require.False(t, strings.Contains(result.ErrorMessage, issued.GrantToken), "worker completion error exposed the grant")
 			require.False(t, strings.Contains(result.ErrorMessage, "?cap="), "worker completion error exposed a signed query")
-			if tc.embedded {
+			switch {
+			case tc.embedded:
 				require.Empty(t, f.calls)
 				require.Zero(t, f.downloads.Load())
-			} else {
+			case tc.wrongTarget:
+				require.Zero(t, len(f.calls), "worker sent a wrong-target grant to presign")
+				require.Zero(t, f.downloads.Load())
+			default:
 				require.Len(t, f.calls, 1)
 				wire := <-f.calls
 				require.True(t, wire.validJSON)
@@ -373,7 +382,197 @@ func TestWorkerBlobCrossNamespaceCLI(t *testing.T) {
 	}
 }
 
-func configureWorkerBlobMode(t *testing.T, embedded, useEnv, wrongBearer bool, f *workerBlobHTTPFixture, flags *[]string) string {
+func TestWorkerBlobDistributedGrantTargetEnforcedByWorker(t *testing.T) {
+	clearWorkerBlobEnv(t)
+	for _, tc := range []struct {
+		name          string
+		grantTarget   string
+		wantError     error
+		wantPresigns  int
+		wantDownloads int
+	}{
+		{name: "matching owner grant downloads", grantTarget: "target", wantPresigns: 1, wantDownloads: 1},
+		{name: "foreign namespace grant denied before download", grantTarget: "another", wantError: blob.ErrAccessDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerBlobHTTPFixtureWithPrincipals(t, false, []server.AuthPrincipal{
+				{ID: "source", Token: workerBlobSourceBearer, Role: server.RoleController, Namespaces: []string{"source"}},
+				{ID: "shared-worker", Token: workerBlobMultiBearer, Role: server.RoleController, Namespaces: []string{"target", "another"}},
+			})
+			issued, err := f.issuer.CreateBlobGrant(t.Context(), client.CreateBlobGrantRequest{
+				Key: workerBlobCheckpointKey, TargetNamespace: tc.grantTarget, SHA256: f.digest,
+			})
+			require.NoError(t, err)
+			dir := t.TempDir()
+			flags := []string{"--server-url", f.url, "--server-token", workerBlobMultiBearer}
+			result, wired := runWorkerBlobAssignment(t, dir, flags, workerBlobAssignment(issued.GrantToken, f.digest))
+			require.True(t, wired, "worker blob flags are not registered")
+			require.Equal(t, workerBlobTaskID, result.TaskID)
+			require.False(t, strings.Contains(result.ErrorMessage, issued.GrantToken))
+			require.False(t, strings.Contains(result.ErrorMessage, "?cap="))
+			requireWorkerBlobTaskResult(t, dir, result, tc.wantError)
+			require.Equal(t, tc.wantPresigns, len(f.calls))
+			require.EqualValues(t, tc.wantDownloads, f.downloads.Load())
+			if tc.wantPresigns > 0 {
+				wire := <-f.calls
+				require.True(t, wire.validJSON)
+				require.Equal(t, http.MethodGet, wire.req.Method)
+				require.Equal(t, workerBlobCheckpointKey, wire.req.Key)
+				require.Equal(t, f.digest, wire.req.SHA256)
+				require.Equal(t, http.StatusOK, wire.status)
+			}
+		})
+	}
+}
+
+func TestWorkerBlobSignedDownloadDigestMismatch(t *testing.T) {
+	clearWorkerBlobEnv(t)
+	f := newWorkerBlobHTTPFixture(t, false)
+	issued, err := f.issuer.CreateBlobGrant(t.Context(), client.CreateBlobGrantRequest{
+		Key: workerBlobCheckpointKey, TargetNamespace: "target", SHA256: f.digest,
+	})
+	require.NoError(t, err)
+	corrupt := []byte("replaced artifact bytes after grant issuance")
+	corruptDigest := fmt.Sprintf("%x", sha256.Sum256(corrupt))
+	_, err = f.store.Put(t.Context(), workerBlobCheckpointKey, bytes.NewReader(corrupt), corruptDigest)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	flags := []string{"--server-url", f.url, "--server-token", workerBlobTargetBearer}
+	result, wired := runWorkerBlobAssignment(t, dir, flags, workerBlobAssignment(issued.GrantToken, f.digest))
+	require.True(t, wired, "worker blob flags are not registered")
+	require.Equal(t, workerBlobTaskID, result.TaskID)
+	requireWorkerBlobTaskResult(t, dir, result, blob.ErrDigestMismatch)
+	require.Len(t, f.calls, 1)
+	wire := <-f.calls
+	require.Equal(t, http.StatusOK, wire.status)
+	require.Equal(t, workerBlobCheckpointKey, wire.req.Key)
+	require.Equal(t, f.digest, wire.req.SHA256)
+	require.EqualValues(t, 1, f.downloads.Load())
+	require.False(t, strings.Contains(result.ErrorMessage, issued.GrantToken))
+	require.False(t, strings.Contains(result.ErrorMessage, "?cap="))
+}
+
+func TestWorkerBlobPresignRedirectBlockedCrossOrigin(t *testing.T) {
+	clearWorkerBlobEnv(t)
+	const bearer = "synthetic-presign-bearer-marker-292b"
+	const grant = "synthetic-presign-grant-marker-292b"
+	var destinationHits atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		destinationHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(destination.Close)
+	originSeen := make(chan [2]string, 1)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originSeen <- [2]string{r.Method, r.Header.Get("Authorization")}
+		http.Redirect(w, r, destination.URL+"/captured?cap=redirect-marker", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(origin.Close)
+	presigner, _, _, err := resolveWorkerBlobAuth(workerConfig{serverURL: origin.URL, serverToken: bearer})
+	require.NoError(t, err)
+	_, err = presigner.PresignBlob(t.Context(), worker.BlobPresignRequest{
+		Key: workerBlobCheckpointKey, Method: http.MethodGet, GrantToken: grant,
+	})
+	require.Error(t, err)
+	require.Zero(t, destinationHits.Load(), "presign redirect reached a different origin")
+	seen := <-originSeen
+	require.Equal(t, http.MethodPost, seen[0])
+	require.Equal(t, "Bearer "+bearer, seen[1])
+	for _, marker := range []string{bearer, grant, origin.URL, destination.URL, "?cap=", "redirect-marker"} {
+		require.NotContains(t, err.Error(), marker)
+	}
+	adapter, ok := presigner.(*clientBlobPresigner)
+	require.True(t, ok)
+	require.NotNil(t, adapter.client.HTTPClient)
+	require.Equal(t, client.DefaultHTTPTimeout, adapter.client.HTTPClient.Timeout)
+}
+
+func TestWorkerBlobCredentialFlagsHideEnvDefaults(t *testing.T) {
+	clearWorkerBlobEnv(t)
+	const envToken = "synthetic-env-bearer-marker-292b"
+	const envSigning = "synthetic-env-signing-marker-292b"
+	t.Setenv(envWorkerServerToken, envToken)
+	t.Setenv(envWorkerBlobSigningKey, envSigning)
+	runUsage := func(args ...string) (string, error) {
+		cmd := newWorkerCommand()
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs(args)
+		err := cmd.ExecuteContext(t.Context())
+		return output.String(), err
+	}
+	helpOutput, err := runUsage("--help")
+	require.NoError(t, err)
+	require.Contains(t, helpOutput, "--server-token")
+	require.Contains(t, helpOutput, "--blob-signing-key")
+	require.NotContains(t, helpOutput, envToken)
+	require.NotContains(t, helpOutput, envSigning)
+	invalidOutput, err := runUsage("--definitely-unknown-worker-flag")
+	require.Error(t, err)
+	require.Contains(t, invalidOutput, "--server-token")
+	require.Contains(t, invalidOutput, "--blob-signing-key")
+	require.NotContains(t, invalidOutput, envToken)
+	require.NotContains(t, invalidOutput, envSigning)
+
+	presignAuth := make(chan string, 2)
+	presignServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		presignAuth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(client.PresignBlobResponse{URL: "http://artifact.invalid/object?cap=fixture", Method: http.MethodGet})
+	}))
+	t.Cleanup(presignServer.Close)
+	claims := blob.GrantClaims{
+		Key: workerBlobCheckpointKey, OwnerNS: "source", TargetNS: "target",
+		SHA256: strings.Repeat("a", 64), Mode: blob.BlobGrantModeReadOnly,
+		Exp: time.Now().Add(time.Minute).UnixNano(),
+	}
+
+	envCmd := newWorkerCommand()
+	envCfg := resolveWorkerBlobConfig(envCmd, workerConfig{serverURL: presignServer.URL})
+	require.Equal(t, envToken, envCfg.serverToken)
+	require.Equal(t, envSigning, envCfg.blobSigningKey)
+	envPresigner, envSigner, _, err := resolveWorkerBlobAuth(envCfg)
+	require.NoError(t, err)
+	_, err = envPresigner.PresignBlob(t.Context(), worker.BlobPresignRequest{Key: workerBlobCheckpointKey, Method: http.MethodGet, GrantToken: "synthetic-grant"})
+	require.NoError(t, err)
+	require.Equal(t, "Bearer "+envToken, <-presignAuth)
+	expectedEnvSigner, err := blob.NewGrantSigner([]byte(envSigning), nil)
+	require.NoError(t, err)
+	envGrant, err := expectedEnvSigner.Mint(claims)
+	require.NoError(t, err)
+	_, err = envSigner.Verify(envGrant, claims.Key, claims.TargetNS, claims.SHA256)
+	require.NoError(t, err)
+
+	const overrideToken = "synthetic-override-bearer-marker-292b"
+	const overrideSigning = "synthetic-override-signing-marker-292b"
+	overrideCmd := newWorkerCommand()
+	require.NoError(t, overrideCmd.Flags().Parse([]string{"--server-token", overrideToken, "--blob-signing-key", overrideSigning}))
+	overrideTokenFlag, err := overrideCmd.Flags().GetString("server-token")
+	require.NoError(t, err)
+	overrideSigningFlag, err := overrideCmd.Flags().GetString("blob-signing-key")
+	require.NoError(t, err)
+	overrideCfg := resolveWorkerBlobConfig(overrideCmd, workerConfig{
+		serverURL: presignServer.URL, serverToken: overrideTokenFlag, blobSigningKey: overrideSigningFlag,
+	})
+	require.Equal(t, overrideToken, overrideCfg.serverToken)
+	require.Equal(t, overrideSigning, overrideCfg.blobSigningKey)
+	overridePresigner, overrideSigner, _, err := resolveWorkerBlobAuth(overrideCfg)
+	require.NoError(t, err)
+	_, err = overridePresigner.PresignBlob(t.Context(), worker.BlobPresignRequest{Key: workerBlobCheckpointKey, Method: http.MethodGet, GrantToken: "synthetic-grant"})
+	require.NoError(t, err)
+	require.Equal(t, "Bearer "+overrideToken, <-presignAuth)
+	expectedOverrideSigner, err := blob.NewGrantSigner([]byte(overrideSigning), nil)
+	require.NoError(t, err)
+	overrideGrant, err := expectedOverrideSigner.Mint(claims)
+	require.NoError(t, err)
+	_, err = overrideSigner.Verify(overrideGrant, claims.Key, claims.TargetNS, claims.SHA256)
+	require.NoError(t, err)
+	_, err = envSigner.Verify(overrideGrant, claims.Key, claims.TargetNS, claims.SHA256)
+	require.ErrorIs(t, err, blob.ErrInvalidBlobGrant)
+}
+
+func configureWorkerBlobMode(t *testing.T, embedded, useEnv bool, bearer string, f *workerBlobHTTPFixture, flags *[]string) string {
 	t.Helper()
 	if embedded {
 		if useEnv {
@@ -383,10 +582,6 @@ func configureWorkerBlobMode(t *testing.T, embedded, useEnv, wrongBearer bool, f
 			*flags = append(*flags, "--blob-signing-key", workerBlobSigningKey)
 		}
 		return f.dir
-	}
-	bearer := workerBlobTargetBearer
-	if wrongBearer {
-		bearer = "wrong-fixture-bearer"
 	}
 	if useEnv {
 		t.Setenv("NIB_SERVER_URL", f.url)

@@ -86,6 +86,12 @@ func normalizeWorkerOptions(opts *Options) ([]string, string, string, error) {
 		return nil, "", "", err
 	}
 	opts.SandboxPolicy = opts.SandboxPolicy.Clone()
+	legacyPrefixes, err := normalizeBlobLegacyReadPrefixes(opts.BlobLegacyReadPrefixes)
+	if err != nil {
+		return nil, "", "", err
+	}
+	opts.BlobLegacyReadPrefixes = legacyPrefixes
+	opts.BlobHTTPClient = normalizeBlobHTTPClient(opts.BlobHTTPClient)
 	taints, err := model.NormalizeTaints(opts.Taints)
 	if err != nil {
 		return nil, "", "", err
