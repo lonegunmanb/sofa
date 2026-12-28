@@ -399,3 +399,48 @@ type RunTopologyResponse struct {
 	Nodes []TopologyNode `json:"nodes"`
 	Edges []TopologyEdge `json:"edges"`
 }
+
+// BuiltinSchemaService identifies schemas for built-in executors.
+const BuiltinSchemaService = "nib"
+
+// StageDefinition describes a stage that a task kind can report.
+type StageDefinition struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Color string `json:"color,omitempty"`
+}
+
+// TaskCapabilities describes the operations supported by a task kind.
+type TaskCapabilities struct {
+	Checkpoint bool `json:"checkpoint"`
+	Pause      bool `json:"pause"`
+	Decision   bool `json:"decision"`
+	LiveQuery  bool `json:"live_query"`
+	Readiness  bool `json:"readiness"`
+}
+
+// TaskKindSchema describes one task kind provided by an executor.
+type TaskKindSchema struct {
+	Kind          string            `json:"kind"`
+	DisplayName   string            `json:"display_name"`
+	Description   string            `json:"description,omitempty"`
+	Icon          string            `json:"icon,omitempty"`
+	PayloadSchema json.RawMessage   `json:"payload_schema,omitempty"` // Draft 2020-12 JSON Schema
+	Stages        []StageDefinition `json:"stages,omitempty"`
+	Capabilities  TaskCapabilities  `json:"capabilities"`
+}
+
+// ExecutorSchema describes the task kinds provided by an executor.
+type ExecutorSchema struct {
+	Service     string           `json:"service"`
+	Executor    string           `json:"executor"`
+	DisplayName string           `json:"display_name"`
+	Version     string           `json:"version,omitempty"`
+	TaskKinds   []TaskKindSchema `json:"task_kinds"`
+	UpdatedAt   time.Time        `json:"updated_at,omitempty"` //nolint:tmgocheck // preserve the frozen timestamp wire tag
+}
+
+// CatalogResponse is the GET /api/v1/catalog payload.
+type CatalogResponse struct {
+	Schemas []ExecutorSchema `json:"schemas"`
+}
