@@ -1,8 +1,9 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import type { ExecutorSchema, RunTopologyResponse, TaskEvent, WSEvent } from '../api/types'
+import type { ExecutorSchema, GetTaskResp, RunTopologyResponse, TaskEvent, WSEvent } from '../api/types'
 import RunDagCanvas from '../components/RunDagCanvas.vue'
+import TaskInspectorDrawer from '../components/TaskInspectorDrawer.vue'
 import { currentRoute, navigate } from '../router'
 import RunDetailView from './RunDetailView.vue'
 
@@ -19,13 +20,10 @@ const graph: RunTopologyResponse = {
 }
 
 const failure = (status: number, message: string) => Response.json({ code: `HTTP_${status}`, message }, { status })
-const inspector = '[data-testid="task-inspector-placeholder"]'
 const logs = 'nib.task.logs'
 const events = 'nib.task.events'
-const frame = (topic: string, fields: Partial<WSEvent> = {}): WSEvent =>
-  ({ topic, timestamp: stamp, payload: {}, ...fields })
+const frame = (topic: string, fields: Partial<WSEvent> = {}): WSEvent => ({ topic, timestamp: stamp, payload: {}, ...fields })
 const refreshEvent = frame(events, { type: 'task_dispatched', run_id: 'r1' })
-
 function deferred() {
   let resolve!: (response: Response) => void
   const promise = new Promise<Response>((done) => { resolve = done })
@@ -38,55 +36,87 @@ function fakeIO() {
     onmessage?: (event: MessageEvent) => void
     close = vi.fn()
     constructor(readonly url: string) { sockets.push(this) }
-    sendFrame(event: WSEvent) {
-      this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(event) }))
-    }
+    sendFrame(event: WSEvent) { this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(event) })) }
   }
-  const topology = vi.fn<(runId: string) => Response | Promise<Response>>((runId) => Response.json({
-    ...graph, run: { ...graph.run, run_id: runId },
-  }))
+  vi.stubGlobal('WebSocket', Socket)
+  const topology = vi.fn((runId: string): Response | Promise<Response> => Response.json({ ...graph, run: { ...graph.run, run_id: runId } }))
   const catalog = vi.fn<() => Response | Promise<Response>>(() => Response.json({ schemas: [catalogEntry] }))
-  const fetch = vi.fn(async (path: string) => {
+  vi.stubGlobal('fetch', async (path: string) => {
     const { pathname } = new URL(path, location.href)
     if (pathname === '/api/v1/catalog') return catalog()
     const match = /^[/]api[/]v1[/]runs[/]([^/]+)[/]topology$/.exec(pathname)
     if (match) return topology(decodeURIComponent(match[1]))
+    const taskMatch = /^[/]api[/]v1[/]tasks[/]([^/]+)$/.exec(pathname)
+    if (taskMatch) return graph.nodes.some((node) => node.task_id === decodeURIComponent(taskMatch[1]))
+      ? Response.json({ found: true, generation: 1, status: 'RUNNING' } satisfies GetTaskResp) : failure(404, 'Task not found')
     throw new Error(`Unexpected request: ${path}`)
   })
-  vi.stubGlobal('fetch', fetch)
-  vi.stubGlobal('WebSocket', Socket)
-  return { topology, catalog, sockets, fetch }
+  return { topology, catalog, sockets }
 }
-
 function cleanup(wrapper: VueWrapper) {
   let mounted = true
   const unmount = () => { if (mounted) { wrapper.unmount(); mounted = false } }
   onTestFinished(unmount)
   return unmount
 }
-
 function detail(props: { runId?: string; selectedTaskId?: string; authVersion?: number } = {}) {
   const wrapper = mount(RunDetailView, { props: { runId: 'r1', authVersion: 0, ...props } })
   return { wrapper, unmount: cleanup(wrapper) }
 }
-
+async function loadedDetail(props?: Parameters<typeof detail>[0]) {
+  const mounted = detail(props)
+  await flushPromises()
+  return mounted
+}
+async function routedDetail() {
+  const wrapper = mount(defineComponent({ setup: () => () => {
+    const route = currentRoute.value
+    return route.name === 'run-detail' ? h(RunDetailView, { runId: route.runId, selectedTaskId: route.taskId, authVersion: 0 }) : null
+  } }))
+  cleanup(wrapper)
+  await flushPromises()
+  return wrapper
+}
 function button(wrapper: VueWrapper | ReturnType<VueWrapper['get']>, label: RegExp) {
   const found = wrapper.findAll('button').find((el) => label.test(el.attributes('aria-label') ?? el.text().trim()))
   expect(found, String(label)).toBeDefined()
   return found!
 }
 
+// The compile-only phase still renders the old inspector. Prefer the drawer seam when present.
+const legacyInspector = '[data-testid="task-inspector-placeholder"]'
+function expectInspector(wrapper: VueWrapper, taskId?: string, status?: string) {
+  const drawer = wrapper.findComponent(TaskInspectorDrawer)
+  if (taskId === undefined) return expect(drawer.exists() || wrapper.find(legacyInspector).exists()).toBe(false)
+  if (drawer.exists()) {
+    expect(drawer.props('taskId')).toBe(taskId)
+    expect(drawer.props('node')?.status).toBe(status)
+  } else {
+    const text = wrapper.get(legacyInspector).text()
+    expect(text).toContain(taskId)
+    expect(text).toContain(status ?? 'UNKNOWN')
+  }
+}
+async function closeInspector(wrapper: VueWrapper) {
+  const drawer = wrapper.findComponent(TaskInspectorDrawer)
+  if (!drawer.exists()) return button(wrapper.get(legacyInspector), /close/i).trigger('click')
+  drawer.vm.$emit('close')
+  await nextTick()
+}
+function expectDenied(wrapper: VueWrapper) {
+  expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
+  expectInspector(wrapper)
+  expect(button(wrapper, /back to runs/i).isVisible()).toBe(true)
+}
 function setURL(url: string) {
   history.replaceState(null, '', url)
   window.dispatchEvent(new PopStateEvent('popstate'))
 }
-
 function travel(delta: number) {
   const moved = new Promise<void>((done) => window.addEventListener('popstate', () => done(), { once: true }))
   history.go(delta)
   return moved.then(() => nextTick())
 }
-
 async function advance(ms: number) {
   await vi.advanceTimersByTimeAsync(ms)
   await flushPromises()
@@ -107,9 +137,7 @@ describe('RunDetailView', () => {
       runId: 'r1', nodes: graph.nodes, edges: graph.edges, runService: 'render',
       catalogIndex: new Map([['render/local', catalogEntry]]),
     })
-    for (const text of ['Render run', 'team-a', 'render', 'batch', 'RUNNING', 'PLANNED']) {
-      expect(wrapper.text()).toContain(text)
-    }
+    for (const text of ['Render run', 'team-a', 'render', 'batch', 'RUNNING', 'PLANNED']) expect(wrapper.text()).toContain(text)
     setURL('/runs/r1?task=t1')
     await button(wrapper, /^Back to Runs$/i).trigger('click')
     expect(location.pathname).toBe('/runs')
@@ -119,14 +147,11 @@ describe('RunDetailView', () => {
   it('preserves topology when catalog loading fails and normalizes malformed topology collections', async () => {
     const io = fakeIO()
     io.catalog.mockResolvedValueOnce(failure(503, 'Catalog unavailable'))
-    const { wrapper } = detail()
-    await flushPromises()
-    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
-    expect(wrapper.getComponent(RunDagCanvas).props('edges')).toEqual(graph.edges)
+    const { wrapper } = await loadedDetail()
+    const canvas = wrapper.getComponent(RunDagCanvas)
+    expect([canvas.props('nodes'), canvas.props('edges')]).toEqual([graph.nodes, graph.edges])
     expect(wrapper.text()).toContain('Render run')
-    io.topology.mockResolvedValueOnce(Response.json({
-      ...graph, run: { ...graph.run, task_counts: null }, nodes: null, edges: { unexpected: true },
-    }))
+    io.topology.mockResolvedValueOnce(Response.json({ ...graph, run: { ...graph.run, task_counts: null }, nodes: null, edges: { unexpected: true } }))
     await button(wrapper, /refresh/i).trigger('click')
     await flushPromises()
     expect(io.topology).toHaveBeenCalledTimes(2)
@@ -139,52 +164,64 @@ describe('RunDetailView', () => {
     setURL('/runs/r1?task=t1')
     navigate({ name: 'run-detail', runId: 'r1', taskId: 't2' })
     navigate({ name: 'run-detail', runId: 'r1' })
-    const wrapper = mount(defineComponent({ setup: () => () => {
-      const route = currentRoute.value
-      return route.name === 'run-detail'
-        ? h(RunDetailView, { runId: route.runId, selectedTaskId: route.taskId, authVersion: 0 }) : null
-    } }))
-    cleanup(wrapper)
-    await flushPromises()
+    const wrapper = await routedDetail()
     const replace = vi.spyOn(history, 'replaceState')
+    const push = vi.spyOn(history, 'pushState')
     const canvas = wrapper.getComponent(RunDagCanvas)
     expect(canvas.props('selectedTaskId')).toBeUndefined()
     for (const [delta, selected] of [[-1, 't2'], [-1, 't1'], [1, 't2'], [1, undefined]] as const) {
       await travel(delta)
       expect(canvas.props('selectedTaskId')).toBe(selected)
-      if (selected) {
-        const drawer = wrapper.get(inspector)
-        expect(drawer.text()).toContain(selected)
-        expect(drawer.text()).toContain(selected === 't1' ? 'RUNNING' : 'PLANNED')
-      } else {
-        expect(wrapper.find(inspector).exists()).toBe(false)
-      }
+      expect(location.search).toBe(selected ? `?task=${selected}` : '')
+      expectInspector(wrapper, selected, graph.nodes.find((node) => node.task_id === selected)?.status)
     }
-    expect(replace).not.toHaveBeenCalled()
+    expect([replace.mock.calls, push.mock.calls]).toEqual([[], []])
     canvas.vm.$emit('select-task', 't1')
     await nextTick()
     expect(location.search).toBe('?task=t1')
-    expect(wrapper.get(inspector).text()).toContain('t1')
+    expectInspector(wrapper, 't1', 'RUNNING')
     expect(replace).toHaveBeenCalledTimes(1)
     canvas.vm.$emit('select-task', 't1')
     await nextTick()
     expect(replace).toHaveBeenCalledTimes(1)
-    await button(wrapper.get(inspector), /close/i).trigger('click')
+    await closeInspector(wrapper)
     expect(location.search).toBe('')
-    expect(wrapper.find(inspector).exists()).toBe(false)
+    expectInspector(wrapper)
     expect(replace).toHaveBeenCalledTimes(2)
+    expect(push).not.toHaveBeenCalled()
   })
 
   it('displays and closes an unknown task deep link without clearing other query parameters', async () => {
     fakeIO()
     setURL('/runs/r1?task=missing%2F%E2%98%83&filter=keep#view')
-    const { wrapper } = detail({ selectedTaskId: 'missing/☃' })
-    await flushPromises()
-    const placeholder = wrapper.get(inspector)
-    expect(placeholder.text()).toContain('missing/☃')
-    expect(placeholder.text()).toContain('UNKNOWN')
-    await button(placeholder, /close/i).trigger('click')
+    const wrapper = await routedDetail()
+    const canvas = wrapper.getComponent(RunDagCanvas)
+    expect(canvas.props('selectedTaskId')).toBe('missing/☃')
+    expectInspector(wrapper, 'missing/☃')
+    await closeInspector(wrapper)
     expect(`${location.search}${location.hash}`).toBe('?filter=keep#view')
+    expect(canvas.props('selectedTaskId')).toBeUndefined()
+    expectInspector(wrapper)
+  })
+
+  it.skip('refreshes topology immediately on drawer mutation and forwards the updated node', async () => {
+    const io = fakeIO()
+    setURL('/runs/r1?task=t1')
+    const { wrapper } = await loadedDetail({ selectedTaskId: 't1', authVersion: 7 })
+    const drawer = wrapper.getComponent(TaskInspectorDrawer)
+    expect(drawer.props()).toMatchObject({
+      runId: 'r1', taskId: 't1', node: graph.nodes[0], runService: 'render', authVersion: 7,
+      catalogIndex: new Map([['render/local', catalogEntry]]),
+    })
+    expect(io.topology).toHaveBeenCalledExactlyOnceWith('r1')
+    const nodes = [{ ...graph.nodes[0], status: 'PAUSED' }, graph.nodes[1]]
+    io.topology.mockReturnValueOnce(Response.json({ ...graph, nodes }))
+    drawer.vm.$emit('mutated')
+    expect(io.topology.mock.calls).toEqual([['r1'], ['r1']])
+    await flushPromises()
+    expect(wrapper.getComponent(TaskInspectorDrawer).props('node')).toEqual(nodes[0])
+    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(nodes)
+    expect(location.search).toBe('?task=t1')
   })
 })
 
@@ -217,8 +254,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it('subscribes to both topics, rejects unrelated frames, and debounces each eligible frame for 300 ms', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
-    detail()
-    await flushPromises()
+    await loadedDetail()
     expect(io.sockets).toHaveLength(1)
     const socket = io.sockets[0]
     const url = new URL(socket.url)
@@ -249,8 +285,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it('uses refreshed task membership and accepts taskless decisions only in the run namespace', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
-    const { wrapper } = detail()
-    await flushPromises()
+    const { wrapper } = await loadedDetail()
     expect(io.topology).toHaveBeenCalledExactlyOnceWith('r1')
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
     expect(io.sockets).toHaveLength(1)
@@ -267,7 +302,6 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(updatedGraph.nodes)
     expect(io.sockets).toHaveLength(1)
     expect(socket.close).not.toHaveBeenCalled()
-
     const stageFrame = (taskId: string) => frame(logs, {
       type: 'nib.task.stage', namespace: graph.run.namespace,
       payload: {
@@ -283,9 +317,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(io.topology).toHaveBeenCalledTimes(2)
     await advance(1)
     expect(io.topology).toHaveBeenCalledTimes(3)
-
-    const decisionFrame = (namespace: string) => frame(events, {
-      type: 'decision_created', namespace,
+    const decisionFrame = (namespace: string) => frame(events, { type: 'decision_created', namespace,
       payload: { decision_id: 'd1', task_id: '', owner_ref: { namespace, kind: 'batch', id: 'b1' }, generation: 0 },
     })
     socket.sendFrame(decisionFrame(graph.run.namespace))
@@ -305,8 +337,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     const io = fakeIO()
     const pending = deferred()
     io.topology.mockReturnValueOnce(pending.promise)
-    const { wrapper } = detail()
-    await flushPromises()
+    const { wrapper } = await loadedDetail()
     const socket = io.sockets[0]
     socket.sendFrame(frame(events, { namespace: 'team-a', type: 'task_submitted' }))
     await advance(300)
@@ -323,18 +354,15 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it.each([401, 403, 404])('clears stale topology and offers Retry after a silent %i', async (status) => {
     vi.useFakeTimers()
     const io = fakeIO()
-    const { wrapper } = detail({ selectedTaskId: 't1' })
-    await flushPromises()
+    const { wrapper } = await loadedDetail({ selectedTaskId: 't1' })
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
-    expect(wrapper.get(inspector).text()).toContain('RUNNING')
+    expectInspector(wrapper, 't1', 'RUNNING')
     io.topology.mockResolvedValueOnce(failure(status, 'Run is unavailable'))
     io.sockets[0].sendFrame(refreshEvent)
     await advance(300)
     expect(io.topology).toHaveBeenCalledTimes(2)
-    expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
-    expect(wrapper.find(inspector).exists()).toBe(false)
+    expectDenied(wrapper)
     expect(wrapper.text()).not.toContain('Render run')
-    expect(button(wrapper, /back to runs/i).isVisible()).toBe(true)
     await button(wrapper, /^retry$/i).trigger('click')
     await flushPromises()
     expect(io.topology).toHaveBeenCalledTimes(3)
@@ -344,12 +372,10 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it('clears topology when an overlapping older silent refresh is denied after a newer manual refresh fails', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
-    const { wrapper } = detail({ selectedTaskId: 't1' })
-    await flushPromises()
+    const { wrapper } = await loadedDetail({ selectedTaskId: 't1' })
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
-    expect(wrapper.get(inspector).text()).toContain('RUNNING')
-    const silent = deferred()
-    const manual = deferred()
+    expectInspector(wrapper, 't1', 'RUNNING')
+    const [silent, manual] = [deferred(), deferred()]
     io.topology.mockReturnValueOnce(silent.promise).mockReturnValueOnce(manual.promise)
     io.sockets[0].sendFrame(refreshEvent)
     await advance(300)
@@ -361,20 +387,16 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
     silent.resolve(failure(403, 'Run is unavailable'))
     await flushPromises()
-    expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
-    expect(wrapper.find(inspector).exists()).toBe(false)
+    expectDenied(wrapper)
     expect(wrapper.get('[role="alert"]').text()).toContain('Run is unavailable')
-    expect(button(wrapper, /back to runs/i).isVisible()).toBe(true)
     expect(button(wrapper, /^retry$/i).isVisible()).toBe(true)
   })
 
   it('shows the initial failure panel for 5xx and retries without stale data', async () => {
     const io = fakeIO()
     io.topology.mockResolvedValueOnce(failure(503, 'Topology unavailable'))
-    const { wrapper } = detail()
-    await flushPromises()
-    expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
-    expect(button(wrapper, /back to runs/i).isVisible()).toBe(true)
+    const { wrapper } = await loadedDetail()
+    expectDenied(wrapper)
     await button(wrapper, /^retry$/i).trigger('click')
     await flushPromises()
     expect(io.topology).toHaveBeenCalledTimes(2)
@@ -384,8 +406,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it('keeps the canvas mounted while showing a transient silent refresh warning', async () => {
     vi.useFakeTimers()
     const io = fakeIO()
-    const { wrapper } = detail()
-    await flushPromises()
+    const { wrapper } = await loadedDetail()
     const canvas = wrapper.getComponent(RunDagCanvas)
     const before = wrapper.text()
     io.topology.mockResolvedValueOnce(failure(503, 'Topology temporarily unavailable'))
@@ -401,8 +422,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
   it.each(['runId', 'authVersion'] as const)('clears topology, timers and old requests when %s changes', async (prop) => {
     vi.useFakeTimers()
     const io = fakeIO()
-    const { wrapper } = detail()
-    await flushPromises()
+    const { wrapper } = await loadedDetail()
     expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(graph.nodes)
     const oldResponse = deferred()
     io.topology.mockReturnValueOnce(oldResponse.promise)
@@ -426,9 +446,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     expect(io.topology).toHaveBeenCalledTimes(3)
     expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
     const newNodes = [{ ...graph.nodes[0], task_id: 'new-task' }]
-    replacement.resolve(Response.json({
-      ...graph, run: { ...graph.run, run_id: nextRun, display_name: 'New context' }, nodes: newNodes, edges: [],
-    }))
+    replacement.resolve(Response.json({ ...graph, run: { ...graph.run, run_id: nextRun, display_name: 'New context' }, nodes: newNodes, edges: [] }))
     await flushPromises()
     expect(wrapper.getComponent(RunDagCanvas).props()).toMatchObject({ runId: nextRun, nodes: newNodes })
     expect(wrapper.text()).toContain('New context')
@@ -440,28 +458,23 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     const replacementSchema: ExecutorSchema = { ...catalogEntry, display_name: 'Current runner' }
     const replacementNodes = [{ ...graph.nodes[0], task_id: 'new-task', schema_ref: 'render/local' }]
     io.catalog.mockReturnValueOnce(oldCatalog.promise)
-    const { wrapper } = detail({ authVersion: 0 })
-    await flushPromises()
+    const { wrapper } = await loadedDetail()
     expect(io.catalog).toHaveBeenCalledTimes(1)
     expect(io.topology).toHaveBeenCalledExactlyOnceWith('r1')
-
     io.catalog.mockResolvedValueOnce(Response.json({ schemas: [replacementSchema] }))
-    io.topology.mockResolvedValueOnce(Response.json({
-      ...graph, run: { ...graph.run, display_name: 'Current context', task_counts: { RUNNING: 1 } },
+    io.topology.mockResolvedValueOnce(Response.json({ ...graph, run: { ...graph.run, display_name: 'Current context', task_counts: { RUNNING: 1 } },
       nodes: replacementNodes, edges: [],
     }))
     await wrapper.setProps({ authVersion: 1 })
     await flushPromises()
     expect(io.catalog).toHaveBeenCalledTimes(2)
     expect(io.topology.mock.calls).toEqual([['r1'], ['r1']])
-    const expectedIndex = new Map([['render/local', replacementSchema]])
-    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(replacementNodes)
-    expect(wrapper.getComponent(RunDagCanvas).props('catalogIndex')).toEqual(expectedIndex)
-
+    const canvas = wrapper.getComponent(RunDagCanvas)
+    const expected = [replacementNodes, new Map([['render/local', replacementSchema]])]
+    expect([canvas.props('nodes'), canvas.props('catalogIndex')]).toEqual(expected)
     oldCatalog.resolve(Response.json({ schemas: [catalogEntry, { ...catalogEntry, service: 'old-only' }] }))
     await flushPromises()
-    expect(wrapper.getComponent(RunDagCanvas).props('nodes')).toEqual(replacementNodes)
-    expect(wrapper.getComponent(RunDagCanvas).props('catalogIndex')).toEqual(expectedIndex)
+    expect([canvas.props('nodes'), canvas.props('catalogIndex')]).toEqual(expected)
   })
 
   it('closes the stream on unmount and cancels pending refreshes and late work', async () => {
@@ -469,8 +482,7 @@ describe('RunDetailView: adversarial refresh and lifecycle', () => {
     const io = fakeIO()
     const pending = deferred()
     io.topology.mockReturnValueOnce(pending.promise)
-    const { unmount } = detail()
-    await flushPromises()
+    const { unmount } = await loadedDetail()
     const socket = io.sockets[0]
     socket.sendFrame(refreshEvent)
     await advance(299)
