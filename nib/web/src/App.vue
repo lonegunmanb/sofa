@@ -2,9 +2,13 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import * as api from './api/client'
 import { currentRoute, navigate, type Route } from './router'
+import CatalogView from './views/CatalogView.vue'
+import RunsView from './views/RunsView.vue'
+import WorkersView from './views/WorkersView.vue'
 
 const route = currentRoute
 const theme = ref<'light' | 'dark'>('dark')
+const authVersion = ref(0)
 const tokenBarOpen = ref(false)
 const tokenInput = ref('')
 
@@ -20,11 +24,13 @@ function toggleTokenBar(): void {
 
 function saveToken(): void {
   api.setApiToken(tokenInput.value)
+  authVersion.value += 1
 }
 
 function clearToken(): void {
   api.clearApiToken()
   tokenInput.value = ''
+  authVersion.value += 1
 }
 
 function toggleTheme(): void {
@@ -82,22 +88,13 @@ onUnmounted(() => {
     </section>
 
     <main class="route-shell">
-      <section v-if="route.name === 'runs'" data-testid="runs-view" class="placeholder">
-        <h1>Runs</h1>
-        <p>Run list view shell.</p>
-      </section>
+      <RunsView v-if="route.name === 'runs'" :auth-version="authVersion" />
       <section v-else-if="route.name === 'run-detail'" data-testid="run-detail-view" class="placeholder">
         <h1>Run {{ route.runId }}</h1>
         <p v-if="route.taskId !== undefined">Selected task: {{ route.taskId }}</p>
       </section>
-      <section v-else-if="route.name === 'catalog'" data-testid="catalog-view" class="placeholder">
-        <h1>Catalog</h1>
-        <p>Executor catalog view shell.</p>
-      </section>
-      <section v-else-if="route.name === 'workers'" data-testid="workers-view" class="placeholder">
-        <h1>Workers</h1>
-        <p>Worker pool view shell.</p>
-      </section>
+      <CatalogView v-else-if="route.name === 'catalog'" :auth-version="authVersion" />
+      <WorkersView v-else-if="route.name === 'workers'" :auth-version="authVersion" />
     </main>
   </div>
 </template>
