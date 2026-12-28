@@ -75,6 +75,7 @@ internal/actor/run/sofahooks/node_domain.go toGitKind # Stage-2 sofa runtime/API
 internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnAfterStepResult # intentional exported embedded/test RunCallbackInvoker seam
 internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnGitTaskResult # intentional exported embedded/test RunCallbackInvoker seam
 internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnTrapPollResult # intentional exported embedded/test RunCallbackInvoker seam
+internal/actor/run/run_actor.go RunActor.storePendingRunProjection # Issue #190 projection-fence test seam retained for stale-marker regression coverage
 internal/actor/run/types.go NewDirectRunClient # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.DeleteRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.ForceSucceedNode # intentional embedded in-process RunActor client seam used by RunActor tests

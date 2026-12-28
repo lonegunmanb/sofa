@@ -583,7 +583,7 @@ func (a *RunActor) prepareForceSucceedNode(
 		awakened = forceSucceedDownstreamPending(loaded, &cur, rec.CanonicalAddress)
 		rec.ForceAcceptAwakenedDownstream = slices.Clone(awakened)
 	}
-	if err := a.saveStateLocked(ctx, cur); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &cur); err != nil {
 		return persistedRunState{}, nil, "", "", nil, false, nil, nil, err
 	}
 	return cur, snapshotNodeState(rec), priorStatus, priorErr, awakened, promotionRequired, nil, nil, nil
@@ -656,6 +656,20 @@ func (a *RunActor) publishNodeForceAcceptedEvent(ctx context.Context, runID stri
 	if addr == "" {
 		addr = strings.TrimSpace(rec.CanonicalAddress)
 	}
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	pubCtx, releaseCtx, ok := a.beginNodeProjectionChecked(
+		ctx,
+		projectionLeaseEpoch(rec),
+		protocol.DefaultRelayPublishTimeout,
+		func(st *persistedRunState) bool { return authorizeNodeProjection(st, runID, rec) },
+		rec.Address,
+		rec.CanonicalAddress,
+	)
+	if !ok {
+		return
+	}
+	defer releaseCtx()
 	payload := map[string]any{
 		"kind":                "node_force_accepted",
 		"run_id":              runID,
@@ -676,9 +690,10 @@ func (a *RunActor) publishNodeForceAcceptedEvent(ctx context.Context, runID stri
 	if nodeID := strings.TrimSpace(rec.CanonicalAddress); nodeID != "" && nodeID != addr {
 		payload["node_id"] = nodeID
 	}
-	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
-	defer cancel()
-	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	if pubCtx.Err() != nil {
+		return
+	}
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil { //nolint:tmgocheck // projectionMu intentionally serializes force-accepted events with DeleteRun teardown
 		logRunEventPublishFailure("node_force_accepted", runID, err)
 	}
 }

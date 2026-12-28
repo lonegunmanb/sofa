@@ -48,6 +48,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
@@ -549,7 +550,23 @@ type RunActor struct {
 	// mirrorMu serializes after-steps read-model mirror writes (record vs clear) so a stale
 	// settle can never overwrite a rerun clear. Lock order is always mirrorMu before mu: callers
 	// acquire mirrorMu outside mu and never hold mu while taking mirrorMu.
-	mirrorMu      sync.Mutex
+	mirrorMu sync.Mutex
+	// projectionMu serializes out-of-lock read-model projections (OperatorActor upsert, run
+	// events, node events, force-accepted events and topology events) with DeleteRun teardown so
+	// an admitted stale frame can never land after DELETED. Lock order is projectionMu -> mu.
+	projectionMu sync.Mutex
+	// projCancelMu guards projCancels, the cancelable publish contexts of node projections. An
+	// epoch advance cancels every older-epoch publish so an already-admitted frame cannot land
+	// after the rerun cleared it.
+	projCancelMu  sync.Mutex
+	projCancelSeq uint64
+	projCancels   map[uint64]nodeProjectionCancel
+	// trapDrainMu serializes trap-card sink calls (Decision Center create / legacy raise) with
+	// final deletion and rerun supersession. Lock order is trapDrainMu -> mu -> trapCancelMu.
+	trapDrainMu   sync.Mutex
+	trapCancelMu  sync.Mutex
+	trapCancelSeq uint64
+	trapCancels   map[uint64]trapCardCancel
 	opts          RunOptions
 	cachedArchive *plan.LoadedArchive
 	reconciling   bool
@@ -636,7 +653,9 @@ func NewRunActor(opts RunOptions) *RunActor {
 		opts.NibBridge = NewNibTaskBridge(opts.NibClient, opts.Clock)
 	}
 	opts = opts.withDecisionClient()
-	return &RunActor{opts: opts}
+	a := &RunActor{opts: opts}
+	a.installFencedDecisionClient()
+	return a
 }
 
 // withDecisionClient auto-detects the Decision Center surface on a NibTaskClient when possible.
@@ -766,13 +785,13 @@ func (a *RunActor) unregisterDeleteReminder(ctx context.Context) {
 	_ = a.opts.ReminderScheduler.UnregisterDeleteReminder(ctx, RunActorType, a.ID(), DefaultDeleteReminderName)
 }
 
-// ensureDeleteReminder arms the retry reminder of an async DeleteRun.
+// ensureDeleteReminder arms the deterministic retry reminder for a Run that is durably DELETING.
 //
-// The reminder is the only thing that can resume a run parked in DELETING after the acknowledging
-// request is gone, so it is armed on a detached, bounded context: a client disconnect or CLI
-// timeout must never cancel the registration mid-flight. Failures are logged and returned to the
-// caller instead of being swallowed, because the acknowledgement then advertises a retry that does
-// not exist.
+// The reminder is the only thing that can resume a run parked in DELETING after the call or
+// acknowledging request is gone, so it is armed on a detached, bounded context: a client disconnect
+// or CLI timeout must never cancel the registration mid-flight. Failures are logged and returned to
+// the caller instead of being swallowed, because the acknowledgement then advertises a retry that
+// does not exist.
 func (a *RunActor) ensureDeleteReminder(ctx context.Context) error {
 	if a.opts.ReminderScheduler == nil || a.ID() == "" {
 		return nil
@@ -985,6 +1004,12 @@ func setMergeCandidateState(rec *nodeStateRecord, source string, track MergeCand
 }
 
 func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) error {
+	return a.saveStateLockedPtr(ctx, &st)
+}
+
+// saveStateLockedPtr saves st and leaves the committed revision on the caller's copy so an
+// out-of-lock projection can fence against superseded generations without guessing.
+func (a *RunActor) saveStateLockedPtr(ctx context.Context, st *persistedRunState) error {
 	sm := a.GetStateManager()
 	if sm == nil {
 		return errors.New("run: state manager not initialized")
@@ -994,7 +1019,7 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 		st.PendingRunProjection = nil
 	}
 	st.Revision++
-	if err := sm.Set(ctx, runStateKey, st); err != nil {
+	if err := sm.Set(ctx, runStateKey, *st); err != nil {
 		return fmt.Errorf("run: stage state: %w", err)
 	}
 	if err := sm.Save(ctx); err != nil {
@@ -1007,8 +1032,512 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 		a.pendingProjection.Store(nil)
 	}
 	// The state is durable: publish the new detached projection for lock-free state reads.
-	a.lastSnapshot.Store(buildRunStateRespLocked(&st))
+	a.lastSnapshot.Store(buildRunStateRespLocked(st))
 	return nil
+}
+
+type nodeProjectionCancel struct {
+	addr   string
+	epoch  uint64
+	cancel context.CancelFunc
+}
+
+// projectionLeaseEpoch is the generation a node projection belongs to. Merge nodes advance
+// MergeEpoch on rerun while leaving CurrentEpoch alone, so the newer of the two identifies the
+// execution generation that owns a projection.
+func projectionLeaseEpoch(rec *nodeStateRecord) uint64 {
+	if rec == nil {
+		return 0
+	}
+	if rec.MergeEpoch > rec.CurrentEpoch {
+		return rec.MergeEpoch
+	}
+	return rec.CurrentEpoch
+}
+
+// projectionCancelEpoch is the exclusive upper bound of superseded node projections. Every lease
+// with an older epoch is cancelled when a rerun or merge reset commits the new generation.
+func projectionCancelEpoch(rec *nodeStateRecord) uint64 {
+	if rec == nil {
+		return 0
+	}
+	epoch := rec.CurrentEpoch + 1
+	if rec.MergeEpoch > epoch {
+		epoch = rec.MergeEpoch
+	}
+	return epoch
+}
+
+// authorizeNodeProjection validates a node projection against authoritative state. Workers are
+// fenced by CurrentEpoch and ForceAccepted; merge nodes additionally require the matching
+// MergeEpoch because a rerun resets a merge without touching CurrentEpoch. Caller holds a.mu.
+func authorizeNodeProjection(st *persistedRunState, runID string, rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	if runID != "" && st.RunID != "" && runID != st.RunID {
+		return false
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		return false
+	}
+	addr := strings.TrimSpace(rec.Address)
+	if addr == "" {
+		addr = strings.TrimSpace(rec.CanonicalAddress)
+	}
+	canon := strings.TrimSpace(rec.CanonicalAddress)
+	auth := st.Nodes[addr]
+	if auth == nil && canon != "" {
+		auth = st.Nodes[canon]
+	}
+	if auth == nil {
+		return false
+	}
+	if auth.CurrentEpoch != rec.CurrentEpoch || auth.MergeEpoch != rec.MergeEpoch {
+		return false
+	}
+	return auth.ForceAccepted == rec.ForceAccepted
+}
+
+// authorizeTopologySnapshot fences topology invalidations by run identity and every participating
+// node's execution generation. Unrelated sibling epochs do not invalidate a bare node-event frame.
+// Caller holds a.mu.
+func authorizeTopologySnapshot(st *persistedRunState, runID string, snapshot topologySnapshot) bool {
+	if runID != "" && st.RunID != "" && runID != st.RunID {
+		return false
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		return false
+	}
+	if !topologyParticipantCurrent(st, snapshot.NodeAddr, snapshot.Epoch, snapshot.MergeEpoch) {
+		return false
+	}
+	for _, item := range snapshot.Added {
+		if !topologyParticipantCurrent(st, item.NodeAddr, snapshot.Epoch, snapshot.MergeEpoch) ||
+			!topologyParticipantCurrent(st, item.NodeID, snapshot.Epoch, snapshot.MergeEpoch) {
+			return false
+		}
+	}
+	return true
+}
+
+// findNodeRecordByAlias resolves a node by direct map key, then deterministically by either
+// address alias. Caller holds a.mu (or owns st).
+func findNodeRecordByAlias(st *persistedRunState, addr string) *nodeStateRecord {
+	if st == nil {
+		return nil
+	}
+	if rec := st.Nodes[addr]; rec != nil {
+		return rec
+	}
+	for _, key := range sortedMapKeys(st.Nodes) {
+		candidate := st.Nodes[key]
+		if candidate == nil {
+			continue
+		}
+		if candidate.Address == addr || candidate.CanonicalAddress == addr {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// topologyParticipantCurrent fences one topology participant by node alias, worker epoch and
+// merge generation. An address absent from authoritative state is not a live participant.
+func topologyParticipantCurrent(st *persistedRunState, rawAddr string, epoch, mergeEpoch uint64) bool {
+	addr := strings.TrimSpace(rawAddr)
+	if addr == "" {
+		return true
+	}
+	rec := findNodeRecordByAlias(st, addr)
+	if rec == nil {
+		return true
+	}
+	if rec.CurrentEpoch > epoch {
+		return false
+	}
+	if rec.Kind == "merge" && rec.MergeEpoch != mergeEpoch {
+		return false
+	}
+	return true
+}
+
+// beginNodeProjectionChecked atomically authorizes a projection against authoritative state and
+// registers its cancellation lease. Validation and registration happen under the same a.mu
+// critical section as an epoch advance, so there is no gap in which a superseded frame could
+// register after the cancellation sweep.
+func (a *RunActor) beginNodeProjectionChecked(
+	ctx context.Context,
+	epoch uint64,
+	timeout time.Duration,
+	authorize func(*persistedRunState) bool,
+	addrs ...string,
+) (context.Context, func(), bool) {
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	seen := make(map[string]struct{}, len(addrs))
+	keys := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		keys = append(keys, addr)
+	}
+	ids := make([]uint64, 0, len(keys))
+	a.mu.Lock()
+	st, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || !authorize(&st) {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, false
+	}
+	if epoch > 0 && len(keys) > 0 {
+		a.projCancelMu.Lock()
+		if a.projCancels == nil {
+			a.projCancels = make(map[uint64]nodeProjectionCancel)
+		}
+		for _, addr := range keys {
+			a.projCancelSeq++
+			ids = append(ids, a.projCancelSeq)
+			a.projCancels[a.projCancelSeq] = nodeProjectionCancel{addr: addr, epoch: epoch, cancel: cancel}
+		}
+		a.projCancelMu.Unlock()
+	}
+	a.mu.Unlock()
+	return pubCtx, func() {
+		if len(ids) > 0 {
+			a.projCancelMu.Lock()
+			for _, id := range ids {
+				delete(a.projCancels, id)
+			}
+			a.projCancelMu.Unlock()
+		}
+		cancel()
+	}, true
+}
+
+// cancelNodeProjectionsBefore cancels every registered projection for addr at an older epoch.
+func (a *RunActor) cancelNodeProjectionsBefore(addr string, epoch uint64) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return
+	}
+	var cancels []context.CancelFunc
+	a.projCancelMu.Lock()
+	for id, entry := range a.projCancels {
+		if entry.addr == addr && entry.epoch < epoch {
+			cancels = append(cancels, entry.cancel)
+			delete(a.projCancels, id)
+		}
+	}
+	a.projCancelMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// cancelNodeProjectionAliases cancels older-epoch projections registered under either node alias.
+func (a *RunActor) cancelNodeProjectionAliases(rec *nodeStateRecord, epoch uint64) {
+	if rec == nil {
+		return
+	}
+	a.cancelNodeProjectionsBefore(rec.Address, epoch)
+	a.cancelNodeProjectionsBefore(rec.CanonicalAddress, epoch)
+}
+
+// invalidateAdvancedNodeEffectsLocked cancels projection and trap-card leases for one node whose
+// execution generation advanced. Caller holds a.mu.
+func (a *RunActor) invalidateAdvancedNodeEffectsLocked(rec *nodeStateRecord) {
+	if rec == nil {
+		return
+	}
+	a.cancelNodeProjectionAliases(rec, projectionCancelEpoch(rec))
+	a.cancelAllTrapCardEffectsForNodeLocked(rec)
+}
+
+// cancelAdvancedNodeEffectsLocked invalidates every node whose worker or merge generation
+// advanced relative to before. Caller holds a.mu.
+func (a *RunActor) cancelAdvancedNodeEffectsLocked(before map[string]nodeExecutionEpochs, st *persistedRunState) {
+	if st == nil {
+		return
+	}
+	for addr, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		prev, existed := before[addr]
+		if existed && (rec.CurrentEpoch > prev.current || rec.MergeEpoch > prev.merge) {
+			a.invalidateAdvancedNodeEffectsLocked(rec)
+		}
+	}
+}
+
+// captureNodeExecutionEpochsLocked snapshots the execution generations needed to detect a later
+// epoch advance.
+func (a *RunActor) captureNodeExecutionEpochs(ctx context.Context) map[string]nodeExecutionEpochs {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return nil
+	}
+	return captureNodeExecutionEpochs(&st)
+}
+
+// applyNibReworkAdvanceAndInvalidate wraps the nib-mode rework advance and invalidates any
+// projection or trap-card leases superseded by the generation it commits.
+func (a *RunActor) applyNibReworkAdvanceAndInvalidate(ctx context.Context, advance mergeReworkAdvanceAction) bool {
+	before := a.captureNodeExecutionEpochs(ctx)
+	if !a.applyNibReworkAdvance(ctx, advance) {
+		return false
+	}
+	a.mu.Lock()
+	if cur, ok, err := a.loadStateLocked(ctx); err == nil && ok {
+		if before == nil {
+			a.invalidateAdvancedNodeEffectsLocked(cur.Nodes[advance.sourceCanon])
+			a.invalidateAdvancedNodeEffectsLocked(cur.Nodes[advance.mergeCanonAddr])
+		} else {
+			a.cancelAdvancedNodeEffectsLocked(before, &cur)
+		}
+	}
+	a.mu.Unlock()
+	return true
+}
+
+type trapCardCancel struct {
+	runID     string
+	hostCanon string
+	epoch     uint64
+	cardID    string
+	cancel    context.CancelFunc
+}
+
+// trapCardEffectAuthorizedLocked verifies that a trap-card sink call still belongs to the
+// authoritative host execution epoch and an outstanding WAITING_HUMAN step. Caller holds a.mu.
+func trapCardEffectAuthorizedLocked(st *persistedRunState, runID, hostCanon string, epoch uint64, cardID string) (uint64, bool) {
+	if st == nil || strings.TrimSpace(cardID) == "" {
+		return 0, false
+	}
+	if runID != "" && st.RunID != "" && runID != st.RunID {
+		return 0, false
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		return 0, false
+	}
+	rec := findNodeRecordByAlias(st, hostCanon)
+	if rec == nil {
+		return 0, false
+	}
+	currentEpoch := trapExecutionEpoch(rec)
+	if epoch != 0 && currentEpoch != epoch {
+		return 0, false
+	}
+	for _, step := range rec.AfterSteps {
+		if step.TrapCardID == cardID && step.Status == StatusWaitingHuman {
+			return currentEpoch, true
+		}
+	}
+	return 0, false
+}
+
+// beginTrapCardEffectChecked atomically validates a trap-card side effect and registers a
+// cancelable lease. Rerun/delete supersession cancels the lease before the sink can commit.
+func (a *RunActor) beginTrapCardEffectChecked(
+	ctx context.Context,
+	runID, hostCanon string,
+	epoch uint64,
+	cardID string,
+	timeout time.Duration,
+) (context.Context, func(), bool) {
+	effectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	a.mu.Lock()
+	st, ok, err := a.loadStateLocked(ctx)
+	resolvedEpoch, authorized := trapCardEffectAuthorizedLocked(&st, runID, hostCanon, epoch, cardID)
+	if err != nil || !ok || !authorized {
+		a.mu.Unlock()
+		cancel()
+		return nil, nil, false
+	}
+	a.trapCancelMu.Lock()
+	if a.trapCancels == nil {
+		a.trapCancels = make(map[uint64]trapCardCancel)
+	}
+	a.trapCancelSeq++
+	id := a.trapCancelSeq
+	a.trapCancels[id] = trapCardCancel{
+		runID: runID, hostCanon: hostCanon, epoch: resolvedEpoch, cardID: cardID, cancel: cancel,
+	}
+	a.trapCancelMu.Unlock()
+	a.mu.Unlock()
+	release := func() {
+		a.trapCancelMu.Lock()
+		delete(a.trapCancels, id)
+		a.trapCancelMu.Unlock()
+		cancel()
+	}
+	return effectCtx, release, true
+}
+
+// fencedDecisionClient routes taskless Decision Center creates through the same atomic
+// admission, cancellation and drain fence as legacy trap raises. An epoch advance or deletion
+// cancels the in-flight sink context so a superseded card cannot first commit afterwards.
+type fencedDecisionClient struct {
+	actor *RunActor
+	inner NibDecisionClient
+}
+
+// installFencedDecisionClient wraps a directly assigned DecisionClient. Tests assign the client
+// after NewRunActor, so Reconcile and applyTrapSuspensionActions call this before any create.
+func (a *RunActor) installFencedDecisionClient() {
+	if a.opts.DecisionClient == nil {
+		return
+	}
+	if _, ok := a.opts.DecisionClient.(*fencedDecisionClient); ok {
+		return
+	}
+	a.opts.DecisionClient = &fencedDecisionClient{actor: a, inner: a.opts.DecisionClient}
+}
+
+func (c *fencedDecisionClient) ListDecisions(ctx context.Context, filters ...nibclient.DecisionFilter) (*nibclient.ListDecisionsResponse, error) {
+	return c.inner.ListDecisions(ctx, filters...)
+}
+
+func (c *fencedDecisionClient) CreateDecision(ctx context.Context, req nibclient.CreateDecisionRequest) (*nibclient.Decision, error) {
+	runID := strings.TrimSpace(req.OwnerRef.ID)
+	hostCanon := strings.TrimSpace(req.OwnerRef.SubID)
+	epoch := nibDecisionEpoch(req.OwnerRef.CorrelationID)
+	cardID := strings.TrimSpace(req.ID)
+	c.actor.trapDrainMu.Lock()
+	defer c.actor.trapDrainMu.Unlock()
+	effectCtx, release, ok := c.actor.beginTrapCardEffectChecked(
+		ctx, runID, hostCanon, epoch, cardID, protocol.DefaultStepRPCTimeout,
+	)
+	if !ok {
+		return nil, context.Canceled
+	}
+	defer release()
+	return c.inner.CreateDecision(effectCtx, req) //nolint:tmgocheck // trapDrainMu intentionally serializes sink create with rerun/delete drain
+}
+
+func (a *RunActor) detachTrapCardEffectsLocked(match func(trapCardCancel) bool) []context.CancelFunc {
+	var cancels []context.CancelFunc
+	a.trapCancelMu.Lock()
+	for id, entry := range a.trapCancels {
+		if match(entry) {
+			cancels = append(cancels, entry.cancel)
+			delete(a.trapCancels, id)
+		}
+	}
+	a.trapCancelMu.Unlock()
+	return cancels
+}
+
+func trapCardEffectMatchesNode(entry trapCardCancel, runID string, rec *nodeStateRecord, fallbackAddr string) bool {
+	if entry.runID != "" && runID != "" && entry.runID != runID {
+		return false
+	}
+	if rec == nil {
+		return entry.hostCanon == fallbackAddr
+	}
+	return entry.hostCanon == rec.Address || entry.hostCanon == rec.CanonicalAddress
+}
+
+// cancelAllTrapCardEffectsForNodeLocked cancels every lease for a reset node, regardless of epoch.
+func (a *RunActor) cancelAllTrapCardEffectsForNodeLocked(rec *nodeStateRecord) {
+	if rec == nil {
+		return
+	}
+	cancels := a.detachTrapCardEffectsLocked(func(entry trapCardCancel) bool {
+		return trapCardEffectMatchesNode(entry, "", rec, "")
+	})
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// cancelTrapCardEffectsForRunLocked cancels all in-flight trap-card calls of a run. Caller holds
+// a.mu.
+func (a *RunActor) cancelTrapCardEffectsForRunLocked(runID string) {
+	cancels := a.detachTrapCardEffectsLocked(func(entry trapCardCancel) bool {
+		return runID == "" || entry.runID == runID
+	})
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// drainMutex waits for an admitted lock holder to finish while blocking new admissions. The
+// empty critical section is the drain barrier.
+func drainMutex(mu *sync.Mutex) {
+	mu.Lock()
+	mu.Unlock() //nolint:staticcheck // intentional empty critical section drains an admitted writer
+}
+
+// drainTrapCardEffects waits for an admitted trap-card sink call to return. Admission uses the
+// same mutex, so new calls cannot start while deletion or supersession is draining an old one.
+func (a *RunActor) drainTrapCardEffects() {
+	drainMutex(&a.trapDrainMu)
+}
+
+// supersedeTrapCardEffectsForNode cancels and drains every admitted trap-card sink call for one
+// rerun-reset host so no superseded card can first commit after the epoch advance.
+func (a *RunActor) supersedeTrapCardEffectsForNode(ctx context.Context, runID, addr string) {
+	a.mu.Lock()
+	st, ok, err := a.loadStateLocked(ctx)
+	if err == nil && ok {
+		rec := st.Nodes[addr]
+		a.cancelAllTrapCardEffectsForNodeLocked(rec)
+	}
+	a.mu.Unlock()
+	a.drainTrapCardEffects()
+}
+
+// sameRunCommit reports whether two snapshots describe the same committed run state apart from
+// revision, wall-clock timestamp and projection retry bookkeeping. A legacy by-value saveStateLocked
+// caller leaves its local copy one revision behind the durable state it just committed.
+func sameRunCommit(left, right persistedRunState) bool {
+	left.Revision, right.Revision = 0, 0
+	left.UpdatedAt, right.UpdatedAt = time.Time{}, time.Time{}
+	left.PendingRunProjection, right.PendingRunProjection = nil, nil
+	rawLeft, errLeft := json.Marshal(left)
+	rawRight, errRight := json.Marshal(right)
+	return errLeft == nil && errRight == nil && string(rawLeft) == string(rawRight)
+}
+
+// sameRunProjectionView is sameRunCommit for run projection failures: an unrelated Git ledger
+// registration may advance the revision without changing the run view or projecting an update.
+func sameRunProjectionView(left, right persistedRunState) bool {
+	left.Ledger, right.Ledger = gitx.LedgerSnapshot{}, gitx.LedgerSnapshot{}
+	return sameRunCommit(left, right)
+}
+
+// authoritativeRunProjection returns the durable state a projection snapshot describes. Native
+// callers already carry the committed revision. Legacy by-value callers are normalized only when
+// every committed field matches the durable state, so an arbitrary N-1 snapshot stays rejected.
+func (a *RunActor) authoritativeRunProjection(ctx context.Context, st persistedRunState) (persistedRunState, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return persistedRunState{}, false
+	}
+	if cur.RunID != "" && st.RunID != "" && cur.RunID != st.RunID {
+		return persistedRunState{}, false
+	}
+	if cur.Status == RunStatusDeleted || cur.Status != st.Status {
+		return persistedRunState{}, false
+	}
+	if cur.Revision <= st.Revision {
+		return cur, true
+	}
+	if !sameRunCommit(st, cur) {
+		return persistedRunState{}, false
+	}
+	return cur, true
 }
 
 func (a *RunActor) runIDFallback(reqRunID string) string {
@@ -1033,21 +1562,63 @@ func clampUint64ToInt64(v uint64) int64 {
 }
 
 func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunState) {
+	st, ok := a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return
+	}
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	st, ok = a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return
+	}
 	marker := st.PendingRunProjection
 	if marker != nil && marker.Status != st.Status {
 		marker = nil
 	}
 	pending := a.deliverRunProjection(ctx, st, marker)
-	if pending == nil {
-		if marker != nil {
-			a.clearPendingRunProjection(ctx, marker.Status)
-		}
-		if prev := a.pendingProjection.Load(); prev != nil && prev.Status == st.Status {
-			a.clearPendingRunProjection(ctx, prev.Status)
-		}
+	a.completeRunProjection(ctx, st, pending)
+}
+
+// completeRunProjection applies the result of one admitted delivery without erasing a newer
+// revision's retry legs. Caller holds projectionMu so DeleteRun teardown cannot interleave.
+func (a *RunActor) completeRunProjection(ctx context.Context, st persistedRunState, next *pendingRunProjection) {
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || cur.Status == RunStatusDeleted || cur.Status != st.Status {
+		a.mu.Unlock()
 		return
 	}
-	a.storePendingRunProjection(ctx, st, pending)
+	stale := cur.Revision > st.Revision
+	if next == nil {
+		if stale {
+			a.mu.Unlock()
+			return
+		}
+		if cur.PendingRunProjection != nil {
+			cur.PendingRunProjection = nil
+			_ = a.saveStateLocked(ctx, cur)
+		}
+		if prev := a.pendingProjection.Load(); prev != nil && prev.Status == st.Status {
+			a.pendingProjection.Store(nil)
+		}
+		a.mu.Unlock()
+		return
+	}
+	merged := *next
+	merged.Status = cur.Status
+	if stale && cur.PendingRunProjection != nil && cur.PendingRunProjection.Status == cur.Status {
+		merged.Upsert = merged.Upsert || cur.PendingRunProjection.Upsert
+		merged.Publish = merged.Publish || cur.PendingRunProjection.Publish
+	}
+	cp := merged
+	a.pendingProjection.Store(&cp)
+	if cur.PendingRunProjection == nil || *cur.PendingRunProjection != cp {
+		cur.PendingRunProjection = &cp
+		_ = a.saveStateLocked(ctx, cur)
+	}
+	a.mu.Unlock()
+	a.armProjectionRetryReminder(ctx)
 }
 
 // deliverRunProjection attempts the still-pending projection legs of st and returns the marker
@@ -1070,6 +1641,10 @@ func (a *RunActor) upsertOperatorRunChecked(ctx context.Context, st persistedRun
 	if a.opts.OperatorIndex == nil || st.Status == RunStatusDeleted {
 		return nil
 	}
+	st, ok := a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return nil
+	}
 	opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 	defer cancel()
 	_, err := a.opts.OperatorIndex.UpsertRun(opCtx, &UpsertRunReq{Summary: summaryFromState(st)})
@@ -1085,29 +1660,32 @@ func (a *RunActor) storePendingRunProjection(ctx context.Context, st persistedRu
 		return
 	}
 	cp := *pending
-	a.pendingProjection.Store(&cp)
-	a.armProjectionRetryReminder(ctx)
 	a.mu.Lock()
 	cur, ok, err := a.loadStateLocked(ctx)
-	if err == nil && ok && cur.Status == cp.Status {
+	if err != nil || !ok || cur.Status != cp.Status || cur.Status == RunStatusDeleted || cur.Revision > st.Revision {
+		a.mu.Unlock()
+		return
+	}
+	a.pendingProjection.Store(&cp)
+	if cur.PendingRunProjection == nil || *cur.PendingRunProjection != cp {
 		cur.PendingRunProjection = &cp
 		_ = a.saveStateLocked(ctx, cur)
 	}
 	a.mu.Unlock()
+	a.armProjectionRetryReminder(ctx)
 }
 
 func (a *RunActor) clearPendingRunProjection(ctx context.Context, status RunStatus) {
-	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == status {
-		a.pendingProjection.Store(nil)
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	cur, ok, err := a.loadStateLocked(ctx)
-	if err != nil || !ok || cur.PendingRunProjection == nil || cur.PendingRunProjection.Status != status {
-		return
+	if err == nil && ok && cur.PendingRunProjection != nil && cur.PendingRunProjection.Status == status {
+		cur.PendingRunProjection = nil
+		_ = a.saveStateLocked(ctx, cur)
 	}
-	cur.PendingRunProjection = nil
-	_ = a.saveStateLocked(ctx, cur)
+	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == status {
+		a.pendingProjection.Store(nil)
+	}
 }
 
 func (a *RunActor) armProjectionRetryReminder(ctx context.Context) {
@@ -1130,14 +1708,25 @@ func (a *RunActor) retryPendingRunProjection(ctx context.Context, st persistedRu
 		st.PendingRunProjection = nil
 		return st
 	}
-	next := a.deliverRunProjection(ctx, st, pending)
-	if next == nil {
-		a.clearPendingRunProjection(ctx, pending.Status)
-		st.PendingRunProjection = nil
+	st, ok := a.authoritativeRunProjection(ctx, st)
+	if !ok {
 		return st
 	}
-	a.storePendingRunProjection(ctx, st, next)
-	st.PendingRunProjection = next
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	st, ok = a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return st
+	}
+	next := a.deliverRunProjection(ctx, st, pending)
+	a.completeRunProjection(ctx, st, next)
+	a.mu.Lock()
+	if cur, ok, err := a.loadStateLocked(ctx); err == nil && ok {
+		st.PendingRunProjection = cur.PendingRunProjection
+	} else {
+		st.PendingRunProjection = nil
+	}
+	a.mu.Unlock()
 	return st
 }
 
@@ -1185,6 +1774,16 @@ func (a *RunActor) wakeReconcileAsync(ctx context.Context, reason string) {
 // be called while a.mu is held: the publish is a bus call, never a critical section. It never
 // touches OperatorIndex, so a node-local progress event cannot turn into a cross-actor write.
 func (a *RunActor) publishRunProjectionEvent(ctx context.Context, st persistedRunState) {
+	st, ok := a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return
+	}
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	st, ok = a.authoritativeRunProjection(ctx, st)
+	if !ok {
+		return
+	}
 	if err := a.publishRunProjectionEventChecked(ctx, st); err != nil {
 		a.recordRunProjectionPublishFailure(ctx, st)
 	}
@@ -1193,30 +1792,39 @@ func (a *RunActor) publishRunProjectionEvent(ctx context.Context, st persistedRu
 // recordRunProjectionPublishFailure merges an event-only projection failure with the latest
 // durable same-status marker so it never erases an unattempted OperatorActor upsert leg.
 func (a *RunActor) recordRunProjectionPublishFailure(ctx context.Context, st persistedRunState) {
-	pending := &pendingRunProjection{Status: st.Status, Publish: true}
-	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == st.Status {
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || cur.Status == RunStatusDeleted || cur.Status != st.Status {
+		a.mu.Unlock()
+		return
+	}
+	if cur.Revision > st.Revision && !sameRunProjectionView(st, cur) {
+		a.mu.Unlock()
+		return
+	}
+	pending := &pendingRunProjection{Status: cur.Status, Publish: true}
+	if prev := a.pendingProjection.Load(); prev != nil && prev.Status == cur.Status {
 		pending.Upsert = prev.Upsert
 	}
-	a.armProjectionRetryReminder(ctx)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	cur, ok, err := a.loadStateLocked(ctx)
-	if err == nil && ok && cur.Status == st.Status {
-		if cur.PendingRunProjection != nil && cur.PendingRunProjection.Status == st.Status {
-			pending.Upsert = pending.Upsert || cur.PendingRunProjection.Upsert
-		}
-		cp := *pending
-		a.pendingProjection.Store(&cp)
-		cur.PendingRunProjection = &cp
-		_ = a.saveStateLocked(ctx, cur)
-		return
+	if cur.PendingRunProjection != nil && cur.PendingRunProjection.Status == cur.Status {
+		pending.Upsert = pending.Upsert || cur.PendingRunProjection.Upsert
 	}
 	cp := *pending
 	a.pendingProjection.Store(&cp)
+	if cur.PendingRunProjection == nil || *cur.PendingRunProjection != cp {
+		cur.PendingRunProjection = &cp
+		_ = a.saveStateLocked(ctx, cur)
+	}
+	a.mu.Unlock()
+	a.armProjectionRetryReminder(ctx)
 }
 
 func (a *RunActor) publishRunProjectionEventChecked(ctx context.Context, st persistedRunState) error {
 	if a.opts.EventPublisher == nil {
+		return nil
+	}
+	st, ok := a.authoritativeRunProjection(ctx, st)
+	if !ok {
 		return nil
 	}
 	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
@@ -1244,9 +1852,11 @@ type topologyAddedNode struct {
 // topologySnapshot is one pending `kind=topology_changed` publish: why the graph changed, which
 // addresses appeared and the epoch the children were created at.
 type topologySnapshot struct {
-	Reason string
-	Added  []topologyAddedNode
-	Epoch  uint64
+	Reason     string
+	Added      []topologyAddedNode
+	Epoch      uint64
+	MergeEpoch uint64
+	NodeAddr   string
 }
 
 const (
@@ -1284,13 +1894,27 @@ func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec 
 	if addr == "" {
 		return
 	}
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	if priorStatus == status && strings.TrimSpace(priorErr) == strings.TrimSpace(errMsg) {
+		return
+	}
 	// A status that did not move and an error that did not change carry no new information, so the
 	// dashboard must not be woken for it. The prior error must be compared against the new one; the
 	// record already holds the post-transition value, so comparing it to itself would suppress every
 	// error-only transition (a re-failure that keeps its status but changes its message).
-	if priorStatus == status && strings.TrimSpace(priorErr) == strings.TrimSpace(errMsg) {
+	pubCtx, releaseCtx, ok := a.beginNodeProjectionChecked(
+		ctx,
+		projectionLeaseEpoch(rec),
+		protocol.DefaultRelayPublishTimeout,
+		func(st *persistedRunState) bool { return authorizeNodeProjection(st, runID, rec) },
+		rec.Address,
+		rec.CanonicalAddress,
+	)
+	if !ok {
 		return
 	}
+	defer releaseCtx()
 	payload := map[string]any{
 		"kind":         "node_status",
 		"run_id":       runID,
@@ -1308,9 +1932,10 @@ func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec 
 	if trimmed := strings.TrimSpace(errMsg); trimmed != "" {
 		payload["error"] = trimmed
 	}
-	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
-	defer cancel()
-	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	if pubCtx.Err() != nil {
+		return
+	}
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil { //nolint:tmgocheck // projectionMu intentionally serializes node projections with DeleteRun teardown
 		logRunEventPublishFailure("node_status", runID, err)
 	}
 }
@@ -1321,6 +1946,28 @@ func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string
 	if a.opts.EventPublisher == nil {
 		return
 	}
+	a.projectionMu.Lock()
+	defer a.projectionMu.Unlock()
+	cancelAddrs := make([]string, 0, 1+2*len(snapshot.Added))
+	cancelAddrs = append(cancelAddrs, snapshot.NodeAddr)
+	for _, item := range snapshot.Added {
+		cancelAddrs = append(cancelAddrs, item.NodeAddr, item.NodeID)
+	}
+	leaseEpoch := snapshot.Epoch
+	if snapshot.MergeEpoch > leaseEpoch {
+		leaseEpoch = snapshot.MergeEpoch
+	}
+	pubCtx, releaseCtx, ok := a.beginNodeProjectionChecked(
+		ctx,
+		leaseEpoch,
+		protocol.DefaultRelayPublishTimeout,
+		func(st *persistedRunState) bool { return authorizeTopologySnapshot(st, runID, snapshot) },
+		cancelAddrs...,
+	)
+	if !ok {
+		return
+	}
+	defer releaseCtx()
 	added := make([]any, 0, len(snapshot.Added))
 	for _, item := range snapshot.Added {
 		entry := map[string]any{"node_addr": item.NodeAddr}
@@ -1343,17 +1990,46 @@ func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string
 		"epoch":  clampUint64ToInt(snapshot.Epoch),
 		"ts":     runEventTimestamp(a.opts.Clock()),
 	}
-	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
-	defer cancel()
-	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	if pubCtx.Err() != nil {
+		return
+	}
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil { //nolint:tmgocheck // projectionMu intentionally serializes topology projections with DeleteRun teardown
 		logRunEventPublishFailure("topology_changed", runID, err)
 	}
 }
 
-// publishTopologyChangedEvent for a bare snapshot value (helper overload used at call sites that
-// only know the run ID).
-func (a *RunActor) publishTopologyFor(ctx context.Context, runID string, reason string, epoch uint64) {
-	a.publishTopologyChangedEvent(ctx, runID, topologySnapshot{Reason: reason, Epoch: epoch})
+// publishNodeTopologyFor is the node-scoped variant that carries the affected node address and
+// merge generation so a delayed merge/topology frame is fenced by the same identity as its node.
+func (a *RunActor) publishNodeTopologyFor(ctx context.Context, runID string, reason string, rec *nodeStateRecord) {
+	if rec == nil {
+		return
+	}
+	addr := strings.TrimSpace(rec.Address)
+	if addr == "" {
+		addr = strings.TrimSpace(rec.CanonicalAddress)
+	}
+	a.publishTopologyChangedEvent(ctx, runID, topologySnapshot{
+		Reason:     reason,
+		Epoch:      rec.CurrentEpoch,
+		MergeEpoch: rec.MergeEpoch,
+		NodeAddr:   addr,
+	})
+}
+
+func (a *RunActor) publishNodeEventTopology(ctx context.Context, runID string, rec *nodeStateRecord, reason string) {
+	if rec == nil {
+		return
+	}
+	addr := strings.TrimSpace(rec.Address)
+	if addr == "" {
+		addr = strings.TrimSpace(rec.CanonicalAddress)
+	}
+	a.publishTopologyChangedEvent(ctx, runID, topologySnapshot{
+		Reason:     reason,
+		Epoch:      rec.CurrentEpoch,
+		MergeEpoch: rec.MergeEpoch,
+		NodeAddr:   addr,
+	})
 }
 
 // snapshotNodeState copies a node record so a post-unlock publish can never read actor state.
@@ -1975,7 +2651,7 @@ func (a *RunActor) markSeedsApplied(ctx context.Context, st persistedRunState) (
 	}
 	if !cur.SeedsApplied {
 		cur.SeedsApplied = true
-		if err := a.saveStateLocked(ctx, cur); err != nil {
+		if err := a.saveStateLockedPtr(ctx, &cur); err != nil {
 			return st, err
 		}
 	}
@@ -2753,6 +3429,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		return resp, err
 	}
 	defer a.exitReconcile(ctx, req)
+	a.installFencedDecisionClient()
 
 	blocked, resp, err := a.resumePendingRerun(ctx)
 	if err != nil {
@@ -3229,6 +3906,7 @@ func (a *RunActor) consumePendingRerunReset(
 		return st, nil
 	}
 	if rec := st.Nodes[action.NodeAddr]; rec != nil {
+		prevEpoch := rec.CurrentEpoch
 		if resp != nil && resp.Epoch > rec.CurrentEpoch {
 			rec.CurrentEpoch = resp.Epoch
 		}
@@ -3241,6 +3919,9 @@ func (a *RunActor) consumePendingRerunReset(
 			rec.Status = StatusPending
 		}
 		rec.ErrorMessage = ""
+		if rec.CurrentEpoch > prevEpoch {
+			a.invalidateAdvancedNodeEffectsLocked(rec)
+		}
 	}
 	st.PendingRerun.ResetNodes = slices.Delete(st.PendingRerun.ResetNodes, 0, 1)
 	return st, a.saveStateLocked(ctx, st)
@@ -3255,7 +3936,7 @@ func (a *RunActor) finishPendingRerun(ctx context.Context, sequence uint64) (per
 	}
 	if st.PendingRerun != nil && st.PendingRerun.Sequence == sequence {
 		st.PendingRerun = nil
-		if err := a.saveStateLocked(ctx, st); err != nil {
+		if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 			return st, err
 		}
 	}
@@ -3661,7 +4342,7 @@ func (a *RunActor) failReconcileArchive(ctx context.Context, archErr error) *Rec
 	st, _, _ := a.loadStateLocked(ctx)
 	st.Status = RunStatusFailed
 	st.ErrorMessage = archErr.Error()
-	_ = a.saveStateLocked(ctx, st)
+	_ = a.saveStateLockedPtr(ctx, &st)
 	a.mu.Unlock()
 	a.syncOperatorAndEvents(ctx, st)
 	return &ReconcileResp{
@@ -3700,13 +4381,13 @@ func (a *RunActor) planReconcilePassLocked(ctx context.Context, st *persistedRun
 	if err != nil {
 		st.Status = RunStatusFailed
 		st.ErrorMessage = err.Error()
-		_ = a.saveStateLocked(ctx, *st)
+		_ = a.saveStateLockedPtr(ctx, st)
 		a.mu.Unlock()
 		a.syncOperatorAndEvents(ctx, *st)
 		return planResult, &ReconcileResp{RunID: st.RunID, Status: st.Status, ErrorCode: ErrCodeInvalidInput, ErrorMessage: err.Error()}, nil //nolint:nilerr // planning failures are reported in the RPC response
 	}
 	if reconcilePlanNeedsSave(&planResult) {
-		if err := a.saveStateLocked(ctx, *st); err != nil {
+		if err := a.saveStateLockedPtr(ctx, st); err != nil {
 			a.mu.Unlock()
 			return planResult, nil, err
 		}
@@ -3830,7 +4511,7 @@ func (a *RunActor) failReconcileRun(ctx context.Context, st persistedRunState, r
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
 		cur.Status = RunStatusFailed
 		cur.ErrorMessage = runErr.Error()
-		_ = a.saveStateLocked(ctx, cur)
+		_ = a.saveStateLockedPtr(ctx, &cur)
 		failed = cur
 	}
 	a.mu.Unlock()
@@ -4187,10 +4868,10 @@ func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRun
 				// explicit resume submits the fresh generation in this same reconcile turn.
 				a.reconcileWake = true
 			}
+			_ = a.saveStateLockedPtr(ctx, &cur)
 			if res.failedRun {
 				*st = cur
 			}
-			_ = a.saveStateLocked(ctx, cur)
 		}
 		a.mu.Unlock()
 		if res.changed != nil {
@@ -4297,16 +4978,16 @@ func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunS
 			changed, enqueuedOne, failed = a.foldMergeEnqueueLocked(&cur, enq, resp, eErr, latestTip, loaded, plan)
 			changedRunID = cur.RunID
 			enqueuedNow += enqueuedOne
+			_ = a.saveStateLockedPtr(ctx, &cur)
 			if mergeHostExists && (failed || stopAfterFirst) {
 				*st = cur
 			}
-			_ = a.saveStateLocked(ctx, cur)
 		}
 		a.mu.Unlock()
 		if changed != nil {
 			// A settled merge candidate can unlock downstream nodes and always moves the merge
 			// host, so the graph is re-announced rather than patched.
-			a.publishTopologyFor(ctx, changedRunID, topologyReasonMergeCandidateEnqueued, changed.CurrentEpoch)
+			a.publishNodeTopologyFor(ctx, changedRunID, topologyReasonMergeCandidateEnqueued, changed)
 		}
 		if failed || stopAfterFirst {
 			return enqueuedNow, failed, nil
@@ -4428,7 +5109,7 @@ func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persist
 	last := *st
 	for _, advance := range plan.reworkAdvances {
 		if a.opts.NodeController == nil {
-			if a.applyNibReworkAdvance(ctx, advance) {
+			if a.applyNibReworkAdvanceAndInvalidate(ctx, advance) {
 				a.mu.Lock()
 				if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
 					last = cur
@@ -4462,7 +5143,8 @@ func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persist
 		}
 		a.mu.Lock()
 		if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
-			_ = a.saveStateLocked(ctx, cur)
+			a.invalidateAdvancedNodeEffectsLocked(cur.Nodes[advance.sourceCanon])
+			_ = a.saveStateLockedPtr(ctx, &cur)
 			a.reconcileWake = true
 			last = cur
 		}
@@ -6712,6 +7394,8 @@ func (a *RunActor) advanceSerializedMergeRework(
 	if !applySerializedMergeReworkLocked(&st, plan, resp.Epoch) {
 		return false
 	}
+	a.invalidateAdvancedNodeEffectsLocked(st.Nodes[plan.sliceAddr])
+	a.invalidateAdvancedNodeEffectsLocked(st.Nodes[plan.source])
 	if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
 		return false
 	}
@@ -7461,6 +8145,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *NodeEventNotificatio
 		return earlyResp, nil
 	}
 
+	beforeEpochs := captureNodeExecutionEpochs(&st)
 	effects, delta, earlyResp, err := a.reduceNodeEventLocked(&st, loaded, rec, notice)
 	if err != nil {
 		a.mu.Unlock()
@@ -7470,10 +8155,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *NodeEventNotificatio
 		a.mu.Unlock()
 		return earlyResp, nil
 	}
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
+	a.cancelAdvancedNodeEffectsLocked(beforeEpochs, &st)
 	a.mu.Unlock()
 
 	return a.finishNodeEvent(ctx, st, notice, effects, delta), nil
@@ -7996,14 +8682,14 @@ func armNodeFallbackAdvance(st *persistedRunState, rec *nodeStateRecord, notice 
 
 // publishNodeEventOutcome streams the projection/topology changes of one node event.
 func (a *RunActor) publishNodeEventOutcome(ctx context.Context, st persistedRunState, nodeEventChanged *nodeStateRecord, nodePrevStatus NodeStatus, nodePrevErr string, statusChanged, topologyTouched bool) {
+	if nodeEventChanged != nil && topologyTouched {
+		a.publishNodeEventTopology(ctx, st.RunID, nodeEventChanged, topologyReasonNodeEvent)
+	}
 	if statusChanged && (st.Status != RunStatusPaused || !st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	}
 	if nodeEventChanged != nil {
 		a.publishNodeStateEvent(ctx, st.RunID, nodeEventChanged, nodeEventChanged.Status, nodePrevStatus, nodePrevErr, nodeEventChanged.ErrorMessage)
-	}
-	if nodeEventChanged != nil && topologyTouched {
-		a.publishTopologyFor(ctx, st.RunID, topologyReasonNodeEvent, nodeEventChanged.CurrentEpoch)
 	}
 	if !statusChanged && nodeEventChanged != nil {
 		// Node-local progress: the dashboard needs the run frame, but no OperatorActor write.
@@ -8313,6 +8999,7 @@ func (a *RunActor) completeFallbackAdvance(
 	}
 	if reportedEpoch > targetRec.CurrentEpoch {
 		targetRec.CurrentEpoch = reportedEpoch
+		a.invalidateAdvancedNodeEffectsLocked(targetRec)
 	}
 	targetRec.Status = StatusPending
 	if guard := triggerRec.FallbackAdvancing; guard != nil &&
@@ -8414,7 +9101,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	mergeRecCopy := snapshotNodeState(mRec)
 	mergeChanged := mRec.Status != mergePrevStatus || strings.TrimSpace(mRec.ErrorMessage) != strings.TrimSpace(mergePrevErr) ||
 		nodeProjectionFingerprint(&st, mRec) != mergePrevProjection
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -8739,7 +9426,7 @@ func (a *RunActor) publishMergeNoticeResult(
 	}
 	if mergeChanged {
 		a.publishNodeStateEvent(ctx, st.RunID, mergeRecCopy, mergeRecCopy.Status, mergePrevStatus, mergePrevErr, mergeRecCopy.ErrorMessage)
-		a.publishTopologyFor(ctx, st.RunID, topologyReasonMergeCandidateResult, mergeRecCopy.CurrentEpoch)
+		a.publishNodeTopologyFor(ctx, st.RunID, topologyReasonMergeCandidateResult, mergeRecCopy)
 	}
 	if !statusChanged && (mergeChanged || advanceAction != nil) {
 		a.publishRunProjectionEvent(ctx, st)
@@ -8755,7 +9442,7 @@ func (a *RunActor) runMergeAdvanceAction(ctx context.Context, st persistedRunSta
 		return st
 	}
 	if a.opts.NodeController == nil {
-		if a.applyNibReworkAdvance(ctx, *advanceAction) {
+		if a.applyNibReworkAdvanceAndInvalidate(ctx, *advanceAction) {
 			a.mu.Lock()
 			if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
 				st = cur
@@ -8789,6 +9476,7 @@ func (a *RunActor) runMergeAdvanceAction(ctx context.Context, st persistedRunSta
 	a.mu.Lock()
 	cur, ok, loadErr := a.loadStateLocked(ctx)
 	if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch, resp.Epoch) {
+		a.invalidateAdvancedNodeEffectsLocked(cur.Nodes[advanceAction.sourceCanon])
 		_ = a.saveStateLocked(ctx, cur)
 		st = cur
 	}
@@ -8842,7 +9530,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 			estopGen = 1
 		}
 	}
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -8885,7 +9573,7 @@ func (a *RunActor) convergePauseSettle(ctx context.Context, st persistedRunState
 		settled := cur.Status == RunStatusPausing && pauseSettled(&cur)
 		needWake = a.settlePausedRunLocked(&cur)
 		if settled {
-			settleErr = a.saveStateLocked(ctx, cur)
+			settleErr = a.saveStateLockedPtr(ctx, &cur)
 		}
 		st = cur
 	}
@@ -9534,6 +10222,7 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		rec.Status = StatusPaused
 		advanceNibTaskGenerationForRework(rec)
 		rec.CurrentEpoch++
+		a.invalidateAdvancedNodeEffectsLocked(rec)
 		resetWritablePathState(rec)
 		rec.ErrorMessage = ""
 		if cur.ManualPaused {
@@ -9719,7 +10408,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	if !runHasPendingWritablePathsRefresh(st) {
 		st.PendingWritablePathsRefreshResume = false
 	}
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -10577,6 +11266,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	// dashboard updates immediately.
 	rec.Status = StatusPending
 	rec.CurrentEpoch++
+	a.invalidateAdvancedNodeEffectsLocked(rec)
 	resetWritablePathState(rec)
 	rec.ErrorMessage = ""
 	rec.ResumeGeneration = nibNodeGeneration(rec)
@@ -10610,7 +11300,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	rec.LastResumeGuidanceMessage = guidance.message
 	cur.Status = RunStatusRunning
 	cur.ErrorMessage = ""
-	if err := a.saveStateLocked(ctx, cur); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &cur); err != nil {
 		return persistedRunState{}, nil, nil, err
 	}
 	return cur, rec, nil, nil
@@ -10943,6 +11633,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	priorRunStatus := st.Status
 
 	targetAddr := strings.TrimSpace(req.NodeAddr)
 	if _, ok := st.Nodes[targetAddr]; !ok {
@@ -10956,6 +11647,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		}, nil
 	}
 
+	beforeEpochs := captureNodeExecutionEpochs(&st)
 	cancelMerges, resetNodes, forceClearBase, badResp := a.planRerunCascadeLocked(&st, loaded, targetAddr)
 	if badResp != nil {
 		a.mu.Unlock()
@@ -10963,13 +11655,66 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	}
 	a.prepareRerunStateLocked(&st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
 
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
+	trapsNeedDrain := a.cancelSupersededRerunEffectsLocked(beforeEpochs, &st, resetNodes, a.isAsyncMode())
 	a.mu.Unlock()
+	if trapsNeedDrain {
+		a.drainTrapCardEffects()
+	}
 
-	return a.finishRerunNode(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
+	return a.finishRerunNode(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges, priorRunStatus)
+}
+
+type nodeExecutionEpochs struct {
+	current uint64
+	merge   uint64
+}
+
+func captureNodeExecutionEpochs(st *persistedRunState) map[string]nodeExecutionEpochs {
+	epochs := make(map[string]nodeExecutionEpochs, len(st.Nodes))
+	for addr, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		epochs[addr] = nodeExecutionEpochs{current: rec.CurrentEpoch, merge: rec.MergeEpoch}
+	}
+	return epochs
+}
+
+// cancelSupersededRerunEffectsLocked invalidates projections and trap-card leases for every node
+// whose worker or merge generation advanced, plus the target reset nodes whose generation commits
+// on the post-reset RPC. Caller holds a.mu.
+func (a *RunActor) cancelSupersededRerunEffectsLocked(
+	before map[string]nodeExecutionEpochs,
+	st *persistedRunState,
+	resetNodes []rerunResetTarget,
+	async bool,
+) bool {
+	resetAddrs := make(map[string]struct{}, len(resetNodes))
+	for _, target := range resetNodes {
+		resetAddrs[target.Addr] = struct{}{}
+	}
+	needDrain := false
+	for addr, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		prev, existed := before[addr]
+		advanced := existed && (rec.CurrentEpoch > prev.current || rec.MergeEpoch > prev.merge)
+		_, isReset := resetAddrs[addr]
+		if !advanced && !isReset {
+			continue
+		}
+		a.cancelNodeProjectionAliases(rec, projectionCancelEpoch(rec))
+		if (advanced && !isReset) || (isReset && async) {
+			a.cancelAllTrapCardEffectsForNodeLocked(rec)
+			needDrain = true
+		}
+	}
+	return needDrain
 }
 
 // prepareRerunNodeLocked validates and loads the run state needed to plan a rerun. The caller
@@ -11086,6 +11831,7 @@ func (a *RunActor) finishRerunNode(
 	forceClearBase map[string]bool,
 	resetNodes []rerunResetTarget,
 	cancelMerges []cancelMergeAction,
+	priorRunStatus RunStatus,
 ) (*RerunNodeResp, error) {
 	if a.isAsyncMode() {
 		a.scheduleAsyncRerun(ctx, targetAddr)
@@ -11095,8 +11841,17 @@ func (a *RunActor) finishRerunNode(
 		}, nil
 	}
 
-	a.syncOperatorAndEvents(ctx, st)
 	a.applyRerunNodeResets(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
+	a.mu.Lock()
+	if latest, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+		st = latest
+	}
+	a.mu.Unlock()
+	if priorRunStatus != st.Status {
+		a.syncOperatorAndEvents(ctx, st)
+	} else if a.opts.OperatorIndex != nil {
+		_ = a.upsertOperatorRunChecked(ctx, st)
+	}
 
 	a.ensureReconcileReminder(ctx)
 	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "rerun:" + targetAddr})
@@ -11469,6 +12224,7 @@ func (a *RunActor) applyRerunNodeResets(
 				NibControlVersion: target.NibControlVersion,
 			})
 		}
+		a.supersedeTrapCardEffectsForNode(ctx, st.RunID, addr)
 		a.clearAfterStepsMirror(ctx, st, addr)
 	}
 }
@@ -11735,7 +12491,8 @@ func (a *RunActor) NotifyNodeEvent(ctx context.Context, req *NotifyNodeEventReq)
 //
 // With NoWait the Run is durably marked DELETING, a deterministic delete reminder is armed and the
 // destructive cleanup runs on a detached goroutine, so a slow delete never blocks (or gets aborted
-// by) the caller. Without NoWait the cleanup runs synchronously and the caller sees the outcome.
+// by) the caller. Without NoWait the cleanup runs synchronously and the caller sees the outcome; once
+// DELETING is durable the same reminder is armed so an interrupted cleanup still retries.
 func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error) {
 	noWait := req != nil && req.NoWait
 	a.mu.Lock()
@@ -11761,7 +12518,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 
 	st.Status = RunStatusDeleting
 	st.PendingRerun = nil
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -11912,14 +12669,43 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
-	if err := a.deleteRunResources(ctx, plan.inputs); err != nil {
+	a.projectionMu.Lock()
+	// Mark the deletion durable before removing the OperatorIndex entry or the read-model
+	// resources. If the final tombstone save fails, the durable DELETING state continues to fence
+	// stale RUNNING projections and a retry can finish the remaining idempotent cleanup.
+	if err := a.markRunDeleting(ctx, plan.inputs.runID); err != nil {
+		a.projectionMu.Unlock()
 		return nil, err
 	}
-	a.markRunDeleted(ctx, plan.inputs.runID)
+	// DELETING is durable now; arm the deterministic retry reminder before any resource teardown
+	// so a transient cleanup or tombstone failure cannot strand the run without a retry wake.
+	_ = a.ensureDeleteReminder(ctx)
+	// DELETING rejects all new after-steps mirror attempts. Waiting on mirrorMu drains any write
+	// that already passed its authoritative read, so no admitted snapshot can commit after DELETED.
+	drainMutex(&a.mirrorMu)
+	// markRunDeleting cancelled every in-flight trap-card sink call; drain the same admission
+	// fence so no admitted card can first commit after the DELETED tombstone.
+	a.drainTrapCardEffects()
+	if err := a.deleteRunResources(ctx, plan.inputs); err != nil {
+		a.projectionMu.Unlock()
+		// The run is durably DELETING; keep a retry path alive instead of stranding it.
+		_ = a.ensureDeleteReminder(ctx)
+		return nil, err
+	}
+	if err := a.markRunDeleted(ctx, plan.inputs.runID); err != nil {
+		a.projectionMu.Unlock()
+		// The run is durably DELETING; keep a retry path alive instead of stranding it.
+		_ = a.ensureDeleteReminder(ctx)
+		return nil, err
+	}
+	// Publish the terminal projection before tearing down reminders so observers that wait for
+	// reminder cleanup cannot race ahead of the DELETED event.
+	a.publishRunDeletedEvent(ctx, plan.inputs.runID)
+	a.finalizeDeletedRun(ctx)
 	a.clearGitDeletionFence(plan.inputs.runID)
 	completed = true
 
-	a.publishRunDeletedEvent(ctx, plan.inputs.runID)
+	a.projectionMu.Unlock()
 	return &DeleteRunResp{
 		Deleted:         true,
 		DeletedBranches: deletedBranches,
@@ -12194,13 +12980,6 @@ func (a *RunActor) deleteRunResources(ctx context.Context, inputs *deleteCleanup
 			return fmt.Errorf("remove run from operator index: %w", err)
 		}
 	}
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-	}
-	// Deletion succeeded, so the delete reminder must never survive, on the sync and the async path
-	// alike. Any zombie reminder would keep invoking DeleteRun forever.
-	a.unregisterDeleteReminder(ctx)
-	a.sweepTrapPollReminders(ctx)
 	if inputs.extractDir != "" {
 		_ = os.RemoveAll(inputs.extractDir)
 	}
@@ -12208,15 +12987,55 @@ func (a *RunActor) deleteRunResources(ctx context.Context, inputs *deleteCleanup
 	return nil
 }
 
-// markRunDeleted latches the terminal DELETED status.
-func (a *RunActor) markRunDeleted(ctx context.Context, runID string) {
-	a.mu.Lock()
-	if st, exists, err := a.loadStateLocked(ctx); err == nil && exists {
-		st.Status = RunStatusDeleted
-		a.cachedArchive = nil
-		_ = a.saveStateLocked(ctx, st)
+// finalizeDeletedRun tears down the reminders only after the DELETED tombstone is durable. A
+// failed tombstone save leaves the delete reminder armed so the cleanup can be retried.
+func (a *RunActor) finalizeDeletedRun(ctx context.Context) {
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
-	a.mu.Unlock()
+	a.unregisterDeleteReminder(ctx)
+	a.sweepTrapPollReminders(ctx)
+}
+
+// markRunDeleting persists the intermediate DELETING state before resources are torn down. It is
+// a no-op when the run is already DELETING or DELETED.
+func (a *RunActor) markRunDeleting(ctx context.Context, runID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists || st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		return nil
+	}
+	st.Status = RunStatusDeleting
+	st.PendingRerun = nil
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
+		return fmt.Errorf("run: persist deleting state: %w", err)
+	}
+	a.cancelTrapCardEffectsForRunLocked(runID)
+	return nil
+}
+
+// markRunDeleted commits the terminal DELETED tombstone. The caller must not publish or
+// acknowledge DELETED when this save fails; the durable DELETING state remains retryable.
+func (a *RunActor) markRunDeleted(ctx context.Context, runID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("run: persist deleted state: run %q not found", runID)
+	}
+	st.Status = RunStatusDeleted
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
+		return fmt.Errorf("run: persist deleted state: %w", err)
+	}
+	a.cachedArchive = nil
+	return nil
 }
 
 func (a *RunActor) cleanupWorkerBundles(ctx context.Context, runID string) {
@@ -12582,6 +13401,9 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 	}
 	trapCards = append(trapCards, nibCards...)
 	trapCards = normalizeTrapDecisionCards(trapCards, &st, prunePending)
+	if prunePending {
+		trapCards = filterCurrentTrapHumanCards(trapCards, &st)
+	}
 
 	if req != nil && req.NodeAddr != "" {
 		return &ListDecisionsResp{RunID: runID, Decisions: scopedDecisionCards(trapCards, req.NodeAddr)}, nil
@@ -12630,6 +13452,36 @@ func normalizeTrapDecisionCards(cards []DecisionCard, st *persistedRunState, onl
 	for _, nodeAddr := range order {
 		rec := findNodeRecord(st, nodeAddr)
 		out = append(out, normalizeDecisionCardsForNode(byNode[nodeAddr], rec, onlyPending)...)
+	}
+	return out
+}
+
+// filterCurrentTrapHumanCards drops pending trap-human cards that no longer match the host's
+// current execution epoch and waiting step so a delayed epoch-1 rotation can never resurrect.
+func filterCurrentTrapHumanCards(cards []DecisionCard, st *persistedRunState) []DecisionCard {
+	out := make([]DecisionCard, 0, len(cards))
+	for _, card := range cards {
+		if card.Kind != DecisionKindTrapHuman {
+			out = append(out, card)
+			continue
+		}
+		rec := findNodeRecord(st, card.NodeAddr)
+		if rec == nil {
+			continue
+		}
+		if card.Epoch != 0 && card.Epoch != trapExecutionEpoch(rec) {
+			continue
+		}
+		current := false
+		for _, step := range rec.AfterSteps {
+			if step.TrapCardID == card.CardID && step.Status == StatusWaitingHuman {
+				current = true
+				break
+			}
+		}
+		if current {
+			out = append(out, card)
+		}
 	}
 	return out
 }
@@ -12732,6 +13584,7 @@ func (a *RunActor) updateNodeEpochFromRPC(ctx context.Context, canonAddr string,
 	if rec := cur.Nodes[canonAddr]; rec != nil {
 		if epoch > rec.CurrentEpoch {
 			rec.CurrentEpoch = epoch
+			a.invalidateAdvancedNodeEffectsLocked(rec)
 		}
 		if status != "" {
 			if status != StatusWaitingHuman {

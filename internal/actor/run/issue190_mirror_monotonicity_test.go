@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -142,11 +143,6 @@ func TestIssue190MirrorAfterCancelAndDelete(t *testing.T) {
 		t.Run(writer.name, func(t *testing.T) {
 			before := ctrl.recordCallCount()
 			writer.replay()
-			if ctrl.recordCallCount() > before {
-				t.Logf("stale %s reached the sink after DeleteRun", writer.name)
-				// PENDING_IMPL: a deleted run must reject stale mirror writes.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, before, ctrl.recordCallCount())
 		})
 	}
@@ -197,11 +193,6 @@ func issue190ForceSucceedCase(t *testing.T, serialized bool) {
 		require.True(t, reversedLate, "reversing the same frames must report stale failure")
 	} else {
 		t.Run("late_failure_in_flight", func(t *testing.T) {
-			if late {
-				t.Log("the captured same-epoch failure landed after ForceSucceed acceptance")
-				// PENDING_IMPL: a same-epoch force acceptance must supersede admitted failure projections.
-				t.Skip("pending implementation in next worker")
-			}
 			require.False(t, late)
 		})
 	}
@@ -330,11 +321,6 @@ func (s *issue190EventSink) last() map[string]any {
 
 func issue190RequireNoStaleFrame(t *testing.T, pub *issue190EventSink, mark int) {
 	t.Helper()
-	if len(pub.frames) > mark {
-		t.Logf("superseded projection reached the event sink: %v", pub.last())
-		// PENDING_IMPL: obsolete lifecycle frames must not reach the projection sink.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Len(t, pub.frames, mark)
 }
 
@@ -384,11 +370,6 @@ func TestIssue190RunProjectionSupersededAtSameStatus(t *testing.T) {
 		require.NoError(t, a.upsertOperatorRunChecked(ctx, old))
 		got, err = op.GetRunSummary(ctx, key)
 		require.NoError(t, err)
-		if got.Found {
-			t.Logf("old revision %d recreated a deleted index entry", got.Summary.Revision)
-			// PENDING_IMPL: a late upsert must not recreate a deleted run.
-			t.Skip("pending implementation in next worker")
-		}
 		require.False(t, got.Found)
 	})
 }
@@ -424,20 +405,11 @@ func TestIssue190RetryMarkerKeepsNewerRevision(t *testing.T) {
 				a.syncOperatorAndEvents(ctx, old)
 			}
 			after := mirrorRaceAuthoritativeState(t, a)
-			if after.Revision != before.Revision || !issue190SameMarker(marker, after.PendingRunProjection) || !issue190SameMarker(marker, a.pendingProjection.Load()) {
-				t.Logf("stale %s changed the newer marker: durable=%+v cached=%+v", name, after.PendingRunProjection, a.pendingProjection.Load())
-				// PENDING_IMPL: stale delivery results must leave the latest retry ownership intact.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, before.Revision, after.Revision)
 			require.Equal(t, marker, after.PendingRunProjection)
 			require.Equal(t, marker, a.pendingProjection.Load())
 		})
 	}
-}
-
-func issue190SameMarker(want, got *pendingRunProjection) bool {
-	return got != nil && want.Status == got.Status && want.Upsert == got.Upsert && want.Publish == got.Publish
 }
 
 func TestIssue190TopologyProjectionAfterEpochAdvance(t *testing.T) {
@@ -503,11 +475,6 @@ func TestIssue190TrapCardPublicationAfterRerun(t *testing.T) {
 			}
 			legacyCount, decisionCount := len(legacy.cards), len(decisions.decisions)
 			a.applyTrapSuspensionActions(ctx, old, delayed)
-			if len(legacy.cards) != legacyCount || len(decisions.decisions) != decisionCount {
-				t.Logf("superseded trap card %s reached its sink after card %s", oldID, newID)
-				// PENDING_IMPL: only the current execution may raise or create a pending card.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Len(t, legacy.cards, legacyCount)
 			require.Len(t, decisions.decisions, decisionCount)
 			for _, d := range decisions.decisions {
@@ -679,11 +646,6 @@ func TestIssue190DeleteRunWithAdmittedProjection(t *testing.T) {
 			deleted, lateRunning := issue190DeletedEventOrder(pub.frames, st.RunID)
 			pub.mu.Unlock()
 			require.True(t, deleted, "the receiver must observe DELETED")
-			if indexed.Found || lateRunning {
-				t.Logf("after DELETED: index recreated=%t, RUNNING event received=%t", indexed.Found, lateRunning)
-				// PENDING_IMPL: admitted deliveries must not outlive teardown at the receivers.
-				t.Skip("pending implementation in next worker")
-			}
 			require.False(t, indexed.Found, "the old upsert must not recreate the run")
 			require.False(t, lateRunning, "RUNNING must not follow DELETED at the event receiver")
 		})
@@ -759,11 +721,6 @@ func TestIssue190ReconcileRetryKeepsNewerSameStatusLegs(t *testing.T) {
 			if outcome == "error" {
 				want.Upsert = true
 			}
-			if after.PendingRunProjection == nil || *after.PendingRunProjection != *want || a.pendingProjection.Load() == nil || *a.pendingProjection.Load() != *want {
-				t.Logf("late %s lost newer retry work: durable=%+v cached=%+v", outcome, after.PendingRunProjection, a.pendingProjection.Load())
-				// PENDING_IMPL: retry completions must merge only the work they own.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, want, after.PendingRunProjection)
 			require.Equal(t, want, a.pendingProjection.Load())
 
@@ -814,24 +771,16 @@ func TestIssue190BareTopologyNodeEventAcrossDynamicChildRerun(t *testing.T) {
 	state := mirrorRaceAuthoritativeState(t, a)
 	require.Equal(t, uint64(2), state.Nodes["worker.child_a"].CurrentEpoch)
 	require.Equal(t, uint64(1), state.Nodes["worker.child_b"].CurrentEpoch)
-	pub.mu.Lock()
-	oldCount := len(pub.frames)
-	pub.mu.Unlock()
-	if oldCount > 0 {
-		t.Log("the captured epoch-1 bare topology frame arrived after child_a advanced to epoch 2")
-		// PENDING_IMPL: a delayed bare node-event topology invalidation must be fenced.
-		t.Skip("pending implementation in next worker")
-	}
+	oldCount := len(pub.snapshot())
+	require.Zero(t, oldCount, "a delayed epoch-1 bare topology frame must not land after child_a advanced")
 
 	// An epoch-1 event remains valid for the unaffected sibling even though the run now
 	// contains a different dynamic child at epoch 2.
 	current, err := a.OnNodeEvent(ctx, &NodeEventNotification{RunID: st.RunID, NodeAddr: "worker.child_b", Epoch: 1, Status: StatusQueuedSlot})
 	require.NoError(t, err)
 	require.True(t, current.Accepted)
-	pub.mu.Lock()
-	defer pub.mu.Unlock()
 	bare := 0
-	for _, frame := range pub.frames {
+	for _, frame := range pub.snapshot() {
 		if frame["kind"] == "topology_changed" && frame["reason"] == topologyReasonNodeEvent && frame["epoch"] == float64(1) {
 			bare++
 			added, ok := frame["added"].([]any)
@@ -857,7 +806,9 @@ func (c *issue190RotatingDecisionClient) CreateDecision(ctx context.Context, req
 	rotated := req.ID == c.rotatedID
 	var epoch uint64
 	if rotated {
-		defer c.settledOnce.Do(func() { close(c.settled) })
+		if c.settled != nil {
+			defer c.settledOnce.Do(func() { close(c.settled) })
+		}
 		if err := c.hold(ctx); err != nil {
 			return nil, err
 		}
@@ -939,8 +890,7 @@ func issue190InvalidAnswerRotationCase(t *testing.T, serialized bool) {
 	a.reconciling = false
 	a.opts.DecisionClient = decisions
 	issue190UseHumanTrapPlan(t, a)
-	old, _, oldID := issue190CaptureTrapCard(t, a)
-	step := old.Nodes[mirrorRaceHost].AfterSteps[0]
+	_, _, oldID := issue190CaptureTrapCard(t, a)
 	owner := nibTrapDecisionOwner(st.RunID, mirrorRaceHost, 0, 1)
 	_, err := decisions.CreateDecision(ctx, nibclient.CreateDecisionRequest{ID: oldID, OwnerRef: owner, Prompt: "first card"})
 	require.NoError(t, err)
@@ -980,13 +930,789 @@ func issue190InvalidAnswerRotationCase(t *testing.T, serialized bool) {
 	}
 	listed, err := a.ListDecisions(ctx, &ListDecisionsReq{NodeAddr: mirrorRaceHost, Status: DecisionStatusPending})
 	require.NoError(t, err)
-	if len(listed.Decisions) != 1 || listed.Decisions[0].CardID != newID {
-		t.Logf("pending taskless cards after rerun: %+v; rotated epoch-1 id=%s, current id=%s, step=%+v", listed.Decisions, oldID+"-r1", newID, step)
-		// PENDING_IMPL: delayed invalid-answer rotation must not resurrect an old epoch card.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Len(t, listed.Decisions, 1)
 	require.Equal(t, newID, listed.Decisions[0].CardID)
 	require.Equal(t, DecisionStatusPending, listed.Decisions[0].Status)
 	require.Equal(t, uint64(2), listed.Decisions[0].Epoch)
+}
+
+func (s *issue190EventSink) snapshot() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.frames...)
+}
+
+func issue190HasRunEvent(frames []map[string]any, runID string, status RunStatus) bool {
+	for _, frame := range frames {
+		if frame["run_id"] == runID && frame["status"] == string(status) && frame["kind"] == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func issue190DeletedEventCount(frames []map[string]any, runID string) int {
+	count := 0
+	for _, frame := range frames {
+		if frame["run_id"] == runID && frame["status"] == string(RunStatusDeleted) {
+			count++
+		}
+	}
+	return count
+}
+
+func issue190SeedGitRefResult(t *testing.T, runID, token string) (persistedRunState, *RunActor) {
+	t.Helper()
+	st := mirrorRaceSeedState(runID, 2, nil)
+	st.Revision = 1
+	rec := st.Nodes[mirrorRaceHost]
+	rec.Status = StatusPending
+	rec.CurrentEpoch = 2
+	rec.PendingGitOp = &PendingGitOpRecord{
+		Kind: GitOpResolveRef, Token: token, NodeEpoch: 2,
+		RepoURL: "https://example.test/repo.git", Ref: "refs/heads/main",
+	}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{resetEpoch: 2}, st)
+	return st, a
+}
+
+func issue190SeedOperator(t *testing.T, st persistedRunState) (*OperatorActor, *GetRunSummaryReq) {
+	t.Helper()
+	op := NewOperatorActor(OperatorOptions{})
+	op.SetStateManager(newMirrorRaceStateManager())
+	_, err := op.UpsertRun(t.Context(), &UpsertRunReq{Summary: summaryFromState(st)})
+	require.NoError(t, err)
+	return op, &GetRunSummaryReq{RunID: st.RunID}
+}
+
+func TestIssue190GitResultProjectsCommittedSnapshot(t *testing.T) {
+	t.Parallel()
+	t.Run("failure_index_and_event", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, a := issue190SeedGitRefResult(t, "issue190-git-failure", "tok-fail")
+		op, key := issue190SeedOperator(t, st)
+		pub := &issue190EventSink{}
+		a.opts.OperatorIndex = op
+		a.opts.EventPublisher = pub
+		resp, err := a.OnGitTaskResult(ctx, &GitTaskResultReq{
+			RunID: st.RunID, NodeAddr: mirrorRaceHost, Kind: GitOpResolveRef, Token: "tok-fail", ErrorMessage: "remote unreachable",
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.Equal(t, RunStatusFailed, resp.RunStatus)
+		require.Equal(t, StatusFailed, resp.NodeStatus)
+		durable := mirrorRaceAuthoritativeState(t, a)
+		require.Equal(t, RunStatusFailed, durable.Status)
+		require.Equal(t, StatusFailed, durable.Nodes[mirrorRaceHost].Status)
+		require.Nil(t, durable.Nodes[mirrorRaceHost].PendingGitOp)
+		got, err := op.GetRunSummary(ctx, key)
+		require.NoError(t, err)
+		require.True(t, got.Found)
+		require.Equal(t, RunStatusFailed, got.Summary.Status)
+		require.Equal(t, durable.Revision, got.Summary.Revision)
+		require.True(t, issue190HasRunEvent(pub.snapshot(), st.RunID, RunStatusFailed), "Git failure must publish the FAILED run event")
+	})
+	t.Run("success_event_and_superseded_snapshot", func(t *testing.T) {
+		t.Parallel()
+		issue190GitSuccessWithSupersededSnapshot(t)
+	})
+}
+
+func issue190GitSuccessWithSupersededSnapshot(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st, a := issue190SeedGitRefResult(t, "issue190-git-success", "tok-ok")
+	before := mirrorRaceAuthoritativeState(t, a)
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+	sha := strings.Repeat("c", 40)
+	resp, err := a.OnGitTaskResult(ctx, &GitTaskResultReq{
+		RunID: st.RunID, NodeAddr: mirrorRaceHost, Kind: GitOpResolveRef, Token: "tok-ok", ResolvedSHA: sha,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, RunStatusRunning, resp.RunStatus)
+	durable := mirrorRaceAuthoritativeState(t, a)
+	require.Equal(t, sha, durable.Nodes[mirrorRaceHost].BaseSHA)
+	require.Greater(t, durable.Revision, before.Revision)
+	require.True(t, issue190HasRunEvent(pub.snapshot(), st.RunID, RunStatusRunning), "Git success must publish the run event")
+
+	op, key := issue190SeedOperator(t, durable)
+	a.opts.OperatorIndex = op
+	stalePub := &issue190EventSink{}
+	a.opts.EventPublisher = stalePub
+	a.syncOperatorAndEvents(ctx, before)
+	a.publishRunProjectionEvent(ctx, before)
+	got, err := op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.True(t, got.Found)
+	require.Equal(t, durable.Revision, got.Summary.Revision, "superseded same-status snapshot must not update the index")
+	require.Empty(t, stalePub.snapshot(), "superseded same-status snapshot must not publish an event")
+}
+
+func issue190DecisionIDs(t *testing.T, ctx context.Context, c *issue190RotatingDecisionClient) []string {
+	t.Helper()
+	resp, err := c.ListDecisions(ctx)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(resp.Decisions))
+	for _, d := range resp.Decisions {
+		ids = append(ids, d.ID)
+	}
+	return ids
+}
+
+func TestIssue190TrapCreateFencedAtRawSink(t *testing.T) {
+	t.Parallel()
+	t.Run("rotated_replacement", func(t *testing.T) {
+		t.Parallel()
+		issue190TrapRotatedReplacementRawSinkCase(t)
+	})
+	t.Run("initial_taskless_card", func(t *testing.T) {
+		t.Parallel()
+		issue190TrapInitialTasklessRawSinkCase(t)
+	})
+	t.Run("initial_legacy_raise", func(t *testing.T) {
+		t.Parallel()
+		issue190TrapInitialLegacyRawSinkCase(t)
+	})
+}
+
+func issue190TrapRotatedReplacementRawSinkCase(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-trap-rotated-raw", 1, nil)
+	entered, hold, release := issue190DeliveryGate(t)
+	decisions := &issue190RotatingDecisionClient{
+		rotatedID: nibTrapDecisionIDForAttempt(st.RunID, mirrorRaceHost, 0, 1, 1),
+		hold:      hold, settled: make(chan struct{}),
+	}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{resetEpoch: 1}, st)
+	a.reconciling = false
+	a.opts.DecisionClient = decisions
+	issue190UseHumanTrapPlan(t, a)
+	_, _, oldID := issue190CaptureTrapCard(t, a)
+	owner := nibTrapDecisionOwner(st.RunID, mirrorRaceHost, 0, 1)
+	_, err := decisions.CreateDecision(ctx, nibclient.CreateDecisionRequest{ID: oldID, OwnerRef: owner, Prompt: "first card"})
+	require.NoError(t, err)
+	decisions.mu.Lock()
+	decisions.items[0].Status = "answered"
+	decisions.items[0].Answer = json.RawMessage(`{"selected_option":"undeclared"}`)
+	decisions.mu.Unlock()
+
+	finished := make(chan error, 1)
+	go func() {
+		_, reconcileErr := a.Reconcile(ctx, &ReconcileReq{Reason: "invalid decision answer"})
+		finished <- reconcileErr
+	}()
+	mirrorRaceWait(t, entered, "epoch-1 rotated replacement create")
+	issue190Overlap(t, release, func() error {
+		resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: mirrorRaceHost, Reason: "supersede rotated card"})
+		return issue190Accepted(resp != nil && resp.Accepted, err)
+	})
+	mirrorRaceAwaitErr(t, finished, "invalid-answer rotation Reconcile")
+	require.Equal(t, uint64(2), mirrorRaceAuthoritativeState(t, a).Nodes[mirrorRaceHost].CurrentEpoch)
+	current, ready, newID := issue190CaptureTrapCard(t, a)
+	require.NotEqual(t, oldID, newID)
+	require.NotEqual(t, decisions.rotatedID, newID)
+	a.applyTrapSuspensionActions(ctx, current, ready)
+	ids := issue190DecisionIDs(t, ctx, decisions)
+	require.Contains(t, ids, newID, "epoch-2 card must reach the raw Decision Center sink")
+	require.NotContains(t, ids, decisions.rotatedID, "superseded rotated card must not reach the raw sink")
+}
+
+func issue190TrapInitialTasklessRawSinkCase(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-trap-initial-raw", 1, nil)
+	entered, hold, _ := issue190DeliveryGate(t)
+	decisions := &issue190RotatingDecisionClient{hold: hold}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{resetEpoch: 1}, st)
+	a.opts.DecisionClient = decisions
+	issue190UseHumanTrapPlan(t, a)
+	current, ready, oldID := issue190CaptureTrapCard(t, a)
+	decisions.rotatedID = oldID
+	done := make(chan struct{})
+	go func() {
+		a.applyTrapSuspensionActions(ctx, current, ready)
+		close(done)
+	}()
+	mirrorRaceWait(t, entered, "epoch-1 initial Decision Center card create")
+	resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: mirrorRaceHost, Reason: "supersede initial card"})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	mirrorRaceWait(t, done, "initial card delivery completion")
+	require.Equal(t, uint64(2), mirrorRaceAuthoritativeState(t, a).Nodes[mirrorRaceHost].CurrentEpoch)
+	current2, ready2, newID := issue190CaptureTrapCard(t, a)
+	require.NotEqual(t, oldID, newID)
+	a.applyTrapSuspensionActions(ctx, current2, ready2)
+	ids := issue190DecisionIDs(t, ctx, decisions)
+	require.Contains(t, ids, newID, "epoch-2 initial card must reach the raw sink")
+	require.NotContains(t, ids, oldID, "superseded epoch-1 initial card must not reach the raw sink")
+}
+
+type issue190GatedTrapNode struct {
+	*mirrorRaceNodeController
+	entered     chan struct{}
+	release     chan struct{}
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+	mu          sync.Mutex
+	cards       []string
+}
+
+func (n *issue190GatedTrapNode) RaiseTrapDecision(ctx context.Context, _, _ string, req *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error) {
+	n.enterOnce.Do(func() { close(n.entered) })
+	select {
+	case <-n.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	n.mu.Lock()
+	n.cards = append(n.cards, req.CardID)
+	n.mu.Unlock()
+	return &RaiseTrapDecisionResp{}, nil
+}
+
+func (n *issue190GatedTrapNode) unblock() {
+	n.releaseOnce.Do(func() { close(n.release) })
+}
+
+func (n *issue190GatedTrapNode) cardIDs() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.cards...)
+}
+
+func issue190TrapInitialLegacyRawSinkCase(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-trap-legacy-raw", 1, nil)
+	ctrl := &mirrorRaceNodeController{resetEpoch: 1}
+	a := newMirrorRaceActor(t, ctrl, st)
+	gated := &issue190GatedTrapNode{mirrorRaceNodeController: ctrl, entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(gated.unblock)
+	a.opts.NodeController = gated
+	issue190UseHumanTrapPlan(t, a)
+	current, ready, oldID := issue190CaptureTrapCard(t, a)
+	done := make(chan struct{})
+	go func() {
+		a.applyTrapSuspensionActions(ctx, current, ready)
+		close(done)
+	}()
+	mirrorRaceWait(t, gated.entered, "epoch-1 legacy trap raise")
+	resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: mirrorRaceHost, Reason: "supersede legacy card"})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	mirrorRaceWait(t, done, "legacy trap raise completion")
+	require.Empty(t, gated.cardIDs(), "superseded epoch-1 legacy raise must not commit")
+	require.Equal(t, uint64(2), mirrorRaceAuthoritativeState(t, a).Nodes[mirrorRaceHost].CurrentEpoch)
+	gated.unblock()
+	current2, ready2, newID := issue190CaptureTrapCard(t, a)
+	require.NotEqual(t, oldID, newID)
+	a.applyTrapSuspensionActions(ctx, current2, ready2)
+	require.Equal(t, []string{newID}, gated.cardIDs(), "only the epoch-2 legacy card may reach the raw sink")
+}
+
+func TestIssue190NodeProjectionAdmissionAtomicWithEpochAdvance(t *testing.T) {
+	t.Parallel()
+	t.Run("node_status", func(t *testing.T) {
+		t.Parallel()
+		issue190NodeProjectionAdmissionCase(t)
+	})
+	t.Run("topology_batch_second_child", func(t *testing.T) {
+		t.Parallel()
+		issue190TopologyBatchAdmissionCase(t)
+	})
+}
+
+func issue190NodeProjectionAdmissionCase(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-node-proj-admission", 1, nil)
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{resetEpoch: 1}, st)
+	a.opts.RelayPublisher = &probeRelayPublisher{}
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+	entered, hold, release := issue190DeliveryGate(t)
+	var clockMu sync.Mutex
+	clockCalls := 0
+	a.opts.Clock = func() time.Time {
+		clockMu.Lock()
+		clockCalls++
+		first := clockCalls == 1
+		clockMu.Unlock()
+		if first {
+			_ = hold(ctx)
+		}
+		return time.Unix(1, 0)
+	}
+	done := make(chan struct{})
+	go func() {
+		rec := st.Nodes[mirrorRaceHost]
+		a.publishNodeStateEvent(ctx, st.RunID, rec, rec.Status, StatusRunning, "", "")
+		close(done)
+	}()
+	mirrorRaceWait(t, entered, "node projection admitted before epoch advance")
+	resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: mirrorRaceHost})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, uint64(2), mirrorRaceAuthoritativeState(t, a).Nodes[mirrorRaceHost].CurrentEpoch)
+	release()
+	mirrorRaceWait(t, done, "delayed node projection completion")
+	require.Empty(t, pub.snapshot(), "epoch-1 node_status must not publish after epoch 2")
+}
+
+func issue190TopologyBatchAdmissionCase(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-topology-batch-admission", 1, nil)
+	st.Nodes["dynamic.workers"] = &nodeStateRecord{Address: "dynamic.workers", CanonicalAddress: "dynamic.workers", Kind: "dynamic_worker"}
+	for _, addr := range []string{"worker.child_a", "worker.child_b"} {
+		st.Nodes[addr] = &nodeStateRecord{Address: addr, CanonicalAddress: addr, Kind: "worker", ParentDynamicAddr: "dynamic.workers", DynamicKey: addr, Status: StatusPending, CurrentEpoch: 1}
+	}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{resetEpoch: 1}, st)
+	a.opts.RelayPublisher = &probeRelayPublisher{}
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+	entered, hold, release := issue190DeliveryGate(t)
+	var clockMu sync.Mutex
+	clockCalls := 0
+	a.opts.Clock = func() time.Time {
+		clockMu.Lock()
+		clockCalls++
+		first := clockCalls == 1
+		clockMu.Unlock()
+		if first {
+			_ = hold(ctx)
+		}
+		return time.Unix(1, 0)
+	}
+	done := make(chan struct{})
+	snapshot := topologySnapshot{
+		Reason: topologyReasonNodeEvent,
+		Epoch:  1,
+		Added:  []topologyAddedNode{{NodeAddr: "worker.child_a"}, {NodeAddr: "worker.child_b"}},
+	}
+	go func() {
+		a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)
+		close(done)
+	}()
+	mirrorRaceWait(t, entered, "two-child topology batch admitted")
+	resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: "worker.child_b"})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	state := mirrorRaceAuthoritativeState(t, a)
+	require.Equal(t, uint64(1), state.Nodes["worker.child_a"].CurrentEpoch)
+	require.Equal(t, uint64(2), state.Nodes["worker.child_b"].CurrentEpoch)
+	release()
+	mirrorRaceWait(t, done, "stale topology batch completion")
+	require.Empty(t, pub.snapshot(), "a batch containing the rerun child must not publish")
+
+	a.publishTopologyChangedEvent(ctx, st.RunID, topologySnapshot{Reason: topologyReasonNodeEvent, Epoch: 1, NodeAddr: "worker.child_a"})
+	require.Len(t, pub.snapshot(), 1, "the current sibling event must still publish")
+	require.Equal(t, "topology_changed", pub.snapshot()[0]["kind"])
+	require.Equal(t, float64(1), pub.snapshot()[0]["epoch"])
+}
+
+func TestIssue190MergeProjectionFencedByMergeEpoch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const addr = "merge.integrate"
+	st := mirrorRaceSeedState("issue190-merge-epoch-regression", 1, nil)
+	st.Nodes[addr] = &nodeStateRecord{Address: addr, CanonicalAddress: addr, Kind: "merge", Status: StatusSucceeded, CurrentEpoch: 1, MergeEpoch: 1}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{}, st)
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+	stale := snapshotNodeState(st.Nodes[addr])
+	resp, err := a.RerunNode(ctx, &RerunNodeReq{NodeAddr: addr})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	durable := mirrorRaceAuthoritativeState(t, a)
+	require.Equal(t, uint64(2), durable.Nodes[addr].MergeEpoch)
+	require.Equal(t, StatusPending, durable.Nodes[addr].Status)
+
+	mark := len(pub.snapshot())
+	a.publishMergeNoticeResult(ctx, durable, stale, StatusRunning, "", true, true, nil)
+	a.publishNodeTopologyFor(ctx, durable.RunID, topologyReasonMergeCandidateEnqueued, stale)
+	a.publishTopologyChangedEvent(ctx, durable.RunID, topologySnapshot{Reason: topologyReasonMergeCandidateEnqueued, Epoch: 1, MergeEpoch: 1, NodeAddr: addr})
+	staleFrames := pub.snapshot()[mark:]
+	require.False(t, issue190HasFrameKind(staleFrames, durable.RunID, "node_status"), "stale merge node status must be rejected")
+	require.False(t, issue190HasFrameKind(staleFrames, durable.RunID, "topology_changed"), "stale merge topology must be rejected")
+
+	current := snapshotNodeState(durable.Nodes[addr])
+	current.Status = StatusSucceeded
+	mark = len(pub.snapshot())
+	a.publishMergeNoticeResult(ctx, durable, current, StatusPending, "", true, true, nil)
+	frames := pub.snapshot()[mark:]
+	require.True(t, issue190HasFrameKind(frames, durable.RunID, "node_status"), "generation-2 merge node status must publish")
+	require.True(t, issue190HasFrameKind(frames, durable.RunID, "topology_changed"), "generation-2 merge topology must publish")
+	mark = len(pub.snapshot())
+	a.publishTopologyChangedEvent(ctx, durable.RunID, topologySnapshot{Reason: topologyReasonMergeCandidateEnqueued, Epoch: 1, MergeEpoch: 2, NodeAddr: addr})
+	enqueueFrames := pub.snapshot()[mark:]
+	require.Len(t, enqueueFrames, 1, "generation-2 merge enqueue topology must publish")
+	require.Equal(t, "topology_changed", enqueueFrames[0]["kind"])
+}
+
+func issue190HasFrameKind(frames []map[string]any, runID, kind string) bool {
+	for _, frame := range frames {
+		if frame["run_id"] == runID && frame["kind"] == kind {
+			return true
+		}
+	}
+	return false
+}
+
+type issue190MirrorDeleteReceiver struct {
+	NodeController
+	actor          *RunActor
+	entered        chan struct{}
+	release        chan struct{}
+	enterOnce      sync.Once
+	releaseOnce    sync.Once
+	mu             sync.Mutex
+	calls          int
+	commitStatuses []RunStatus
+}
+
+func (r *issue190MirrorDeleteReceiver) unblock() {
+	r.releaseOnce.Do(func() { close(r.release) })
+}
+
+func (r *issue190MirrorDeleteReceiver) RecordAfterSteps(ctx context.Context, runID, canon string, req *RecordAfterStepsReq) (*RecordAfterStepsResp, error) {
+	r.enterOnce.Do(func() { close(r.entered) })
+	<-r.release
+	status := RunStatus("")
+	if st, err := issue190ReadPersistedRunState(ctx, r.actor); err == nil {
+		status = st.Status
+	}
+	r.mu.Lock()
+	r.calls++
+	r.commitStatuses = append(r.commitStatuses, status)
+	r.mu.Unlock()
+	return r.NodeController.RecordAfterSteps(ctx, runID, canon, req)
+}
+
+func (r *issue190MirrorDeleteReceiver) snapshot() (int, []RunStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls, append([]RunStatus(nil), r.commitStatuses...)
+}
+
+func issue190ReadPersistedRunState(ctx context.Context, a *RunActor) (persistedRunState, error) {
+	var st persistedRunState
+	err := a.GetStateManager().Get(ctx, runStateKey, &st)
+	return st, err
+}
+
+func issue190WaitPersistedStatus(t *testing.T, a *RunActor, want RunStatus) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var last persistedRunState
+	var lastErr error
+	for {
+		last, lastErr = issue190ReadPersistedRunState(t.Context(), a)
+		if lastErr == nil && last.Status == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for persisted run status %s (last=%s, err=%v)", want, last.Status, lastErr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestIssue190DeleteOrdersAdmittedMirrorWrites(t *testing.T) {
+	t.Parallel()
+	for _, leg := range []string{"record", "clear"} {
+		t.Run(leg, func(t *testing.T) {
+			t.Parallel()
+			issue190DeleteOrdersMirrorLegCase(t, leg)
+		})
+	}
+}
+
+func issue190DeleteOrdersMirrorLegCase(t *testing.T, leg string) {
+	t.Helper()
+	ctx := t.Context()
+	ctrl := &mirrorRaceNodeController{}
+	st := mirrorRaceSeedState("issue190-delete-order-"+leg, 1, mirrorRaceStaleSteps())
+	a := newMirrorRaceActor(t, ctrl, st)
+	receiver := &issue190MirrorDeleteReceiver{NodeController: ctrl, actor: a, entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(receiver.unblock)
+	a.opts.NodeController = receiver
+
+	mirrorDone := make(chan struct{})
+	go func() {
+		if leg == "record" {
+			a.recordAfterStepsMirror(ctx, st.RunID, mirrorRaceHost, 1, afterStepsMirrorOf(st.Nodes[mirrorRaceHost]))
+		} else {
+			a.clearAfterStepsMirror(ctx, st, mirrorRaceHost)
+		}
+		close(mirrorDone)
+	}()
+	mirrorRaceWait(t, receiver.entered, "admitted after-step mirror at sink")
+
+	type deleteOutcome struct {
+		resp *DeleteRunResp
+		err  error
+	}
+	deleteDone := make(chan deleteOutcome, 1)
+	go func() {
+		resp, err := a.DeleteRun(ctx, &DeleteRunReq{})
+		deleteDone <- deleteOutcome{resp: resp, err: err}
+	}()
+	issue190WaitPersistedStatus(t, a, RunStatusDeleting)
+	select {
+	case out := <-deleteDone:
+		t.Fatalf("DeleteRun returned before the admitted mirror drained: resp=%+v err=%v", out.resp, out.err)
+	default:
+	}
+	receiver.unblock()
+	mirrorRaceWait(t, mirrorDone, "admitted after-step mirror completion")
+	out := <-deleteDone
+	require.NoError(t, out.err)
+	require.True(t, out.resp.Deleted)
+	require.Equal(t, RunStatusDeleted, mirrorRaceAuthoritativeState(t, a).Status)
+	calls, statuses := receiver.snapshot()
+	require.Equal(t, 1, calls)
+	require.Equal(t, []RunStatus{RunStatusDeleting}, statuses, "mirror must commit before the DELETED boundary")
+	a.recordAfterStepsMirror(ctx, st.RunID, mirrorRaceHost, 1, afterStepsMirrorOf(st.Nodes[mirrorRaceHost]))
+	a.clearAfterStepsMirror(ctx, st, mirrorRaceHost)
+	calls, _ = receiver.snapshot()
+	require.Equal(t, 1, calls, "post-delete mirror attempts must never reach the sink")
+}
+
+type issue190FailOnceTombstone struct {
+	*mirrorRaceStateManager
+	mu     sync.Mutex
+	failed bool
+}
+
+func (m *issue190FailOnceTombstone) Save(ctx context.Context) error {
+	m.mu.Lock()
+	if !m.failed {
+		var staged persistedRunState
+		if err := m.Get(ctx, runStateKey, &staged); err == nil && staged.Status == RunStatusDeleted {
+			m.failed = true
+			m.mu.Unlock()
+			return errors.New("state store unavailable while saving tombstone")
+		}
+	}
+	m.mu.Unlock()
+	return m.mirrorRaceStateManager.Save(ctx)
+}
+
+func TestIssue190DeleteRequiresDurableTombstone(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-delete-tombstone-regression", 1, nil)
+	st.Revision = 1
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{}, st)
+	tombstone := &issue190FailOnceTombstone{mirrorRaceStateManager: a.GetStateManager().(*mirrorRaceStateManager)}
+	a.SetStateManager(tombstone)
+	op, key := issue190SeedOperator(t, st)
+	a.opts.OperatorIndex = op
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+
+	resp, err := a.DeleteRun(ctx, &DeleteRunReq{})
+	require.Error(t, err)
+	require.True(t, resp == nil || !resp.Deleted)
+	durable := mirrorRaceAuthoritativeState(t, a)
+	require.Equal(t, RunStatusDeleting, durable.Status)
+	require.Zero(t, issue190DeletedEventCount(pub.snapshot(), st.RunID))
+	got, err := op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.False(t, got.Found)
+
+	mark := len(pub.snapshot())
+	require.NoError(t, a.upsertOperatorRunChecked(ctx, st))
+	a.publishRunProjectionEvent(ctx, st)
+	got, err = op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.False(t, got.Found, "stale RUNNING projection must not recreate the index during DELETING")
+	require.Len(t, pub.snapshot(), mark)
+
+	resp, err = a.DeleteRun(ctx, &DeleteRunReq{})
+	require.NoError(t, err)
+	require.True(t, resp.Deleted)
+	require.Equal(t, RunStatusDeleted, mirrorRaceAuthoritativeState(t, a).Status)
+	require.Equal(t, 1, issue190DeletedEventCount(pub.snapshot(), st.RunID), "retry must publish DELETED exactly once")
+}
+
+type issue190TransientRemoveRun struct {
+	OperatorIndex
+	mu        sync.Mutex
+	remaining int
+}
+
+func (o *issue190TransientRemoveRun) RemoveRun(ctx context.Context, req *RemoveRunReq) (*RemoveRunResp, error) {
+	o.mu.Lock()
+	if o.remaining > 0 {
+		o.remaining--
+		o.mu.Unlock()
+		return nil, errors.New("transient operator index outage")
+	}
+	o.mu.Unlock()
+	return o.OperatorIndex.RemoveRun(ctx, req)
+}
+
+func TestIssue190SyncDeleteCleanupFailureKeepsRetryReminder(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-sync-delete-cleanup-retry", 1, nil)
+	st.Revision = 1
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{}, st)
+	op, key := issue190SeedOperator(t, st)
+	a.opts.OperatorIndex = &issue190TransientRemoveRun{OperatorIndex: op, remaining: 1}
+	reminders := newQC003TerminalReminderScheduler()
+	a.opts.ReminderScheduler = reminders
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+
+	resp, err := a.DeleteRun(ctx, &DeleteRunReq{NoWait: false})
+	require.ErrorContains(t, err, "transient operator index outage")
+	require.Nil(t, resp)
+	indexed, err := op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.True(t, indexed.Found, "the failed first RemoveRun must leave the index entry")
+	require.Equal(t, RunStatusDeleting, mirrorRaceAuthoritativeState(t, a).Status,
+		"resource cleanup failure must keep the durable DELETING fence")
+	require.True(t, reminders.isRegistered(RunActorType, st.RunID, DefaultDeleteReminderName),
+		"durable DELETING must keep a delete retry reminder armed")
+
+	a.ReminderCall(DefaultDeleteReminderName, nil, "", "")
+	issue190WaitPersistedStatus(t, a, RunStatusDeleted)
+	indexed, err = op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.False(t, indexed.Found, "the reminder retry must remove the operator index entry")
+	require.Eventually(t, func() bool {
+		return issue190DeletedEventCount(pub.snapshot(), st.RunID) == 1
+	}, 3*time.Second, 5*time.Millisecond, "the reminder retry must publish DELETED once")
+	require.Eventually(t, func() bool {
+		return !reminders.isRegistered(RunActorType, st.RunID, DefaultDeleteReminderName)
+	}, 3*time.Second, 5*time.Millisecond, "durable DELETED must unregister the delete reminder")
+}
+
+func TestIssue190SyncDeleteTombstoneFailureKeepsRetryReminder(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-sync-delete-tombstone-retry", 1, nil)
+	st.Revision = 1
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{}, st)
+	tombstone := &issue190FailOnceTombstone{mirrorRaceStateManager: a.GetStateManager().(*mirrorRaceStateManager)}
+	a.SetStateManager(tombstone)
+	op, key := issue190SeedOperator(t, st)
+	a.opts.OperatorIndex = op
+	reminders := newQC003TerminalReminderScheduler()
+	a.opts.ReminderScheduler = reminders
+	pub := &issue190EventSink{}
+	a.opts.EventPublisher = pub
+
+	resp, err := a.DeleteRun(ctx, &DeleteRunReq{NoWait: false})
+	require.Error(t, err)
+	require.True(t, resp == nil || !resp.Deleted)
+	require.Equal(t, RunStatusDeleting, mirrorRaceAuthoritativeState(t, a).Status)
+	require.True(t, reminders.isRegistered(RunActorType, st.RunID, DefaultDeleteReminderName),
+		"a failed tombstone save must keep the delete retry reminder armed")
+	require.Zero(t, issue190DeletedEventCount(pub.snapshot(), st.RunID))
+
+	a.ReminderCall(DefaultDeleteReminderName, nil, "", "")
+	issue190WaitPersistedStatus(t, a, RunStatusDeleted)
+	indexed, err := op.GetRunSummary(ctx, key)
+	require.NoError(t, err)
+	require.False(t, indexed.Found)
+	require.Eventually(t, func() bool {
+		return issue190DeletedEventCount(pub.snapshot(), st.RunID) == 1
+	}, 3*time.Second, 5*time.Millisecond, "the reminder retry must publish DELETED once")
+	require.Eventually(t, func() bool {
+		return !reminders.isRegistered(RunActorType, st.RunID, DefaultDeleteReminderName)
+	}, 3*time.Second, 5*time.Millisecond, "durable DELETED must unregister the delete reminder")
+}
+
+type issue190RevisionOperator struct {
+	OperatorIndex
+	mu        sync.Mutex
+	revisions []uint64
+}
+
+func (o *issue190RevisionOperator) UpsertRun(ctx context.Context, req *UpsertRunReq) (*UpsertRunResp, error) {
+	o.mu.Lock()
+	o.revisions = append(o.revisions, req.Summary.Revision)
+	o.mu.Unlock()
+	return o.OperatorIndex.UpsertRun(ctx, req)
+}
+
+func (o *issue190RevisionOperator) snapshot() []uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]uint64(nil), o.revisions...)
+}
+
+func TestIssue190BranchLedgerSavePreservesPublishRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st := mirrorRaceSeedState("issue190-branch-publish-retry", 1, nil)
+	st.Revision = 1
+	st.PendingRunProjection = &pendingRunProjection{Status: RunStatusRunning, Upsert: true}
+	a := newMirrorRaceActor(t, &mirrorRaceNodeController{}, st)
+	a.pendingProjection.Store(&pendingRunProjection{Status: RunStatusRunning, Upsert: true})
+	entered, hold, release := issue190DeliveryGate(t)
+	a.opts.EventPublisher = &issue190EventSink{before: func(ctx context.Context, frame map[string]any) error {
+		if frame["status"] == string(RunStatusRunning) {
+			if err := hold(ctx); err != nil {
+				return err
+			}
+			return errors.New("transient publisher failure")
+		}
+		return nil
+	}}
+	published := make(chan struct{})
+	go func() {
+		a.publishRunProjectionEvent(ctx, st)
+		close(published)
+	}()
+	mirrorRaceWait(t, entered, "RUNNING run event in flight")
+	branch, err := a.RegisterManagedBranch(ctx, &RegisterManagedBranchReq{
+		RepoURL: "https://example.test/project", Branch: "sofa/work/issue190-branch-publish-retry/worker.w1",
+		NodeAddr: mirrorRaceHost, Epoch: 1, BaseSHA: strings.Repeat("a", 40), Kind: "work_branch",
+	})
+	require.NoError(t, err)
+	require.True(t, branch.OK)
+	branchRevision := mirrorRaceAuthoritativeState(t, a).Revision
+	require.Greater(t, branchRevision, st.Revision)
+	release()
+	mirrorRaceWait(t, published, "failed run event completion")
+
+	afterFailure := mirrorRaceAuthoritativeState(t, a)
+	require.Greater(t, afterFailure.Revision, branchRevision)
+	require.NotNil(t, afterFailure.PendingRunProjection)
+	require.True(t, afterFailure.PendingRunProjection.Upsert)
+	require.True(t, afterFailure.PendingRunProjection.Publish, "unrelated branch save must not drop the failed publish retry")
+
+	base := NewOperatorActor(OperatorOptions{})
+	base.SetStateManager(newMirrorRaceStateManager())
+	recorder := &issue190RevisionOperator{OperatorIndex: base}
+	a.opts.OperatorIndex = recorder
+	a.opts.EventPublisher = &issue190EventSink{before: func(context.Context, map[string]any) error {
+		return errors.New("second transient failure")
+	}}
+	a.retryPendingRunProjection(ctx, afterFailure)
+	revisions := recorder.snapshot()
+	require.Len(t, revisions, 1)
+	require.Equal(t, afterFailure.Revision, revisions[0], "retry must observe the newer post-branch revision")
+	retried := mirrorRaceAuthoritativeState(t, a)
+	require.Equal(t, &pendingRunProjection{Status: RunStatusRunning, Publish: true}, retried.PendingRunProjection)
+
+	working := &issue190EventSink{}
+	a.opts.EventPublisher = working
+	a.retryPendingRunProjection(ctx, retried)
+	final := mirrorRaceAuthoritativeState(t, a)
+	require.Nil(t, final.PendingRunProjection)
+	require.Nil(t, a.pendingProjection.Load())
+	require.Len(t, recorder.snapshot(), 1, "the delivered upsert leg must not be retried again")
+	frames := working.snapshot()
+	require.Len(t, frames, 1)
+	require.Equal(t, string(RunStatusRunning), frames[0]["status"])
 }

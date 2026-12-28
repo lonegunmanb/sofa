@@ -779,6 +779,9 @@ func (a *RunActor) afterStepsMirrorLatest(ctx context.Context, runID, canon stri
 	if err != nil || !exists || st.RunID != runID {
 		return nil, false
 	}
+	if !runAcceptsMirrorWrites(st.Status) {
+		return nil, false
+	}
 	rec := st.Nodes[canon]
 	if rec == nil || rec.CurrentEpoch != epoch || !afterStepsMirrorHost(rec) {
 		return nil, false
@@ -789,6 +792,12 @@ func (a *RunActor) afterStepsMirrorLatest(ctx context.Context, runID, canon stri
 // afterStepsMirrorHost reports whether the host kind has a NodeActor read-model mirror.
 func afterStepsMirrorHost(rec *nodeStateRecord) bool {
 	return rec != nil && rec.Kind != "merge" && rec.Kind != "dynamic_worker"
+}
+
+// runAcceptsMirrorWrites reports whether an out-of-lock read-model write may still target a run.
+// A deleting or deleted run has no live node read model, so a delayed callback must be dropped.
+func runAcceptsMirrorWrites(status RunStatus) bool {
+	return status != RunStatusDeleting && status != RunStatusDeleted
 }
 
 // clearAfterStepsMirror best-effort reconciles the NodeActor read model after a rerun/rework
@@ -828,6 +837,9 @@ func (a *RunActor) afterStepsMirrorCurrent(ctx context.Context, runID, canon str
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil || !exists || st.RunID != runID {
+		return nil, false
+	}
+	if !runAcceptsMirrorWrites(st.Status) {
 		return nil, false
 	}
 	rec := st.Nodes[canon]
@@ -926,7 +938,7 @@ func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState
 	mirrorReq := afterStepsMirrorOf(rec)
 	mirrorEpoch := rec.CurrentEpoch
 	hostRecCopy := snapshotNodeState(rec)
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -958,7 +970,7 @@ func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunSta
 	hostRecCopy := snapshotNodeState(rec)
 	mirrorCanon := hostRecCopy.CanonicalAddress
 	mirrorRunID := st.RunID
-	if err := a.saveStateLocked(ctx, st); err != nil {
+	if err := a.saveStateLockedPtr(ctx, &st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -1556,17 +1568,43 @@ func (a *RunActor) expireTrapTimerStepLocked(
 
 // applyTrapSuspensionActions performs the trap side effects that must not run under the lock.
 func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedRunState, res reconcilePlanResult) {
+	a.installFencedDecisionClient()
 	for _, decision := range res.nibDecisions {
+		if decision.req == nil || !a.trapCardActionCurrent(
+			ctx, st.RunID, decision.owner.SubID, nibDecisionEpoch(decision.owner.CorrelationID), decision.req.CardID,
+		) {
+			continue
+		}
 		a.ensureNibTrapDecision(ctx, decision)
 	}
 	for _, card := range res.trapCards {
 		if a.opts.NodeController == nil {
 			continue
 		}
-		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		epoch := uint64(0)
+		if host := st.Nodes[card.hostCanon]; host != nil {
+			epoch = trapExecutionEpoch(host)
+		}
+		if card.req == nil {
+			continue
+		}
+		a.trapDrainMu.Lock()
+		stepCtx, release, ok := a.beginTrapCardEffectChecked(
+			ctx,
+			st.RunID,
+			card.hostCanon,
+			epoch,
+			card.req.CardID,
+			protocol.DefaultStepRPCTimeout,
+		)
+		if !ok {
+			a.trapDrainMu.Unlock()
+			continue
+		}
 		// Raising a card is idempotent by card id; a failure is retried by the next reconcile.
-		_, _ = a.opts.NodeController.RaiseTrapDecision(stepCtx, st.RunID, card.hostCanon, card.req)
-		cancel()
+		_, _ = a.opts.NodeController.RaiseTrapDecision(stepCtx, st.RunID, card.hostCanon, card.req) //nolint:tmgocheck // trapDrainMu intentionally serializes trap raises with rerun/delete drain
+		release()
+		a.trapDrainMu.Unlock()
 	}
 	if a.opts.ReminderScheduler == nil || a.ID() == "" {
 		return
@@ -1608,6 +1646,22 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 		}
 		go a.dispatchTrapPollLeased(ctx, st.RunID, act, lease)
 	}
+}
+
+// trapCardActionCurrent verifies that a deferred trap-card side effect still belongs to the
+// authoritative host execution epoch and an outstanding WAITING_HUMAN step before delivery.
+func (a *RunActor) trapCardActionCurrent(ctx context.Context, runID, hostCanon string, epoch uint64, cardID string) bool {
+	if strings.TrimSpace(cardID) == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return false
+	}
+	_, ok := trapCardEffectAuthorizedLocked(&st, runID, hostCanon, epoch, cardID)
+	return ok
 }
 
 // dispatchTrapPollLeased hands one trap poll attempt to the dispatcher while keeping its
