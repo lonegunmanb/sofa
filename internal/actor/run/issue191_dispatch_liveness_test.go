@@ -3,10 +3,11 @@ package run_test
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -59,10 +60,7 @@ func TestIssue191_AdversarialReadyNodeDispatchLiveness(t *testing.T) {
 		require.True(t, h.remSched.isRegistered(run.DefaultReconcileReminderName))
 		h.runActor.ReminderCall(run.DefaultReconcileReminderName, nil, "", "")
 
-		// PENDING_IMPL: a reminder must admit the ready node without an operator wake.
-		if os.Getenv("SOFA_TEST_ISSUE191") != "1" {
-			t.Skip("pending implementation in next worker")
-		}
+		// A reminder must admit the ready node without an operator wake.
 		submissions := client.submissions()
 		require.Len(t, submissions, 1, "one admission must follow the dropped submit")
 		attempts := client.attempts.Calls()
@@ -150,4 +148,127 @@ func issue191RequireReadyTask(t *testing.T, h *runHarness, spec model.TaskSpec) 
 	require.NoError(t, err)
 	require.Equal(t, h.runID, payload.RunID)
 	require.Equal(t, "worker.impl", payload.NodeAddr)
+}
+
+const issue191RegistrationTimeout = 500 * time.Millisecond
+
+type issue191ReminderCall struct {
+	ctx         context.Context
+	hasDeadline bool
+}
+
+type issue191RegistrationProbe struct {
+	*fakeReminderScheduler
+	mu          sync.Mutex
+	gateAttempt int
+	attempts    int
+	entered     chan issue191ReminderCall
+	completed   chan error
+}
+
+func newIssue191RegistrationProbe() *issue191RegistrationProbe {
+	return &issue191RegistrationProbe{
+		fakeReminderScheduler: newFakeReminderScheduler(),
+		entered:               make(chan issue191ReminderCall, 1),
+		completed:             make(chan error, 1),
+	}
+}
+
+func (p *issue191RegistrationProbe) resetGate(attempt int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gateAttempt = attempt
+	p.attempts = 0
+}
+
+func (p *issue191RegistrationProbe) EnsureReconcileReminder(
+	ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration,
+) error {
+	p.mu.Lock()
+	p.attempts++
+	gate := p.attempts == p.gateAttempt
+	p.mu.Unlock()
+	if !gate {
+		return p.fakeReminderScheduler.EnsureReconcileReminder(ctx, actorType, actorID, reminderName, dueTime, period)
+	}
+	_, hasDeadline := ctx.Deadline()
+	p.entered <- issue191ReminderCall{ctx: ctx, hasDeadline: hasDeadline}
+	select {
+	case <-ctx.Done():
+		err := ctx.Err()
+		p.completed <- err
+		return err
+	case <-time.After(issue191RegistrationTimeout + 2*time.Second):
+		err := errors.New("registration context never expired")
+		p.completed <- err
+		return err
+	}
+}
+
+func issue191RunRegistrationDeadlineCase(t *testing.T, resumed bool) {
+	t.Helper()
+	probe := newIssue191RegistrationProbe()
+	h := newRunHarnessTunedWithDeps(t, "run-qc002", nil, func(opts *run.RunOptions) {
+		opts.ReminderScheduler = probe
+		opts.ReminderArmTimeout = issue191RegistrationTimeout
+	})
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan() + issue191BlockedWorker,
+	})
+	req := startRunSeedReq(t, h, meta)
+	if resumed {
+		firstResp, err := h.runActor.StartRun(h.ctx, req)
+		require.NoError(t, err)
+		require.True(t, firstResp.Accepted, firstResp.ErrorMessage)
+	}
+	probe.resetGate(1)
+
+	callerCtx, cancelCaller := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelCaller()
+	done := make(chan struct{}, 1)
+	go func() {
+		_, _ = h.runActor.StartRun(callerCtx, req)
+		done <- struct{}{}
+	}()
+
+	var call issue191ReminderCall
+	select {
+	case call = <-probe.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("synchronous reminder registration did not start")
+	}
+	require.True(t, call.hasDeadline, "registration context must have a finite deadline")
+	deadline, _ := call.ctx.Deadline()
+	remaining := time.Until(deadline)
+	require.Greater(t, remaining, time.Duration(0))
+	require.LessOrEqual(t, remaining, issue191RegistrationTimeout)
+
+	cancelCaller()
+	require.NoError(t, call.ctx.Err(), "canceling the caller must not cancel the detached registration context")
+
+	select {
+	case err := <-probe.completed:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration did not unblock with DeadlineExceeded")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartRun did not unblock after the registration deadline")
+	}
+}
+
+// TestIssue191QC002_ReminderRegistrationHasBoundedDetachedDeadline locks in QC-002: synchronous
+// reconcile-reminder registration must run on a detached context with its own finite deadline.
+func TestIssue191QC002_ReminderRegistrationHasBoundedDetachedDeadline(t *testing.T) {
+	t.Parallel()
+	t.Run("fresh_start_run", func(t *testing.T) {
+		t.Parallel()
+		issue191RunRegistrationDeadlineCase(t, false)
+	})
+	t.Run("resumed_initialization", func(t *testing.T) {
+		t.Parallel()
+		issue191RunRegistrationDeadlineCase(t, true)
+	})
 }
