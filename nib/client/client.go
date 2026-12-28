@@ -237,6 +237,15 @@ func (c *Client) PresignBlob(ctx context.Context, req PresignBlobRequest) (*Pres
 	return &resp, nil
 }
 
+// CreateBlobGrant requests a read-only blob grant for a target namespace.
+func (c *Client) CreateBlobGrant(ctx context.Context, req CreateBlobGrantRequest) (*CreateBlobGrantResponse, error) {
+	var resp CreateBlobGrantResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/blobs/grant", &req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
 	var reader io.Reader
 	if body != nil {

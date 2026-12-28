@@ -256,6 +256,8 @@
     },
     "github.com/lonegunmanb/sofa/nib/server": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/depgate",
+        "github.com/lonegunmanb/sofa/nib/actor/depgate/runtime",
         "github.com/lonegunmanb/sofa/nib/actor/gen/registry",
         "github.com/lonegunmanb/sofa/nib/actor/gen/task",
         "github.com/lonegunmanb/sofa/nib/actor/registry",

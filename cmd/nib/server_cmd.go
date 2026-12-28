@@ -26,31 +26,33 @@ import (
 )
 
 type serverConfig struct {
-	listen             string
-	internalListen     string
-	stateDir           string
-	appID              string
-	apiToken           string
-	authPrincipalsFile string
-	authPrincipals     []server.AuthPrincipal
-	appAPIToken        string
-	daprAPIToken       string
-	daprGRPCPort       string
-	schedulerBin       string
-	daprdBin           string
-	externalScheduler  string
-	nameResolutionDB   string
-	dispatcherInterval time.Duration
-	blobSigningKey     string
-	blobPresignTTL     time.Duration
-	schedulerAlg       string
-	redisHost          string
-	redisPassword      string
-	redisTLS           bool
-	dev                bool
-	blob               blobFlags
-	blobGCInterval     time.Duration
-	blobGCPrefix       string
+	listen                  string
+	internalListen          string
+	stateDir                string
+	appID                   string
+	apiToken                string
+	authPrincipalsFile      string
+	authPrincipals          []server.AuthPrincipal
+	appAPIToken             string
+	daprAPIToken            string
+	daprGRPCPort            string
+	schedulerBin            string
+	daprdBin                string
+	externalScheduler       string
+	nameResolutionDB        string
+	dispatcherInterval      time.Duration
+	blobSigningKey          string
+	blobPresignTTL          time.Duration
+	schedulerAlg            string
+	redisHost               string
+	redisPassword           string
+	redisTLS                bool
+	dev                     bool
+	blob                    blobFlags
+	blobLegacyReadPrefixes  []string
+	blobLegacyReadPrefixMap map[string][]string
+	blobGCInterval          time.Duration
+	blobGCPrefix            string
 }
 
 type serverBase struct {
@@ -95,6 +97,7 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "allow tokenless loopback development mode")
 	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
 	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
+	cmd.Flags().StringArrayVar(&cfg.blobLegacyReadPrefixes, "blob-legacy-read-prefix", nil, "legacy blob read prefix allowlist entry (<namespace>=<prefix>)")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -134,6 +137,11 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 	if err := server.ValidateAuthPrincipalsWithAPIToken(cfg.apiToken, cfg.authPrincipals); err != nil {
 		return fmt.Errorf("auth principals: %w", err)
 	}
+	legacyReadPrefixes, err := parseBlobLegacyReadPrefixes(cfg.blobLegacyReadPrefixes)
+	if err != nil {
+		return fmt.Errorf("blob legacy read prefixes: %w", err)
+	}
+	cfg.blobLegacyReadPrefixMap = legacyReadPrefixes
 	stateDir, err := ensureStateDir(cfg.stateDir)
 	if err != nil {
 		return err
@@ -156,6 +164,28 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 		return runExternalServer(ctx, cmd, cfg, base)
 	}
 	return runManagedServer(ctx, cmd, cfg, base)
+}
+
+func parseBlobLegacyReadPrefixes(raw []string) (map[string][]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	result := make(map[string][]string, len(raw))
+	for _, entry := range raw {
+		ns, prefix, ok := strings.Cut(entry, "=")
+		if !ok || ns == "" || prefix == "" {
+			return nil, fmt.Errorf("invalid blob legacy read prefix %q: expected <namespace>=<prefix>", entry)
+		}
+		if blob.ValidateKey(ns) != nil || strings.Contains(ns, "/") {
+			return nil, fmt.Errorf("invalid blob legacy read namespace %q", ns)
+		}
+		normalized, err := blob.ValidateLegacyCompatPrefix(prefix)
+		if err != nil {
+			return nil, fmt.Errorf("invalid blob legacy read prefix %q for namespace %q: %w", prefix, ns, err)
+		}
+		result[ns] = append(result[ns], normalized)
+	}
+	return result, nil
 }
 
 const maxAuthPrincipalsFileBytes = 1 << 20
@@ -383,12 +413,13 @@ func newServerBundle(
 			HTTPPortProvider: httpPortProvider,
 			APITokenProvider: apiTokenProvider,
 		},
-		Dispatcher:     dispatcher,
-		BlobStore:      base.blobStore,
-		BlobSigningKey: base.blobSigningKey,
-		BlobPresignTTL: cfg.blobPresignTTL,
-		Decisions:      decisionStore,
-		Clock:          base.clock,
+		Dispatcher:             dispatcher,
+		BlobStore:              base.blobStore,
+		BlobLegacyReadPrefixes: cfg.blobLegacyReadPrefixMap,
+		BlobSigningKey:         base.blobSigningKey,
+		BlobPresignTTL:         cfg.blobPresignTTL,
+		Decisions:              decisionStore,
+		Clock:                  base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,
 			SchedulerAlg:   sched.ScoringStrategy(cfg.schedulerAlg),

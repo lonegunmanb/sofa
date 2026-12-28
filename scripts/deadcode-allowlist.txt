@@ -593,3 +593,4 @@ internal/worker/runner/worker_runner.go formatRecoveredQCPrompt # recovered QC p
 internal/worker/runner/worker_runner.go buildQCPrompt # QC prompt builder retained for worker runner tests
 internal/worker/runner/sofa_worker_executor.go materializeTaskBundle # compatibility helper retained for plan-bundle tests; production calls materializePlanBundle with the scratch temp root
 nib/worker/worker.go TaskWorker.isDraining # drain-state accessor retained for worker tests and draining diagnostics
+nib/blob/namespace.go NamespaceKey # Stage 17 292a namespace blob key constructor shared with 292b worker

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,26 +35,27 @@ type RelaySubscriber interface {
 
 // Config configures the standalone nib work-plane HTTP/WebSocket server.
 type Config struct {
-	PublicAddr          string
-	InternalAddr        string
-	APIToken            string
-	AuthPrincipals      []AuthPrincipal
-	AppAPIToken         string
-	AppAPITokenProvider func() string
-	DevMode             bool
-	Tasks               TaskClient
-	DepGate             DepGateClient
-	Registry            RegistryClient
-	Workers             WorkerInvoker
-	Dispatcher          *Dispatcher
-	BlobStore           blob.Store
-	BlobSigningKey      []byte
-	BlobPresignTTL      time.Duration
-	Decisions           DecisionStore
-	Clock               func() time.Time
-	RegisterInternal    func(common.Service) error
-	RelayBus            RelaySubscriber
-	ActorHost           *ActorHostConfig
+	PublicAddr             string
+	InternalAddr           string
+	APIToken               string
+	AuthPrincipals         []AuthPrincipal
+	AppAPIToken            string
+	AppAPITokenProvider    func() string
+	DevMode                bool
+	Tasks                  TaskClient
+	DepGate                DepGateClient
+	Registry               RegistryClient
+	Workers                WorkerInvoker
+	Dispatcher             *Dispatcher
+	BlobStore              blob.Store
+	BlobLegacyReadPrefixes map[string][]string
+	BlobSigningKey         []byte
+	BlobPresignTTL         time.Duration
+	Decisions              DecisionStore
+	Clock                  func() time.Time
+	RegisterInternal       func(common.Service) error
+	RelayBus               RelaySubscriber
+	ActorHost              *ActorHostConfig
 	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
 	// published to. Blank falls back to ActorHost.WorkerEventsTopic and then to
 	// registry.DefaultWorkerEventsTopic.
@@ -65,17 +67,18 @@ type Config struct {
 
 // Server manages isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
-	cfg           Config
-	auth          *authRegistry
-	hub           *WSHub
-	blobSigner    *blobCapabilitySigner
-	actorBus      *relay.DaprRelayBus
-	evacuation    *EvacuationCoordinator
-	publicRouter  *chi.Mux
-	internalMux   *chi.Mux
-	internalSvc   common.Service
-	appTokenValue atomic.Value
-	decisionGuard decisionIDGuard
+	cfg             Config
+	auth            *authRegistry
+	hub             *WSHub
+	blobSigner      *blobCapabilitySigner
+	blobGrantSigner *blob.GrantSigner
+	actorBus        *relay.DaprRelayBus
+	evacuation      *EvacuationCoordinator
+	publicRouter    *chi.Mux
+	internalMux     *chi.Mux
+	internalSvc     common.Service
+	appTokenValue   atomic.Value
+	decisionGuard   decisionIDGuard
 
 	mu              sync.Mutex
 	started         bool
@@ -121,21 +124,31 @@ func New(cfg Config) (*Server, error) {
 	if err := validateWorkerEventsTopic(cfg); err != nil {
 		return nil, err
 	}
+	legacyPrefixes, err := normalizeBlobLegacyReadPrefixes(cfg.BlobLegacyReadPrefixes)
+	if err != nil {
+		return nil, err
+	}
+	cfg.BlobLegacyReadPrefixes = legacyPrefixes
 	signer, err := newBlobCapabilitySigner(cfg.BlobSigningKey, cfg.APIToken, cfg.Clock)
 	if err != nil {
 		return nil, err
+	}
+	grantSigner, err := blob.NewGrantSigner(signer.key, cfg.Clock)
+	if err != nil {
+		return nil, fmt.Errorf("nib server: initialize blob grant signer: %w", err)
 	}
 	// The registry and blob signer now own the only copies of public bearer
 	// credentials; drop them from the long-lived config retained by Server.
 	cfg.APIToken = ""
 	cfg.AuthPrincipals = nil
 	s := &Server{
-		cfg:          cfg,
-		auth:         registry,
-		hub:          NewWSHub(0),
-		blobSigner:   signer,
-		internalAddr: strings.TrimSpace(cfg.InternalAddr),
-		taskEvents:   task.NewTaskEventBuffer(512, 2048),
+		cfg:             cfg,
+		auth:            registry,
+		hub:             NewWSHub(0),
+		blobSigner:      signer,
+		blobGrantSigner: grantSigner,
+		internalAddr:    strings.TrimSpace(cfg.InternalAddr),
+		taskEvents:      task.NewTaskEventBuffer(512, 2048),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 	s.wireDispatcher()
@@ -145,6 +158,39 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func normalizeBlobLegacyReadPrefixes(prefixes map[string][]string) (map[string][]string, error) {
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(prefixes))
+	for ns := range prefixes {
+		keys = append(keys, ns)
+	}
+	sort.Strings(keys)
+	normalized := make(map[string][]string, len(prefixes))
+	for _, ns := range keys {
+		rawPrefixes := prefixes[ns]
+		if !validBlobNamespace(ns) {
+			return nil, fmt.Errorf("nib server: invalid blob legacy read namespace %q", ns)
+		}
+		seen := make(map[string]struct{}, len(rawPrefixes))
+		list := make([]string, 0, len(rawPrefixes))
+		for _, raw := range rawPrefixes {
+			prefix, err := blob.ValidateLegacyCompatPrefix(raw)
+			if err != nil {
+				return nil, fmt.Errorf("nib server: invalid blob legacy read prefix %q for namespace %q: %w", raw, ns, err)
+			}
+			if _, dup := seen[prefix]; dup {
+				continue
+			}
+			seen[prefix] = struct{}{}
+			list = append(list, prefix)
+		}
+		normalized[ns] = list
+	}
+	return normalized, nil
 }
 
 // validateWorkerEventsTopic rejects a silent split between an explicit server
@@ -475,6 +521,14 @@ func (s *Server) authenticateBearer(r *http.Request) (*AuthPrincipal, bool) {
 		return nil, false
 	}
 	return s.auth.authenticateRequest(r)
+}
+
+// BlobGrantSigner returns the signer used for blob grants.
+func (s *Server) BlobGrantSigner() *blob.GrantSigner {
+	if s == nil {
+		return nil
+	}
+	return s.blobGrantSigner
 }
 
 // PublicHandler returns the public HTTP/WebSocket router.

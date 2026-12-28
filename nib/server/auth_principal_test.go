@@ -376,7 +376,7 @@ func TestAuthPrincipalReadOnlyPresignNormalizesBeforeAuthz(t *testing.T) {
 			f := newPrincipalHTTPFixture(server.RoleReadOnly, principalHome)
 			f.cfg.BlobStore = store
 			srv := newTestServer(t, f.cfg)
-			req := client.PresignBlobRequest{Key: "fixture/data", Method: tc.method, SHA256: sha256Hex([]byte("data")), SizeBytes: 4}
+			req := client.PresignBlobRequest{Key: fmt.Sprintf("ns/%s/fixture/data", principalHome), Method: tc.method, SHA256: sha256Hex([]byte("data")), SizeBytes: 4}
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/blobs/presign", principalToken, req, nil)
 			requirePrincipalResponseRedacted(t, rec)
 			require.Empty(t, store.putCalls)
@@ -723,7 +723,7 @@ func TestAuthPrincipalPresignRequiresBearer(t *testing.T) {
 	store := &fakePresigningStore{expires: batchClock()}
 	f.cfg.BlobStore = store
 	srv := newTestServer(t, f.cfg)
-	req := client.PresignBlobRequest{Key: "fixture/data", Method: http.MethodGet, SHA256: sha256Hex([]byte("data")), SizeBytes: 4}
+	req := client.PresignBlobRequest{Key: fmt.Sprintf("ns/%s/fixture/data", principalHome), Method: http.MethodGet, SHA256: sha256Hex([]byte("data")), SizeBytes: 4}
 	for _, tc := range []struct {
 		name, bearer string
 		valid        bool

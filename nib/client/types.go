@@ -207,11 +207,12 @@ type AnswerDecisionResponse struct {
 
 // PresignBlobRequest is the POST /api/v1/blobs/presign body.
 type PresignBlobRequest struct {
-	Key       string        `json:"key"`
-	Method    string        `json:"method"`
-	SHA256    string        `json:"sha256,omitempty"`
-	SizeBytes int64         `json:"size_bytes,omitempty"`
-	TTL       time.Duration `json:"ttl,omitempty"`
+	Key        string        `json:"key"`
+	GrantToken string        `json:"grant_token,omitempty"`
+	Method     string        `json:"method"`
+	SHA256     string        `json:"sha256,omitempty"`
+	SizeBytes  int64         `json:"size_bytes,omitempty"`
+	TTL        time.Duration `json:"ttl,omitempty"`
 }
 
 // PresignBlobResponse is a short-lived capability URL.
@@ -220,6 +221,25 @@ type PresignBlobResponse struct {
 	Method    string            `json:"method"`
 	ExpiresAt time.Time         `json:"expires_at"`
 	Headers   map[string]string `json:"headers,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+}
+
+// CreateBlobGrantRequest is the POST /api/v1/blobs/grant body.
+type CreateBlobGrantRequest struct {
+	Key             string        `json:"key"`
+	TargetNamespace string        `json:"target_namespace"`
+	SHA256          string        `json:"sha256,omitempty"`
+	TTL             time.Duration `json:"ttl,omitempty"`
+}
+
+// CreateBlobGrantResponse describes a newly issued read-only grant.
+type CreateBlobGrantResponse struct {
+	GrantToken      string    `json:"grant_token"`
+	Key             string    `json:"key"`
+	OwnerNamespace  string    `json:"owner_namespace"`
+	TargetNamespace string    `json:"target_namespace"`
+	SHA256          string    `json:"sha256,omitempty"`
+	Mode            string    `json:"mode"`
+	ExpiresAt       time.Time `json:"expires_at"`
 }
 
 // JournalEvent is one durable cursor-ordered event in the event journal.

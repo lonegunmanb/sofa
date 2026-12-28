@@ -243,12 +243,13 @@ func (r ResourceRequest) Validate() error {
 
 // ArtifactRef is an authorized read-only input blob reference.
 type ArtifactRef struct {
-	Name      string `json:"name"`
-	Type      string `json:"type,omitempty"`
-	RelPath   string `json:"rel_path,omitempty"`
-	BlobKey   string `json:"blob_key"`
-	Digest    string `json:"digest,omitempty"`
-	SizeBytes int64  `json:"size_bytes,omitempty"`
+	Name       string `json:"name"`
+	Type       string `json:"type,omitempty"`
+	RelPath    string `json:"rel_path,omitempty"`
+	GrantToken string `json:"grant_token,omitempty"`
+	BlobKey    string `json:"blob_key"`
+	Digest     string `json:"digest,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
 }
 
 // Validate checks that an artifact reference names a blob without a negative size
@@ -265,6 +266,24 @@ func (a ArtifactRef) Validate() error {
 	}
 	if a.RelPath != "" && !isSafeArtifactRelPath(a.RelPath) {
 		return fmt.Errorf("artifact rel_path %q is invalid", a.RelPath)
+	}
+	if err := validateArtifactGrantToken(a.GrantToken); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateArtifactGrantToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	if len(token) > 4096 {
+		return fmt.Errorf("artifact grant_token exceeds 4096 bytes")
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] <= ' ' || token[i] >= 0x7f {
+			return fmt.Errorf("artifact grant_token must contain only printable ASCII characters")
+		}
 	}
 	return nil
 }
