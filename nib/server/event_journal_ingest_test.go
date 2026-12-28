@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +22,9 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
@@ -152,8 +156,6 @@ func TestEventJournal293cProductionActorHostWiring(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Accepted, "%+v", resp)
 
-	// PENDING_IMPL: registered TaskActor composes caller and server journal callbacks.
-	t.Skip("pending implementation in next worker")
 	require.Len(t, callerEvents, 1)
 	page := readIngestPage293c(t, srv, "?run_id=host-run&types=task.status_changed", journalTenant293c)
 	require.Len(t, page.Events, 1)
@@ -161,9 +163,6 @@ func TestEventJournal293cProductionActorHostWiring(t *testing.T) {
 	require.Equal(t, "task.status_changed", page.Events[0].Type)
 	require.Equal(t, taskID, page.Events[0].TaskID)
 }
-
-// Keep the pending assertions reachable to static analysis until the implementation lands.
-var serverJournalImplementationPending293c = true
 
 func TestEventJournal293cTaskActorRetry(t *testing.T) {
 	srv := newIngestServer293c(t, nil, "")
@@ -202,10 +201,6 @@ func TestEventJournal293cTaskActorRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Accepted)
 
-	// PENDING_IMPL: a lost acknowledgement does not allocate a second cursor.
-	if serverJournalImplementationPending293c {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NotNil(t, appendTask)
 	require.Len(t, deliveries, 1)
 
@@ -314,10 +309,6 @@ func TestEventJournal293cWorkerVisibility(t *testing.T) {
 			}
 		}
 	}
-	// PENDING_IMPL: the worker topic fills the journal with deduplicated and correctly scoped rows.
-	if serverJournalImplementationPending293c {
-		t.Skip("pending implementation in next worker")
-	}
 	assertWorkerJournal293c(t, srv, input)
 }
 
@@ -393,10 +384,6 @@ func TestEventJournal293cWorkerRetryAndPoison(t *testing.T) {
 	ev := registry.WorkerLifecycleEvent{EventID: "retry-293c", Kind: registry.WorkerEventDrained, ProcessID: "worker-293c", Timestamp: journalTime293c}
 	retry, err := ingestJSON293c(t, handle, ev)
 
-	// PENDING_IMPL: poison input is dropped and failed journal writes are retried.
-	if serverJournalImplementationPending293c {
-		t.Skip("pending implementation in next worker")
-	}
 	for i, tc := range cases {
 		got := results[i]
 		require.False(t, got.retry, tc.raw)
@@ -461,4 +448,154 @@ func TestEventJournal293cTaskLogsStayOutOfJournal(t *testing.T) {
 		require.Equal(t, ev.EventID, payload.EventID)
 	}
 	require.Equal(t, before, readIngestPage293c(t, srv, "", journalAdmin293c))
+}
+
+func TestEventJournal293cEmbeddedDevJournalPersistsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	cfg := EventJournalConfig{Clock: func() time.Time { return journalTime293c }}
+	first, err := OpenEmbeddedEventJournal(dir, cfg)
+	require.NoError(t, err)
+	ev := client.JournalEvent{
+		EventID: "restart-journal-293c", Type: "task.status_changed", Namespace: "home",
+		OwnerKind: "workflow", OwnerID: "run", RunID: "run", TaskID: "example-task",
+		Timestamp: journalTime293c, Payload: json.RawMessage(`{"task_id":"example-task","owner":{"namespace":"home","kind":"workflow","id":"run"}}`),
+	}
+	saved, inserted, err := first.Append(t.Context(), ev)
+	require.NoError(t, err)
+	require.True(t, inserted)
+	require.Equal(t, uint64(1), saved.Cursor)
+	require.NoError(t, first.Close())
+
+	reopened, err := OpenEmbeddedEventJournal(dir, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	page, err := reopened.ListAfter(t.Context(), EventJournalQuery{Filter: client.EventFilter{TaskID: ev.TaskID}})
+	require.NoError(t, err)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, saved, page.Events[0], "reopening the dev state dir must preserve EventID and cursor")
+
+	second := ev
+	second.EventID = "restart-journal-293c-2"
+	second.Payload = json.RawMessage(`{"task_id":"example-task","n":2}`)
+	savedSecond, insertedSecond, err := reopened.Append(t.Context(), second)
+	require.NoError(t, err)
+	require.True(t, insertedSecond)
+	require.Equal(t, uint64(2), savedSecond.Cursor, "a post-reopen append must advance the cursor")
+}
+
+func TestEventJournal293cComposableWorkerSubscriptionHTTP(t *testing.T) {
+	cause := errors.New("journal append unavailable")
+	store := &failingJournal293c{EventJournalStore: NewMemoryEventJournalStore(EventJournalConfig{
+		Clock: func() time.Time { return journalTime293c },
+	})}
+	topic := brand.DefaultSofa().WorkerEventsTopic()
+	srv := newIngestServer293c(t, store, topic)
+	sub, ingest := srv.WorkerLifecycleSubscription(topic, EmbeddedWorkerJournalRoute)
+	require.Equal(t, daprhost.PubSubComponentName, sub.PubsubName)
+	require.Equal(t, topic, sub.Topic)
+	require.Equal(t, EmbeddedWorkerJournalRoute, sub.Route)
+	require.Equal(t, "true", sub.Match)
+	require.NoError(t, srv.InternalService().AddTopicEventHandler(sub, ingest))
+	require.NoError(t, srv.StartInternal(t.Context()))
+
+	base := "http://" + srv.InternalAddr()
+	code, body := journalCallbackHTTP293c(t, http.MethodGet, base+"/dapr/subscribe", nil)
+	require.Equal(t, http.StatusOK, code, string(body))
+	var subscriptions []struct {
+		Topic  string `json:"topic"`
+		Routes struct {
+			Default string `json:"default"`
+			Rules   []struct {
+				Match string `json:"match"`
+				Path  string `json:"path"`
+			} `json:"rules"`
+		} `json:"routes"`
+	}
+	require.NoError(t, json.Unmarshal(body, &subscriptions))
+	route := ""
+	for _, sub := range subscriptions {
+		if sub.Topic != topic {
+			continue
+		}
+		for _, rule := range sub.Routes.Rules {
+			if rule.Match == "true" && rule.Path != "" {
+				route = rule.Path
+				break
+			}
+		}
+	}
+	require.Equal(t, EmbeddedWorkerJournalRoute, route, "discovery must advertise the composable matching callback route")
+
+	ev := registry.WorkerLifecycleEvent{
+		EventID: "embedded-drained-293c", Kind: registry.WorkerEventDrained, Seq: 1,
+		ProcessID: "worker-1", Timestamp: journalTime293c,
+	}
+	first := journalWorkerCloudEvent293c(t, topic, ev)
+	code, body = journalCallbackHTTP293c(t, http.MethodPost, base+route, first)
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, common.SubscriptionResponseStatusSuccess, journalAckStatus293c(t, body))
+	query := "?types=worker.drained"
+	page := readIngestPage293c(t, srv, query, journalTenant293c)
+	require.Len(t, page.Events, 1)
+	require.Equal(t, ev.EventID, page.Events[0].EventID)
+	require.Equal(t, uint64(1), page.Events[0].Cursor)
+
+	code, body = journalCallbackHTTP293c(t, http.MethodPost, base+route, first)
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, common.SubscriptionResponseStatusSuccess, journalAckStatus293c(t, body))
+	page = readIngestPage293c(t, srv, query, journalTenant293c)
+	require.Len(t, page.Events, 1, "redelivery must not allocate a second cursor")
+	require.Equal(t, uint64(1), page.Events[0].Cursor)
+
+	store.err = cause
+	ev.EventID, ev.Seq = "embedded-drained-293c-2", 2
+	second := journalWorkerCloudEvent293c(t, topic, ev)
+	code, body = journalCallbackHTTP293c(t, http.MethodPost, base+route, second)
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, common.SubscriptionResponseStatusRetry, journalAckStatus293c(t, body))
+	require.Len(t, readIngestPage293c(t, srv, query, journalTenant293c).Events, 1)
+
+	store.err = nil
+	code, body = journalCallbackHTTP293c(t, http.MethodPost, base+route, second)
+	require.Equal(t, http.StatusOK, code, string(body))
+	require.Equal(t, common.SubscriptionResponseStatusSuccess, journalAckStatus293c(t, body))
+	page = readIngestPage293c(t, srv, query, journalTenant293c)
+	require.Len(t, page.Events, 2)
+	require.Equal(t, ev.EventID, page.Events[1].EventID)
+	require.Equal(t, uint64(2), page.Events[1].Cursor)
+}
+
+func journalCallbackHTTP293c(t *testing.T, method, url string, raw []byte) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(string(raw)))
+	require.NoError(t, err)
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/cloudevents+json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, body
+}
+
+func journalWorkerCloudEvent293c(t *testing.T, topic string, ev registry.WorkerLifecycleEvent) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"id": ev.EventID, "source": "/nib/registry", "specversion": "1.0",
+		"type": "com.dapr.event.sent", "datacontenttype": "application/json",
+		"pubsubname": daprhost.PubSubComponentName, "topic": topic, "data": ev,
+	})
+	require.NoError(t, err)
+	return raw
+}
+
+func journalAckStatus293c(t *testing.T, body []byte) common.SubscriptionResponseStatus {
+	t.Helper()
+	var ack struct {
+		Status common.SubscriptionResponseStatus `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal(body, &ack))
+	return ack.Status
 }

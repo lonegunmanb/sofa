@@ -92,7 +92,7 @@ type State struct {
 	PendingReleases        []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
 	PendingEvents          []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
 	NextEventSeq           uint64                     `json:"next_event_seq,omitempty"`
-	PendingJournalEvents   []tasktypes.PendingEvent   `json:"pending_journal_events,omitempty"` //nolint:tmgocheck // optional persisted journal queue
+	PendingJournalEvents   []tasktypes.PendingEvent   `json:"pending_journal_events,omitempty"`
 	LastJournalStatus      model.TaskStatus           `json:"last_journal_status,omitempty"`
 	LastJournalDecisionID  string                     `json:"last_journal_decision_id,omitempty"`
 	LastJournalTerminalKey string                     `json:"last_journal_terminal_key,omitempty"`
@@ -187,6 +187,7 @@ func (s State) Clone() State {
 	}
 	out.PendingReleases = append([]tasktypes.PendingRelease(nil), s.PendingReleases...)
 	out.PendingEvents = cloneEvents(s.PendingEvents)
+	out.PendingJournalEvents = cloneEvents(s.PendingJournalEvents)
 	return out
 }
 

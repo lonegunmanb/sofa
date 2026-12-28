@@ -66,6 +66,8 @@ type taskDeps struct {
 	releasing             atomic.Bool
 	terminalNotifier      TerminalNotifier
 	readinessNotifier     ReadinessNotifier
+	journalNotifier       JournalNotifier
+	drainingJournal       atomic.Bool
 	suppressNonDaprOutbox bool
 	mirroring             atomic.Bool
 	mirrorMu              sync.Mutex
@@ -128,6 +130,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		clientProvider:        opts.ClientProvider,
 		terminalNotifier:      opts.TerminalNotifier,
 		readinessNotifier:     opts.ReadinessNotifier,
+		journalNotifier:       opts.JournalNotifier,
 		suppressNonDaprOutbox: opts.SuppressNonDaprOutbox,
 	}
 	logic := NewTaskLogicWithClock(clock)
@@ -147,7 +150,15 @@ func NewTaskActor(opts Options) *TaskActor {
 		AfterSaveError:    deps.afterSaveError,
 		KeepReminder:      deps.keepReminder,
 		AfterCommit:       deps.afterCommit,
-		OnLoad:            normalizeTaskEnvelopeOnLoad,
+		OnLoad: func(ctrl *TaskCtrl, dom *TaskDomain) error {
+			if err := normalizeTaskEnvelopeOnLoad(ctrl, dom); err != nil {
+				return err
+			}
+			if deps.journalNotifier != nil {
+				seedLegacyJournalOnLoad(dom)
+			}
+			return nil
+		},
 		InvariantHook: func(ctrl TaskCtrl, dom TaskDomain) error {
 			if err := CheckInvariants(ctrl); err != nil {
 				return err
@@ -218,6 +229,9 @@ func (a *TaskActor) ensureRetryReminder(ctx context.Context) {
 func (d *taskDeps) beforeSave(ctx context.Context, env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
 	d.clearPendingPin()
 	d.stagePendingReadiness(env)
+	if err := d.stageJournalEvents(ctx, env); err != nil {
+		return err
+	}
 	if err := d.materializeOutbox(env); err != nil {
 		return err
 	}
@@ -295,6 +309,271 @@ func (d *taskDeps) stagePendingReadiness(env *actorrt.PersistedEnvelope[TaskCtrl
 	d.mirrorMu.Unlock()
 }
 
+func (d *taskDeps) stageJournalEvents(
+	ctx context.Context,
+	env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain],
+) error {
+	// In hosted mode without a journal notifier, leave readiness journal rows
+	// in PendingEvents so filterHostedOutboxEvents can retain them for RelayBus
+	// settlement without invoking a Dapr actor (the pre-293c hosted contract).
+	if d.journalNotifier == nil && d.suppressNonDaprOutbox {
+		return nil
+	}
+	extracted := extractJournalEvents(&env.Domain)
+	if d.journalNotifier == nil {
+		return nil
+	}
+	dom := &env.Domain
+	if dom.Task == nil && dom.Terminal == nil {
+		dom.LastJournalStatus = ""
+		dom.LastJournalDecisionID = ""
+		dom.LastJournalTerminalKey = ""
+	}
+	if dom.Task != nil && dom.LastJournalStatus == "" {
+		d.seedLegacyJournalFromStore(ctx, dom)
+	}
+	staged := make([]tasktypes.PendingEvent, 0, len(extracted)+3)
+	staged = append(staged, extracted...)
+	staged = append(staged, d.diffJournalEvents(dom)...)
+	if len(dom.PendingJournalEvents)+len(staged) > tasktypes.MaxPendingOutboxEvents {
+		return tasktypes.ErrOutboxBackpressure
+	}
+	if len(staged) > 0 {
+		dom.PendingJournalEvents = append(dom.PendingJournalEvents, staged...)
+	}
+	return nil
+}
+
+func extractJournalEvents(dom *TaskDomain) []tasktypes.PendingEvent {
+	if dom == nil || len(dom.PendingEvents) == 0 {
+		return nil
+	}
+	kept := make([]tasktypes.PendingEvent, 0, len(dom.PendingEvents))
+	var extracted []tasktypes.PendingEvent
+	for _, ev := range dom.PendingEvents {
+		if ev.TargetActorType == taskdomain.EventJournalTargetActorType {
+			extracted = append(extracted, ev)
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	dom.PendingEvents = kept
+	return extracted
+}
+
+func (d *taskDeps) seedLegacyJournalFromStore(ctx context.Context, dom *TaskDomain) {
+	if d == nil || d.actor == nil {
+		return
+	}
+	sm := d.actor.GetStateManager()
+	if sm == nil {
+		return
+	}
+	prev, err := actorrt.LoadEnvelope[TaskCtrl, TaskDomain](ctx, sm)
+	if err != nil || prev.Domain.Task == nil || prev.Domain.LastJournalStatus != "" {
+		return
+	}
+	dom.LastJournalStatus = prev.Domain.Task.Status
+	dom.LastJournalDecisionID = prev.Domain.Task.PendingDecisionID
+	if prev.Domain.Terminal != nil {
+		dom.LastJournalTerminalKey = terminalJournalKey(prev.Domain.Terminal)
+	}
+}
+
+func seedLegacyJournalOnLoad(dom *TaskDomain) {
+	if dom == nil || dom.Task == nil || dom.LastJournalStatus != "" {
+		return
+	}
+	dom.LastJournalStatus = dom.Task.Status
+	dom.LastJournalDecisionID = dom.Task.PendingDecisionID
+	if dom.Terminal != nil {
+		dom.LastJournalTerminalKey = terminalJournalKey(dom.Terminal)
+	}
+}
+
+func (d *taskDeps) diffJournalEvents(dom *TaskDomain) []tasktypes.PendingEvent {
+	prevStatus := dom.LastJournalStatus
+	var staged []tasktypes.PendingEvent
+	if ev, ok := d.statusChangedEvent(dom); ok {
+		staged = append(staged, ev)
+	}
+	if ev, ok := d.decisionRequestedEvent(dom, prevStatus); ok {
+		staged = append(staged, ev)
+	}
+	if ev, ok := d.terminalEvent(dom); ok {
+		staged = append(staged, ev)
+	}
+	return staged
+}
+
+type taskStatusChangedPayload struct {
+	TaskID            string           `json:"task_id"`
+	Generation        uint64           `json:"generation"`
+	Attempt           uint64           `json:"attempt"`
+	Owner             model.OwnerRef   `json:"owner"`
+	PrevStatus        model.TaskStatus `json:"prev_status"`
+	Status            model.TaskStatus `json:"status"`
+	TerminationReason string           `json:"termination_reason,omitempty"`
+	LastAttemptReason string           `json:"last_attempt_reason,omitempty"`
+	UpdatedAt         time.Time        `json:"updated_at"`
+}
+
+type taskDecisionRequestedPayload struct {
+	TaskID      string         `json:"task_id"`
+	Generation  uint64         `json:"generation"`
+	Attempt     uint64         `json:"attempt"`
+	Owner       model.OwnerRef `json:"owner"`
+	DecisionID  string         `json:"decision_id,omitempty"`
+	RequestedAt time.Time      `json:"requested_at"`
+}
+
+type taskTerminalPayload struct {
+	TaskID     string                     `json:"task_id"`
+	Generation uint64                     `json:"generation"`
+	Owner      model.OwnerRef             `json:"owner"`
+	Terminal   *tasktypes.TerminalReceipt `json:"terminal"`
+}
+
+func (d *taskDeps) statusChangedEvent(dom *TaskDomain) (tasktypes.PendingEvent, bool) {
+	rec := dom.Task
+	if rec == nil || rec.Status == dom.LastJournalStatus {
+		return tasktypes.PendingEvent{}, false
+	}
+	prevStatus := dom.LastJournalStatus
+	dom.NextEventSeq++
+	payload, _ := json.Marshal(taskStatusChangedPayload{
+		TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
+		Owner: rec.Spec.Owner, PrevStatus: prevStatus, Status: rec.Status,
+		TerminationReason: terminalReason(dom.Terminal), LastAttemptReason: rec.LastAttemptReason,
+		UpdatedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
+	})
+	dom.LastJournalStatus = rec.Status
+	return tasktypes.PendingEvent{
+		EventID:         fmt.Sprintf("%s/status/%d/%d/%d", rec.TaskID, rec.Generation, rec.Attempt, dom.NextEventSeq),
+		Boundary:        string(protocol.BoundaryWorkerToActor),
+		TargetActorType: taskdomain.EventJournalTargetActorType,
+		TargetActorID:   rec.TaskID,
+		TargetMethod:    "task.status_changed",
+		Payload:         payload,
+		CreatedAt:       nonZeroUTC(rec.UpdatedAt, d.clock),
+	}, true
+}
+
+func (d *taskDeps) decisionRequestedEvent(dom *TaskDomain, prevStatus model.TaskStatus) (tasktypes.PendingEvent, bool) {
+	rec := dom.Task
+	if rec == nil || rec.Status != model.TaskStatusWaitingHuman {
+		return tasktypes.PendingEvent{}, false
+	}
+	if rec.PendingDecisionID != "" {
+		if rec.PendingDecisionID == dom.LastJournalDecisionID {
+			return tasktypes.PendingEvent{}, false
+		}
+		dom.LastJournalDecisionID = rec.PendingDecisionID
+		payload, _ := json.Marshal(taskDecisionRequestedPayload{
+			TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
+			Owner: rec.Spec.Owner, DecisionID: rec.PendingDecisionID,
+			RequestedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
+		})
+		return tasktypes.PendingEvent{
+			EventID:         fmt.Sprintf("%s/decision_requested/%d/%s", rec.TaskID, rec.Generation, decisionJournalEventKey(rec.PendingDecisionID)),
+			Boundary:        string(protocol.BoundaryWorkerToActor),
+			TargetActorType: taskdomain.EventJournalTargetActorType,
+			TargetActorID:   rec.TaskID,
+			TargetMethod:    "task.decision_requested",
+			Payload:         payload,
+			CreatedAt:       nonZeroUTC(rec.UpdatedAt, d.clock),
+		}, true
+	}
+	if prevStatus == model.TaskStatusWaitingHuman {
+		return tasktypes.PendingEvent{}, false
+	}
+	payload, _ := json.Marshal(taskDecisionRequestedPayload{
+		TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
+		Owner: rec.Spec.Owner, RequestedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
+	})
+	return tasktypes.PendingEvent{
+		EventID:         fmt.Sprintf("%s/decision_requested/%d/a%d", rec.TaskID, rec.Generation, rec.Attempt),
+		Boundary:        string(protocol.BoundaryWorkerToActor),
+		TargetActorType: taskdomain.EventJournalTargetActorType,
+		TargetActorID:   rec.TaskID,
+		TargetMethod:    "task.decision_requested",
+		Payload:         payload,
+		CreatedAt:       nonZeroUTC(rec.UpdatedAt, d.clock),
+	}, true
+}
+
+const decisionJournalEscapePrefix = "a~"
+
+// decisionJournalEventKey keeps caller-supplied decision IDs injective with the
+// unnamed attempt marker namespace ("a<digits>"). Ordinary IDs remain stable;
+// only synthetic-looking IDs and already-escaped IDs receive the escape prefix.
+func decisionJournalEventKey(decisionID string) string {
+	if isSyntheticDecisionEventKey(decisionID) || strings.HasPrefix(decisionID, decisionJournalEscapePrefix) {
+		return decisionJournalEscapePrefix + decisionID
+	}
+	return decisionID
+}
+
+func isSyntheticDecisionEventKey(id string) bool {
+	if len(id) < 2 || id[0] != 'a' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *taskDeps) terminalEvent(dom *TaskDomain) (tasktypes.PendingEvent, bool) {
+	if dom.Terminal == nil || dom.Task == nil {
+		return tasktypes.PendingEvent{}, false
+	}
+	termKey := terminalJournalKey(dom.Terminal)
+	if termKey == dom.LastJournalTerminalKey {
+		return tasktypes.PendingEvent{}, false
+	}
+	dom.LastJournalTerminalKey = termKey
+	payload, _ := json.Marshal(taskTerminalPayload{
+		TaskID: dom.Terminal.TaskID, Generation: dom.Terminal.Generation,
+		Owner: dom.Task.Spec.Owner, Terminal: dom.Terminal,
+	})
+	return tasktypes.PendingEvent{
+		EventID:         fmt.Sprintf("%s/terminal/%d/%s", dom.Terminal.TaskID, dom.Terminal.Generation, dom.Terminal.Status),
+		Boundary:        string(protocol.BoundaryWorkerToActor),
+		TargetActorType: taskdomain.EventJournalTargetActorType,
+		TargetActorID:   dom.Terminal.TaskID,
+		TargetMethod:    "task.terminal",
+		Payload:         payload,
+		CreatedAt:       nonZeroUTC(dom.Terminal.FinishedAt, d.clock),
+	}, true
+}
+
+func terminalJournalKey(receipt *tasktypes.TerminalReceipt) string {
+	if receipt == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d|%s", receipt.TaskID, receipt.Generation, receipt.Status)
+}
+
+func terminalReason(receipt *tasktypes.TerminalReceipt) string {
+	if receipt == nil {
+		return ""
+	}
+	return receipt.TerminationReason
+}
+
+func nonZeroUTC(ts time.Time, clock func() time.Time) time.Time {
+	if !ts.IsZero() {
+		return ts.UTC()
+	}
+	if clock != nil {
+		return clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func (d *taskDeps) promoteAndDrainReadiness() {
 	locked := d.actor != nil && d.actor.turnMu.TryLock()
 	d.mirrorMu.Lock()
@@ -354,11 +633,12 @@ func (d *taskDeps) clearPendingPin() {
 }
 
 func (d *taskDeps) keepReminder(_ TaskCtrl, dom TaskDomain) bool {
-	return len(dom.PendingReleases) > 0
+	return len(dom.PendingReleases) > 0 || (d.journalNotifier != nil && len(dom.PendingJournalEvents) > 0)
 }
 
 func (d *taskDeps) needsRetry(env actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) bool {
-	return len(env.Outbox) > 0 || len(env.Domain.PendingReleases) > 0
+	return len(env.Outbox) > 0 || len(env.Domain.PendingReleases) > 0 ||
+		(d.journalNotifier != nil && len(env.Domain.PendingJournalEvents) > 0)
 }
 
 func (d *taskDeps) registerRetry(ctx context.Context) error {
@@ -403,6 +683,7 @@ func (d *taskDeps) afterCommit(ctx context.Context) {
 		return
 	}
 	d.processPendingReleases(ctx)
+	d.drainPendingJournalEvents(ctx)
 	d.syncTerminalSideEffects(ctx)
 }
 
@@ -420,6 +701,101 @@ func (d *taskDeps) processPendingReleases(ctx context.Context) {
 		}
 		d.actor.applyClosedRelease(ctx, work)
 	}
+}
+
+func (d *taskDeps) drainPendingJournalEvents(ctx context.Context) {
+	if d == nil || d.journalNotifier == nil || d.actor == nil {
+		return
+	}
+	if !d.drainingJournal.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.drainingJournal.Store(false)
+	for {
+		work := d.actor.pendingJournalWork(ctx)
+		if len(work) == 0 {
+			break
+		}
+		ackedIDs := make([]string, 0, len(work))
+		hadErr := false
+		for _, ev := range work {
+			if err := d.journalNotifier(ctx, ev); err != nil {
+				hadErr = true
+				break
+			}
+			ackedIDs = append(ackedIDs, ev.EventID)
+		}
+		if len(ackedIDs) > 0 {
+			if err := d.actor.ackJournalEvents(ctx, ackedIDs); err != nil {
+				hadErr = true
+			}
+		}
+		if hadErr {
+			break
+		}
+	}
+	d.unregisterRetryIfDrained(ctx)
+}
+
+func (d *taskDeps) unregisterRetryIfDrained(ctx context.Context) {
+	if d == nil || d.actor == nil || d.actor.ID() == "" {
+		return
+	}
+	d.actor.turnMu.Lock()
+	defer d.actor.turnMu.Unlock()
+	env, err := d.actor.loadEnvelope(ctx)
+	if err != nil {
+		return
+	}
+	if len(env.Outbox) > 0 || len(env.Domain.PendingEvents) > 0 || d.keepReminder(env.Control, env.Domain) {
+		return
+	}
+	d.unregisterRetry(ctx)
+}
+
+func (a *TaskActor) pendingJournalWork(ctx context.Context) []tasktypes.PendingEvent {
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	env, err := a.loadEnvelope(ctx)
+	if err != nil || len(env.Domain.PendingJournalEvents) == 0 {
+		return nil
+	}
+	return append([]tasktypes.PendingEvent(nil), env.Domain.PendingJournalEvents...)
+}
+
+func (a *TaskActor) ackJournalEvents(ctx context.Context, ackedIDs []string) error {
+	if len(ackedIDs) == 0 {
+		return nil
+	}
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	sm := a.GetStateManager()
+	if sm == nil {
+		return nil
+	}
+	env, err := a.loadEnvelope(ctx)
+	if err != nil {
+		return err
+	}
+	if len(env.Domain.PendingJournalEvents) == 0 {
+		return nil
+	}
+	acked := make(map[string]struct{}, len(ackedIDs))
+	for _, id := range ackedIDs {
+		acked[id] = struct{}{}
+	}
+	remaining := make([]tasktypes.PendingEvent, 0, len(env.Domain.PendingJournalEvents))
+	for _, ev := range env.Domain.PendingJournalEvents {
+		if _, ok := acked[ev.EventID]; ok {
+			continue
+		}
+		remaining = append(remaining, ev)
+	}
+	if len(remaining) == len(env.Domain.PendingJournalEvents) {
+		return nil
+	}
+	env.Domain.PendingJournalEvents = remaining
+	return a.saveEnvelope(ctx, sm, env.Control, env.Domain, env.Outbox, env.NextOutboxSeq)
 }
 
 func (d *taskDeps) syncTerminalSideEffects(ctx context.Context) {
@@ -578,7 +954,9 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 	if saveErr := a.saveEnvelope(ctx, sm, ctrl, dom, env.Outbox, env.NextOutboxSeq); saveErr != nil {
 		return
 	}
-	if len(env.Outbox) == 0 && len(dom.PendingEvents) == 0 && !deps.keepReminder(ctrl, dom) {
+	saved, loadErr := a.loadEnvelope(ctx)
+	if loadErr == nil && len(saved.Outbox) == 0 && len(saved.Domain.PendingEvents) == 0 &&
+		!deps.keepReminder(saved.Control, saved.Domain) {
 		deps.unregisterRetry(ctx)
 	}
 }

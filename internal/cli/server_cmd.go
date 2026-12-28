@@ -836,6 +836,10 @@ func newEmbeddedNibServer(
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize embedded nib decision store: %w", err)
 	}
+	eventJournal, err := nibserver.OpenEmbeddedEventJournal(stateDir, nibserver.EventJournalConfig{Clock: clock})
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize embedded nib event journal: %w", err)
+	}
 	dispatcher := &nibserver.Dispatcher{Interval: 200 * time.Millisecond, Clock: clock}
 	var tasks nibserver.TaskClient = nibserver.DaprTaskClient{ClientProvider: cpClientProvider}
 	if evacuations != nil {
@@ -872,12 +876,14 @@ func newEmbeddedNibServer(
 			HTTPPortProvider: httpPortProvider,
 			APITokenProvider: apiTokenProvider,
 		},
-		Dispatcher: dispatcher,
-		BlobStore:  env.blobStore,
-		Decisions:  decisionStore,
-		Clock:      clock,
+		Dispatcher:   dispatcher,
+		BlobStore:    env.blobStore,
+		Decisions:    decisionStore,
+		EventJournal: eventJournal,
+		Clock:        clock,
 	})
 	if err != nil {
+		_ = eventJournal.Close()
 		return nil, nil, fmt.Errorf("create embedded nib server: %w", err)
 	}
 	if err := nibSrv.StartPublic(ctx); err != nil {
@@ -1693,6 +1699,7 @@ func newDevServer(
 		nibControlClient = plane.client
 	}
 	terminalNotifier, readinessNotifier := nibPlaneNotifiers(plane)
+	journalNotifier := nibPlaneJournalNotifier(plane)
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
 		InternalAddr:             cfg.InternalAddr,
@@ -1731,12 +1738,16 @@ func newDevServer(
 				pinStore:          env.pinStore,
 				terminalNotifier:  terminalNotifier,
 				readinessNotifier: readinessNotifier,
+				journalNotifier:   journalNotifier,
 			})
 			return nil
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
+	}
+	if err := wireEmbeddedWorkerJournalIngestion(srv, plane); err != nil {
+		return nil, err
 	}
 	wireQCVerdictIngestion(srv)
 	if err := mountNibWorkerHandlers(srv, plane.worker, plane.oneShot); err != nil {
@@ -1757,6 +1768,28 @@ func wireQCVerdictIngestion(srv *server.Server) {
 	}
 	srv.Hub().SetOnQCVerdict(func(ctx context.Context, ev mcpserver.QCVerdictEventInput) {
 		_ = ingestor.RecordQCVerdict(ctx, ev)
+	})
+}
+
+func wireEmbeddedWorkerJournalIngestion(srv *server.Server, plane *nibWorkPlane) error {
+	if srv == nil || plane == nil || plane.server == nil {
+		return nil
+	}
+	svc := srv.InternalService()
+	if svc == nil {
+		return errors.New("embedded nib worker journal: internal service is not initialized")
+	}
+	topic := brand.DefaultSofa().WorkerEventsTopic()
+	sub, ingest := plane.server.WorkerLifecycleSubscription(topic, nibserver.EmbeddedWorkerJournalRoute)
+	return svc.AddTopicEventHandler(sub, func(ctx context.Context, event *common.TopicEvent) (bool, error) {
+		retry, err := ingest(ctx, event)
+		if err != nil {
+			return retry, err
+		}
+		if event == nil {
+			return false, nil
+		}
+		return false, srv.HandlePubSubEvent(ctx, topic, event.RawData)
 	})
 }
 
@@ -2214,6 +2247,7 @@ type controlPlaneActorOptions struct {
 	pinStore          artifact.PinStore
 	terminalNotifier  gentask.TerminalNotifier
 	readinessNotifier gentask.ReadinessNotifier
+	journalNotifier   gentask.JournalNotifier
 }
 
 // embeddedWorkerShutdownHandler forwards worker shutdown events to the embedded nib server.
@@ -2275,6 +2309,13 @@ func nibPlaneNotifiers(plane *nibWorkPlane) (gentask.TerminalNotifier, gentask.R
 	return plane.server.TaskTerminalNotifier(), plane.server.TaskReadinessNotifier()
 }
 
+func nibPlaneJournalNotifier(plane *nibWorkPlane) gentask.JournalNotifier {
+	if plane == nil || plane.server == nil {
+		return nil
+	}
+	return plane.server.TaskJournalNotifier()
+}
+
 func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions) {
 	reminders := &nibserver.DaprReminderScheduler{ClientProvider: opts.clientProvider}
 	publisher := &nibserver.DaprEventPublisher{ClientProvider: opts.clientProvider}
@@ -2308,6 +2349,7 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 			RelayPublisher:        opts.wiring.relayPublisher,
 			TerminalNotifier:      opts.terminalNotifier,
 			ReadinessNotifier:     opts.readinessNotifier,
+			JournalNotifier:       opts.journalNotifier,
 			HasDaprClient:         opts.clientProvider != nil,
 			SuppressNonDaprOutbox: true,
 		})
