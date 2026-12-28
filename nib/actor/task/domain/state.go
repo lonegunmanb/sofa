@@ -86,12 +86,16 @@ type TaskRecord struct {
 
 // State is the persisted TaskActor domain document.
 type State struct {
-	Task            *TaskRecord                `json:"task,omitempty"`
-	Tombstone       *tasktypes.Tombstone       `json:"tombstone,omitempty"`
-	Terminal        *tasktypes.TerminalReceipt `json:"terminal,omitempty"`
-	PendingReleases []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
-	PendingEvents   []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
-	NextEventSeq    uint64                     `json:"next_event_seq,omitempty"`
+	Task                   *TaskRecord                `json:"task,omitempty"`
+	Tombstone              *tasktypes.Tombstone       `json:"tombstone,omitempty"`
+	Terminal               *tasktypes.TerminalReceipt `json:"terminal,omitempty"`
+	PendingReleases        []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
+	PendingEvents          []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
+	NextEventSeq           uint64                     `json:"next_event_seq,omitempty"`
+	PendingJournalEvents   []tasktypes.PendingEvent   `json:"pending_journal_events,omitempty"` //nolint:tmgocheck // optional persisted journal queue
+	LastJournalStatus      model.TaskStatus           `json:"last_journal_status,omitempty"`
+	LastJournalDecisionID  string                     `json:"last_journal_decision_id,omitempty"`
+	LastJournalTerminalKey string                     `json:"last_journal_terminal_key,omitempty"`
 }
 
 // clearTaskLease drops the active lease identity along with the worker attribution

@@ -29,6 +29,9 @@ type TerminalNotifier func(receipt tasktypes.TerminalReceipt, owner model.OwnerR
 // lock. It must not fail the committed turn.
 type ReadinessNotifier func(payload tasktypes.ReadinessChangedPayload)
 
+// JournalNotifier delivers a committed task event to the event journal.
+type JournalNotifier func(ctx context.Context, ev tasktypes.PendingEvent) error
+
 // Options configures the generated TaskActor boundaries.
 type Options struct {
 	ClientProvider        func() daprclient.Client
@@ -39,6 +42,7 @@ type Options struct {
 	RelayPublisher        relay.Publisher
 	TerminalNotifier      TerminalNotifier
 	ReadinessNotifier     ReadinessNotifier
+	JournalNotifier       JournalNotifier
 	HasDaprClient         bool
 	SuppressNonDaprOutbox bool
 	Fallback              actorrt.FallbackHandler

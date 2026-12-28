@@ -31,6 +31,7 @@ type ActorHostConfig struct {
 	PinStore          artifact.PinStore
 	TerminalNotifier  gentask.TerminalNotifier
 	ReadinessNotifier gentask.ReadinessNotifier
+	JournalNotifier   gentask.JournalNotifier
 	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
 	// published to. Blank falls back to registry.DefaultWorkerEventsTopic.
 	WorkerEventsTopic string

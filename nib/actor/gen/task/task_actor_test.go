@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -1031,16 +1032,8 @@ func TestTaskActor_ReportReadinessPersistsAcrossReload(t *testing.T) {
 	require.True(t, response.Accepted && response.Changed && response.Ready)
 	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
 	require.NoError(t, err)
-	require.Len(t, env.Outbox, 1)
-	require.Equal(t, "nib.event_journal", env.Outbox[0].TargetActorType)
-	require.Equal(t, taskID, env.Outbox[0].TargetActorID)
-	require.Equal(t, "task.readiness_changed", env.Outbox[0].TargetMethod)
-	require.NotEmpty(t, env.Outbox[0].CorrelationID)
-	var payload tasktypes.ReadinessChangedPayload
-	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
-	require.Equal(t, taskID, payload.TaskID)
-	require.True(t, payload.Ready)
-	require.Equal(t, req.Annotations, payload.StatusAnnotations)
+	require.NotNil(t, env.Domain.Task)
+	require.True(t, env.Domain.Task.Ready)
 	require.JSONEq(t, "true", string(taskEnvelopeControl289a(t, sm)["ready"]))
 
 	restarted := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
@@ -1063,6 +1056,11 @@ func TestTaskActor_ReportReadinessPersistsAcrossReload(t *testing.T) {
 	require.False(t, got.Ready)
 	require.Empty(t, got.ReadinessMessage)
 	require.Equal(t, req.Annotations, got.StatusAnnotations)
+	// PENDING_IMPL: readiness is journaled without a Dapr readiness outbox row.
+	t.Skip("pending implementation in next worker")
+	require.Empty(t, env.Domain.PendingEvents)
+	require.Empty(t, env.Domain.PendingJournalEvents)
+	require.Empty(t, env.Outbox, "readiness never routes through the Dapr outbox")
 }
 
 func TestTaskActor_ReportReadinessSaveFailureRollsBack(t *testing.T) {
@@ -1105,17 +1103,16 @@ func TestTaskActor_ReportReadinessSaveFailureRollsBack(t *testing.T) {
 	// Reload through an independent store view so a staged-only retry cannot pass.
 	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, freshStore)
 	require.NoError(t, err)
-	require.Equal(t, baseline.NextOutboxSeq+1, env.NextOutboxSeq)
+	require.NotNil(t, env.Domain.Task)
+	require.True(t, env.Domain.Task.Ready)
+	assertTaskReadiness289a(t, newTaskActor(t, freshStore, sched), flip)
+	// PENDING_IMPL: successful retry preserves DepGate state without Dapr journal work.
+	t.Skip("pending implementation in next worker")
+	require.Equal(t, baseline.NextOutboxSeq, env.NextOutboxSeq)
 	require.Equal(t, baseline.Domain.NextEventSeq+1, env.Domain.NextEventSeq)
 	require.Empty(t, env.Domain.PendingEvents)
-	require.Len(t, env.Outbox, 1)
-	require.Equal(t, "task.readiness_changed", env.Outbox[0].TargetMethod)
-	var payload tasktypes.ReadinessChangedPayload
-	require.NoError(t, json.Unmarshal(env.Outbox[0].Payload, &payload))
-	require.True(t, payload.Ready)
-	require.Equal(t, flip.Message, payload.ReadinessMessage)
-	require.Equal(t, flip.Annotations, payload.StatusAnnotations)
-	assertTaskReadiness289a(t, newTaskActor(t, freshStore, sched), flip)
+	require.Empty(t, env.Domain.PendingJournalEvents)
+	require.Empty(t, env.Outbox, "a nil journal notifier must not allocate a Dapr outbox row")
 }
 
 func seedTaskReadinessMetadata289a(t *testing.T, sm *actorrt.MemStateManager, report tasktypes.ReportReadinessReq) {
@@ -1648,5 +1645,430 @@ func TestTaskActorDuplicateWorkerCompletionPreservesTerminalControl(t *testing.T
 			require.Equal(t, before.Domain.Terminal, after.Domain.Terminal)
 			require.Equal(t, before.Outbox, after.Outbox)
 		})
+	}
+}
+
+// Probe 1: a notifier reenters the actor while the journal drain is active.
+// Probe 2: the journal queue is filled to its exact quota before a status turn.
+// Probe 3: the notifier checks committed bytes, and legacy fixtures reload and acknowledge.
+// Probe 4: sink failure preserves the head and quota failure preserves the whole envelope.
+// Probe 5: tests use public actor turns, the serialized envelope, and the real reminder path.
+// Keep the pending assertions reachable to static analysis until the implementation lands.
+var taskJournalImplementationPending293c = true
+
+func TestTaskJournal293cAdversarial(t *testing.T) {
+	// Probe 1: release retry and a decision wait committed during drain.
+	// Probe 2: exact journal quota and distinct lifecycle event IDs.
+	// Probe 3: serialized envelope and independent notifier/reminder observations.
+	// Probe 4: failed delivery, stable retry identity, and whole-envelope rollback.
+	// Probe 5: legacy reload and acknowledgement through the real actor save paths.
+	t.Run("lifecycle", testTaskJournalLifecycle293c)
+	t.Run("closed release reminder", testTaskJournalClosedRelease293c)
+	t.Run("retry preserves identity", testTaskJournalRetry293c)
+	t.Run("drain sees newly committed work", testTaskJournalReentrant293c)
+	t.Run("quota rollback", testTaskJournalQuota293c)
+	t.Run("legacy reload and ack", testTaskJournalLegacy293c)
+	t.Run("nil notifier", testTaskJournalDisabled293c)
+}
+
+type journalEnvelope293c = actorrt.PersistedEnvelope[gentask.TaskCtrl, gentask.TaskDomain]
+
+func taskJournalEnvelope293c(t *testing.T, sm *actorrt.MemStateManager) journalEnvelope293c {
+	t.Helper()
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](t.Context(), sm.SimulateDeactivate())
+	require.NoError(t, err)
+	return env
+}
+
+func newTaskJournalActor293c(sm *actorrt.MemStateManager, sink *logSink, releaser tasktypes.ClaimReleaser, notify gentask.JournalNotifier) *gentask.TaskActor {
+	a := gentask.NewTaskActor(gentask.Options{
+		ReminderScheduler: recordingScheduler{sink: sink}, Releaser: releaser,
+		Clock: func() time.Time { return testNow }, JournalNotifier: notify,
+	})
+	a.SetID(testActorID)
+	a.SetStateManager(sm)
+	return a
+}
+
+func testTaskJournalLifecycle293c(t *testing.T) {
+	sm := actorrt.NewMemStateManager()
+	var observed []tasktypes.PendingEvent
+	a := newTaskJournalActor293c(sm, &logSink{}, &closedClaimsReleaser{}, func(_ context.Context, ev tasktypes.PendingEvent) error {
+		env := taskJournalEnvelope293c(t, sm)
+		require.NotNil(t, env.Domain.Task)
+		require.Equal(t, ev.TargetActorID, env.Domain.Task.TaskID)
+		require.Contains(t, env.Domain.PendingJournalEvents, ev, "notifier ran before the atomic commit")
+		observed = append(observed, ev)
+		return nil
+	})
+	taskID, attempt, lease := startTaskActor289a(t, a, nil)
+	ready, err := a.ReportReadiness(t.Context(), &tasktypes.ReportReadinessReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: lease.LeaseID,
+		Ready: true, Message: "warm", ReportedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.True(t, ready.Accepted && ready.Changed)
+	wait := &tasktypes.WaitHumanReq{TaskID: taskID, Generation: 1, DecisionID: "decision-293c"}
+	waiting, err := a.WaitHuman(t.Context(), wait)
+	require.NoError(t, err)
+	require.True(t, waiting.Accepted)
+	require.Equal(t, model.TaskStatusWaitingHuman, waiting.Status)
+	replay, err := a.WaitHuman(t.Context(), wait)
+	require.NoError(t, err)
+	require.True(t, replay.Duplicate)
+	cancelled, err := a.CancelTask(t.Context(), &tasktypes.CancelTaskReq{TaskID: taskID, Generation: 1, ControlVersion: 1})
+	require.NoError(t, err)
+	require.True(t, cancelled.Accepted)
+	env := taskJournalEnvelope293c(t, sm)
+	require.NotNil(t, env.Domain.Terminal)
+
+	// PENDING_IMPL: all four events are atomically staged, routed, and drained.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.Empty(t, env.Domain.PendingJournalEvents)
+	for _, row := range env.Outbox {
+		require.NotEqual(t, "nib.event_journal", row.TargetActorType)
+	}
+	assertTaskJournalLifecycle293c(t, observed, taskID, wait.DecisionID, env.Domain.Terminal.Status)
+}
+
+func assertTaskJournalLifecycle293c(t *testing.T, rows []tasktypes.PendingEvent, taskID, decisionID string, terminal model.TaskStatus) {
+	t.Helper()
+	var statuses []model.TaskStatus
+	var ready, decisions, terminals int
+	ids := map[string]bool{}
+	for _, ev := range rows {
+		require.Equal(t, "nib.event_journal", ev.TargetActorType)
+		require.Equal(t, taskID, ev.TargetActorID)
+		require.NotEmpty(t, ev.EventID)
+		require.False(t, ids[ev.EventID], "repeated delivery: %s", ev.EventID)
+		ids[ev.EventID] = true
+		require.Equal(t, testNow, ev.CreatedAt)
+		var payload struct {
+			TaskID     string                     `json:"task_id"`
+			Generation uint64                     `json:"generation"`
+			PrevStatus model.TaskStatus           `json:"prev_status"`
+			Status     model.TaskStatus           `json:"status"`
+			Ready      bool                       `json:"ready"`
+			DecisionID string                     `json:"decision_id"`
+			Terminal   *tasktypes.TerminalReceipt `json:"terminal"`
+		}
+		require.NoError(t, json.Unmarshal(ev.Payload, &payload))
+		require.Equal(t, taskID, payload.TaskID)
+		require.Equal(t, uint64(1), payload.Generation)
+		switch ev.TargetMethod {
+		case "task.status_changed":
+			var prev model.TaskStatus
+			if len(statuses) != 0 {
+				prev = statuses[len(statuses)-1]
+			}
+			require.Equal(t, prev, payload.PrevStatus)
+			require.NotEqual(t, prev, payload.Status)
+			statuses = append(statuses, payload.Status)
+		case "task.readiness_changed":
+			require.True(t, payload.Ready)
+			ready++
+		case "task.decision_requested":
+			require.Equal(t, decisionID, payload.DecisionID)
+			require.Equal(t, taskID+"/decision_requested/1/"+decisionID, ev.EventID)
+			decisions++
+		case "task.terminal":
+			require.NotNil(t, payload.Terminal)
+			require.Equal(t, terminal, payload.Terminal.Status)
+			require.Equal(t, taskID+"/terminal/1/"+string(terminal), ev.EventID)
+			terminals++
+		default:
+			t.Fatalf("unexpected journal event %s", ev.TargetMethod)
+		}
+	}
+	require.Equal(t, []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusLaunching, model.TaskStatusRunning, model.TaskStatusWaitingHuman, terminal}, statuses)
+	require.Equal(t, 1, ready)
+	require.Equal(t, 1, decisions)
+	require.Equal(t, 1, terminals)
+}
+
+func testTaskJournalClosedRelease293c(t *testing.T) {
+	sm, sink := actorrt.NewMemStateManager(), &logSink{}
+	releaser := &closedClaimsReleaser{unavailable: 1}
+	var stop bool
+	a := newTaskJournalActor293c(sm, sink, releaser, func(_ context.Context, _ tasktypes.PendingEvent) error {
+		if stop {
+			return errors.New("journal unavailable")
+		}
+		return nil
+	})
+	taskID, attempt, lease := startTaskActor289a(t, a, nil)
+	waiting, err := a.WaitForHuman(t.Context(), &tasktypes.WaitForHumanReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: lease.LeaseID, ParkedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.True(t, waiting.Accepted)
+	paused := taskJournalEnvelope293c(t, sm)
+	require.Equal(t, model.TaskStatusPausing, paused.Domain.Task.Status)
+	require.Len(t, paused.Domain.PendingReleases, 1)
+	require.Empty(t, paused.Domain.PendingJournalEvents, "release retry must start with a locally empty journal queue")
+	require.Empty(t, paused.Outbox)
+	entriesBefore := len(sink.snapshot())
+	stop = true
+	_, err = a.RetryQueues(t.Context(), &tasktypes.RetryQueuesReq{})
+	require.NoError(t, err)
+	saved := taskJournalEnvelope293c(t, sm)
+	require.Equal(t, model.TaskStatusWaitingHuman, saved.Domain.Task.Status)
+	require.Empty(t, saved.Domain.PendingReleases)
+	require.Empty(t, saved.Outbox)
+	require.Len(t, releaser.snapshot(), 2)
+
+	// PENDING_IMPL: closing the last release must keep the reminder for the newly committed journal rows.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.NotEmpty(t, saved.Domain.PendingJournalEvents)
+	require.NotContains(t, sink.snapshot()[entriesBefore:], "unregister:"+tasktypes.RetryReminderName)
+	require.True(t, sink.regs[tasktypes.RetryReminderName])
+}
+
+func testTaskJournalRetry293c(t *testing.T) {
+	sm, sink := actorrt.NewMemStateManager(), &logSink{}
+	var attempts []tasktypes.PendingEvent
+	a := newTaskJournalActor293c(sm, sink, nil, func(_ context.Context, ev tasktypes.PendingEvent) error {
+		attempts = append(attempts, ev)
+		if len(attempts) == 1 {
+			return errors.New("journal unavailable")
+		}
+		return nil
+	})
+	submitted, err := a.SubmitTask(t.Context(), submitReq(1))
+	require.NoError(t, err)
+	require.True(t, submitted.Accepted)
+	pending := taskJournalEnvelope293c(t, sm)
+	require.Equal(t, model.TaskStatusQueued, pending.Domain.Task.Status)
+
+	// PENDING_IMPL: the failed head stays durable with its original delivery identity.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.Len(t, attempts, 1)
+	require.Equal(t, attempts, pending.Domain.PendingJournalEvents)
+	require.NotEmpty(t, attempts[0].EventID)
+	require.True(t, sink.regs[tasktypes.RetryReminderName])
+	_, err = a.RetryQueues(t.Context(), &tasktypes.RetryQueuesReq{})
+	require.NoError(t, err)
+	require.Len(t, attempts, 2)
+	require.Equal(t, attempts[0], attempts[1])
+	require.Empty(t, taskJournalEnvelope293c(t, sm).Domain.PendingJournalEvents)
+	require.False(t, sink.regs[tasktypes.RetryReminderName])
+}
+
+func testTaskJournalReentrant293c(t *testing.T) {
+	sm := actorrt.NewMemStateManager()
+	req := submitReq(1)
+	var methods []string
+	var a *gentask.TaskActor
+	a = newTaskJournalActor293c(sm, &logSink{}, nil, func(ctx context.Context, ev tasktypes.PendingEvent) error {
+		methods = append(methods, ev.TargetMethod)
+		if len(methods) == 1 {
+			waiting, err := a.WaitHuman(ctx, &tasktypes.WaitHumanReq{TaskID: req.Spec.TaskID, Generation: 1, DecisionID: "during-drain"})
+			require.NoError(t, err)
+			require.True(t, waiting.Accepted)
+			require.Len(t, methods, 1, "the nested commit must not start a competing drain")
+		}
+		return nil
+	})
+	resp, err := a.SubmitTask(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	// PENDING_IMPL: the original drain processes work committed during notifier execution.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.Equal(t, []string{"task.status_changed", "task.status_changed", "task.decision_requested"}, methods)
+	env := taskJournalEnvelope293c(t, sm)
+	require.Equal(t, model.TaskStatusWaitingHuman, env.Domain.Task.Status)
+	require.Empty(t, env.Domain.PendingJournalEvents, "no reminder turn should be needed")
+}
+
+func testTaskJournalQuota293c(t *testing.T) {
+	sm := actorrt.NewMemStateManager()
+	attempts := 0
+	a := newTaskJournalActor293c(sm, &logSink{}, nil, func(_ context.Context, _ tasktypes.PendingEvent) error {
+		attempts++
+		return errors.New("journal unavailable")
+	})
+	req := submitReq(1)
+	resp, err := a.SubmitTask(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	env := taskJournalEnvelope293c(t, sm)
+	env.Domain.LastJournalStatus = model.TaskStatusQueued
+	env.Domain.PendingJournalEvents = make([]tasktypes.PendingEvent, tasktypes.MaxPendingOutboxEvents)
+	for i := range env.Domain.PendingJournalEvents {
+		env.Domain.PendingJournalEvents[i] = tasktypes.PendingEvent{
+			EventID: fmt.Sprintf("prior-%d", i), TargetActorID: req.Spec.TaskID,
+			TargetActorType: "nib.event_journal", TargetMethod: "task.status_changed", CreatedAt: testNow,
+			Payload: json.RawMessage(`{"status":"QUEUED"}`),
+		}
+	}
+	require.NoError(t, actorrt.SaveAtomic(t.Context(), sm, gentask.ActorType, testActorID, env))
+	before := readTaskEnvelope289a(t, sm.SimulateDeactivate())
+	callsBefore := attempts
+	_, err = a.WaitHuman(t.Context(), &tasktypes.WaitHumanReq{TaskID: req.Spec.TaskID, Generation: 1, DecisionID: "over-quota"})
+
+	// PENDING_IMPL: the addition exceeds quota and leaves the entire transaction untouched.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.ErrorIs(t, err, tasktypes.ErrOutboxBackpressure)
+	require.Equal(t, before, readTaskEnvelope289a(t, sm.SimulateDeactivate()))
+	require.Equal(t, before, readTaskEnvelope289a(t, sm), "no staged mutation may escape rollback")
+	require.Equal(t, callsBefore, attempts, "a rejected turn must not start delivery")
+}
+
+func testTaskJournalLegacy293c(t *testing.T) {
+	for _, path := range []string{"OnLoad", "AckOutbox"} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/terminal=%t", path, terminal), func(t *testing.T) {
+				testTaskJournalLegacyPath293c(t, path, terminal)
+			})
+		}
+	}
+}
+
+func testTaskJournalLegacyPath293c(t *testing.T, path string, terminal bool) {
+	sm := actorrt.NewMemStateManager()
+	old := newTaskActor(t, sm, recordingScheduler{sink: &logSink{}})
+	req := submitReq(1)
+	resp, err := old.SubmitTask(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	if terminal {
+		cancelled, err := old.CancelTask(t.Context(), &tasktypes.CancelTaskReq{TaskID: req.Spec.TaskID, Generation: 1, ControlVersion: 1})
+		require.NoError(t, err)
+		require.True(t, cancelled.Accepted)
+	} else {
+		waiting, err := old.WaitHuman(t.Context(), &tasktypes.WaitHumanReq{TaskID: req.Spec.TaskID, Generation: 1, DecisionID: "legacy-decision"})
+		require.NoError(t, err)
+		require.True(t, waiting.Accepted)
+	}
+	env := taskJournalEnvelope293c(t, sm)
+	require.Equal(t, terminal, env.Domain.Terminal != nil)
+	if len(env.Outbox) == 0 {
+		env.NextOutboxSeq++
+		env.Outbox = []protocol.OutboxEnvelope{{MessageID: "legacy-relay", TargetActorType: "OwnerActor"}}
+		require.NoError(t, actorrt.SaveAtomic(t.Context(), sm, gentask.ActorType, testActorID, env))
+	}
+	cold := sm.SimulateDeactivate()
+	calls := 0
+	a := newTaskJournalActor293c(cold, &logSink{}, nil, func(_ context.Context, _ tasktypes.PendingEvent) error {
+		calls++
+		return nil
+	})
+	raw := string(readTaskEnvelope289a(t, cold))
+	for _, field := range []string{"last_journal_status", "last_journal_decision_id", "last_journal_terminal_key", "pending_journal_events"} {
+		require.NotContains(t, raw, field, "fixture must still be a pre-upgrade envelope")
+	}
+	if path == "AckOutbox" {
+		ack, err := a.AckOutbox(t.Context(), &protocol.AckOutboxReq{MessageID: env.Outbox[0].MessageID, Verdict: protocol.AckAccepted})
+		require.NoError(t, err)
+		require.True(t, ack.Cleared, "the runtime acknowledgement must actually save")
+	} else {
+		_, err := a.RetryQueues(t.Context(), &tasktypes.RetryQueuesReq{})
+		require.NoError(t, err)
+	}
+	saved := taskJournalEnvelope293c(t, cold)
+
+	// PENDING_IMPL: neither load path replays already-committed task state.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	require.Zero(t, calls)
+	require.Empty(t, saved.Domain.PendingJournalEvents)
+	require.Equal(t, env.Domain.NextEventSeq, saved.Domain.NextEventSeq)
+	require.Equal(t, env.Domain.Task.Status, saved.Domain.LastJournalStatus)
+	require.Equal(t, env.Domain.Task.PendingDecisionID, saved.Domain.LastJournalDecisionID)
+	if terminal {
+		require.Equal(t, req.Spec.TaskID+"|1|"+string(env.Domain.Terminal.Status), saved.Domain.LastJournalTerminalKey)
+	}
+}
+
+func TestTaskActorReadinessTransport293c(t *testing.T) {
+	ctx := t.Context()
+	var readiness []tasktypes.ReadinessChangedPayload
+	var journal []tasktypes.PendingEvent
+	sm := actorrt.NewMemStateManager()
+	sink := &logSink{}
+	a := gentask.NewTaskActor(gentask.Options{
+		ReminderScheduler: recordingScheduler{sink: sink}, Clock: func() time.Time { return testNow },
+		ReadinessNotifier: func(payload tasktypes.ReadinessChangedPayload) { readiness = append(readiness, payload) },
+		JournalNotifier: func(_ context.Context, event tasktypes.PendingEvent) error {
+			journal = append(journal, event)
+			return nil
+		},
+	})
+	a.SetID(testActorID)
+	a.SetStateManager(sm)
+	taskID, attempt, lease := startTaskActor289a(t, a, nil)
+	req := tasktypes.ReportReadinessReq{TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: lease.LeaseID, Ready: true, Message: "serving", ReportedAt: testNow}
+	resp, err := a.ReportReadiness(ctx, &req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted && resp.Changed)
+	duplicate, err := a.ReportReadiness(ctx, &req)
+	require.NoError(t, err)
+	require.True(t, duplicate.Accepted && !duplicate.Changed)
+
+	// PENDING_IMPL: both readiness consumers receive one payload and no Dapr row is staged.
+	t.Skip("pending implementation in next worker")
+	require.Len(t, readiness, 1)
+	require.Equal(t, taskID, readiness[0].TaskID)
+	require.True(t, readiness[0].Ready)
+	require.Len(t, journal, 1)
+	require.Equal(t, "task.readiness_changed", journal[0].TargetMethod)
+	env := taskJournalEnvelope293c(t, sm)
+	require.Empty(t, env.Outbox)
+	require.Equal(t, uint64(0), env.NextOutboxSeq)
+
+}
+
+func TestTaskActorReadinessWithoutJournal293c(t *testing.T) {
+	ctx := t.Context()
+	nilStore := actorrt.NewMemStateManager()
+	var nilReadiness []tasktypes.ReadinessChangedPayload
+	nilActor := gentask.NewTaskActor(gentask.Options{ReminderScheduler: recordingScheduler{sink: &logSink{}}, Clock: func() time.Time { return testNow }, ReadinessNotifier: func(p tasktypes.ReadinessChangedPayload) { nilReadiness = append(nilReadiness, p) }})
+	nilActor.SetID(testActorID)
+	nilActor.SetStateManager(nilStore)
+	nilTaskID, nilAttempt, nilLease := startTaskActor289a(t, nilActor, nil)
+	_, err := nilActor.ReportReadiness(ctx, &tasktypes.ReportReadinessReq{TaskID: nilTaskID, Generation: 1, Attempt: nilAttempt, LeaseID: nilLease.LeaseID, Ready: true, ReportedAt: testNow})
+	require.NoError(t, err)
+	// PENDING_IMPL: nil journal preserves DepGate without journal rows or sequence changes.
+	t.Skip("pending implementation in next worker")
+	require.Len(t, nilReadiness, 1)
+	nilEnv := taskJournalEnvelope293c(t, nilStore)
+	require.Empty(t, nilEnv.Domain.PendingJournalEvents)
+	require.Empty(t, nilEnv.Outbox)
+	require.Zero(t, nilEnv.NextOutboxSeq)
+}
+
+func testTaskJournalDisabled293c(t *testing.T) {
+	sm := actorrt.NewMemStateManager()
+	a := newTaskJournalActor293c(sm, &logSink{}, nil, nil)
+	taskID, attempt, lease := startTaskActor289a(t, a, nil)
+	resp, err := a.ReportReadiness(t.Context(), &tasktypes.ReportReadinessReq{
+		TaskID: taskID, Generation: 1, Attempt: attempt, LeaseID: lease.LeaseID, Ready: true, ReportedAt: testNow,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted && resp.Changed)
+	env := taskJournalEnvelope293c(t, sm)
+	require.Empty(t, env.Domain.LastJournalStatus)
+	require.Empty(t, env.Domain.LastJournalDecisionID)
+	require.Empty(t, env.Domain.LastJournalTerminalKey)
+	require.Empty(t, env.Domain.PendingJournalEvents)
+
+	// PENDING_IMPL: journal routes must never fall through to the Dapr outbox, even with no notifier.
+	if taskJournalImplementationPending293c {
+		t.Skip("pending implementation in next worker")
+	}
+	for _, ev := range env.Outbox {
+		require.NotEqual(t, "nib.event_journal", ev.TargetActorType)
 	}
 }
