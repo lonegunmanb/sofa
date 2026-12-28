@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import * as api from './api/client'
 import { currentRoute, navigate, type Route } from './router'
 import CatalogView from './views/CatalogView.vue'
+import RunDetailView from './views/RunDetailView.vue'
 import RunsView from './views/RunsView.vue'
 import WorkersView from './views/WorkersView.vue'
 
@@ -89,10 +90,12 @@ onUnmounted(() => {
 
     <main class="route-shell">
       <RunsView v-if="route.name === 'runs'" :auth-version="authVersion" />
-      <section v-else-if="route.name === 'run-detail'" data-testid="run-detail-view" class="placeholder">
-        <h1>Run {{ route.runId }}</h1>
-        <p v-if="route.taskId !== undefined">Selected task: {{ route.taskId }}</p>
-      </section>
+      <RunDetailView
+        v-else-if="route.name === 'run-detail'"
+        :run-id="route.runId"
+        :selected-task-id="route.taskId"
+        :auth-version="authVersion"
+      />
       <CatalogView v-else-if="route.name === 'catalog'" :auth-version="authVersion" />
       <WorkersView v-else-if="route.name === 'workers'" :auth-version="authVersion" />
     </main>
@@ -173,9 +176,5 @@ button.active {
 
 .route-shell {
   padding: 1.5rem 1.25rem;
-}
-
-.placeholder h1 {
-  margin-top: 0;
 }
 </style>

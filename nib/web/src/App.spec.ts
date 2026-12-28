@@ -6,6 +6,7 @@ import appSource from './App.vue?raw'
 import styleSource from './style.css?raw'
 import * as api from './api/client'
 import CatalogView from './views/CatalogView.vue'
+import RunDetailView from './views/RunDetailView.vue'
 import RunsView from './views/RunsView.vue'
 import WorkersView from './views/WorkersView.vue'
 
@@ -17,7 +18,14 @@ const routes = [
 
 function stubViewIO() {
   const fetch = vi.fn((path: string, _init?: RequestInit) => {
-    switch (new URL(path, location.href).pathname) {
+    const pathname = new URL(path, location.href).pathname
+    switch (pathname) {
+      case '/api/v1/runs/r1/topology':
+      case '/api/v1/runs/detail-id/topology':
+        return Promise.resolve(Response.json({
+          run: { run_id: pathname.split('/')[4], namespace: 'team', status: 'PLANNED', created_at: '', updated_at: '' },
+          nodes: [], edges: [],
+        }))
       case '/api/v1/runs': return Promise.resolve(Response.json({ runs: [] }))
       case '/api/v1/catalog': return Promise.resolve(Response.json({ schemas: [] }))
       case '/api/v1/workers': return Promise.resolve(Response.json({ workers: [], pending_queue_depth: 0, pending_claims: [] }))
@@ -102,7 +110,7 @@ describe('App shell', () => {
     expect(wrapper.text()).toContain('nib')
   })
 
-  it('shows navigation and updates the route placeholder', async () => {
+  it('shows navigation and updates the active view', async () => {
     const wrapper = mountApp()
     expect(wrapper.get('nav').text()).toContain('Runs')
     expect(wrapper.find('[data-testid="runs-view"]').exists()).toBe(true)
@@ -203,7 +211,7 @@ describe('App shell', () => {
 })
 
 describe('Stage 17 global routes', () => {
-  it('mounts the real view for each route and keeps run detail as a separate placeholder', async () => {
+  it('mounts the real view for each route and forwards the run-detail route props', async () => {
     const wrapper = mountApp()
     expect(wrapper.findComponent(RunsView).exists()).toBe(true)
     for (const target of [routes[1], routes[2], routes[0]]) {
@@ -217,7 +225,9 @@ describe('Stage 17 global routes', () => {
     history.pushState(null, '', '/runs/detail-id?task=task-id')
     window.dispatchEvent(new PopStateEvent('popstate'))
     await nextTick()
-    expect(wrapper.get('[data-testid="run-detail-view"]').text()).toContain('Selected task: task-id')
+    expect(wrapper.getComponent(RunDetailView).props()).toMatchObject({
+      runId: 'detail-id', selectedTaskId: 'task-id', authVersion: 0,
+    })
     for (const { component } of routes) expect(wrapper.findComponent(component).exists()).toBe(false)
   })
 
@@ -252,4 +262,49 @@ describe('Stage 17 global routes', () => {
       expect(authorizations()).toEqual([null, 'Bearer fixture-token', null])
     })
   }
+})
+
+
+describe('Stage 17 run detail route', () => {
+  it('forwards /runs/r1?task=t2 and propagates authVersion on save and clear', async () => {
+    history.replaceState(null, '', '/runs/r1?task=t2')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    const wrapper = mountApp()
+    const view = wrapper.getComponent(RunDetailView)
+    expect(view.props()).toMatchObject({ runId: 'r1', selectedTaskId: 't2', authVersion: 0 })
+
+    await clickButton(wrapper, 'Token')
+    await wrapper.get('input[type="password"]').setValue('fixture-token')
+    await clickButton(wrapper, 'Save token')
+    expect(wrapper.getComponent(RunDetailView).element === view.element).toBe(true)
+    expect(view.props()).toMatchObject({ runId: 'r1', selectedTaskId: 't2', authVersion: 1 })
+
+    if (!wrapper.find('input[type="password"]').exists()) await clickButton(wrapper, 'Token')
+    await clickButton(wrapper, 'Clear token')
+    expect(wrapper.getComponent(RunDetailView).element === view.element).toBe(true)
+    expect(view.props()).toMatchObject({ runId: 'r1', selectedTaskId: 't2', authVersion: 2 })
+  })
+})
+
+it('refetches the same run topology with the new authorization after Save and Clear', async () => {
+  history.replaceState(null, '', '/runs/r1?task=t2')
+  window.dispatchEvent(new PopStateEvent('popstate'))
+  const fetch = stubViewIO()
+  const wrapper = mountApp()
+  const authorizations = () => fetch.mock.calls
+    .filter(([url]) => new URL(url, location.href).pathname === '/api/v1/runs/r1/topology')
+    .map(([, init]) => new Headers(init?.headers).get('Authorization'))
+  await flushPromises()
+  expect(authorizations()).toEqual([null])
+
+  await clickButton(wrapper, 'Token')
+  await wrapper.get('input[type="password"]').setValue('fixture-token')
+  await clickButton(wrapper, 'Save token')
+  await flushPromises()
+  expect(authorizations()).toEqual([null, 'Bearer fixture-token'])
+  if (!wrapper.find('input[type="password"]').exists()) await clickButton(wrapper, 'Token')
+  await clickButton(wrapper, 'Clear token')
+  await flushPromises()
+  expect(authorizations()).toEqual([null, 'Bearer fixture-token', null])
+  expect(location.search).toBe('?task=t2')
 })
