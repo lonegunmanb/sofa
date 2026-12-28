@@ -10,11 +10,12 @@ import (
 )
 
 // renderActorModule regenerates the single-actor TLA+ module for one shipped
-// contract. Reading contracts/actors instead of a copy keeps these regressions
-// pinned to the bytes the generator writes to verification/tla/generated.
+// contract. Reading repository-root-relative contract paths instead of a copy
+// keeps these regressions pinned to the bytes the generator writes to
+// verification/tla/generated.
 func renderActorModule(t *testing.T, specPath string) string {
 	t.Helper()
-	ir, issues, err := specgen.Check(filepath.Join("..", "..", "contracts", "actors", specPath))
+	ir, issues, err := specgen.Check(filepath.Join("..", "..", specPath))
 	if err != nil {
 		t.Fatalf("specgen.Check(%s): %v", specPath, err)
 	}
@@ -39,7 +40,7 @@ var (
 // stale <<arg1, arg2>> pair stayed live and multiplied the reachable state graph.
 // A transition back to IDLE must reset every argument to its initial "none".
 func TestGenTLA_IdleStageZeroTransitionResetsStageZeroArgs(t *testing.T) {
-	module := renderActorModule(t, "merge_spec.go")
+	module := renderActorModule(t, "contracts/actors/merge_spec.go")
 
 	argsByAction := make(map[string]map[string]struct{})
 	for _, match := range sfArgVarPattern.FindAllStringSubmatch(module, -1) {
@@ -97,7 +98,7 @@ func TestGenTLA_MaxOutboxDefaultsAndHonoursBound(t *testing.T) {
 		t.Fatalf("an unbound spec must keep the default outbox depth:\n%s", def)
 	}
 
-	merge := renderActorModule(t, "merge_spec.go")
+	merge := renderActorModule(t, "contracts/actors/merge_spec.go")
 	if !strings.Contains(merge, "MaxOutbox == 1") {
 		t.Fatalf("merge_spec.go declares //tla:bound MaxOutbox = 1, so the override must win:\n%s", merge)
 	}
@@ -113,7 +114,7 @@ func TestGenTLA_MaxOutboxDefaultsAndHonoursBound(t *testing.T) {
 // Stage0/Resume pair of a SingleFlight chain and a reminder-driven action - may
 // be declared fair.
 func TestGenTLA_FairnessStaysOffExternalRPCs(t *testing.T) {
-	registry := renderActorModule(t, "registry_spec.go")
+	registry := renderActorModule(t, "nib/contracts/registry/registry_spec.go")
 	if strings.Contains(registry, "sf_") {
 		t.Fatalf("ClaimSlot and ReportProbeResults are out-of-turn fenced RPCs, so they must not be\n"+
 			"modelled as SingleFlight chains (that leaves the stage unreachable and the\n"+
@@ -133,7 +134,7 @@ func TestGenTLA_FairnessStaysOffExternalRPCs(t *testing.T) {
 		}
 	}
 
-	merge := renderActorModule(t, "merge_spec.go")
+	merge := renderActorModule(t, "contracts/actors/merge_spec.go")
 	// Every fair action here belongs to a SingleFlight chain.
 	for _, match := range regexp.MustCompile(`WF_vars\(([A-Za-z0-9_]+)\)`).FindAllStringSubmatch(merge, -1) {
 		name := match[1]

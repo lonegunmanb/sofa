@@ -745,7 +745,7 @@ func TestResolveActorGoPackageFindsNibGenTree(t *testing.T) {
 func TestCommittedRegistryActorResolvesToNibPackage(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
-	spec := filepath.Join(root, "contracts", "actors", "registry_spec.go")
+	spec := filepath.Join(root, "nib", "contracts", "registry", "registry_spec.go")
 	units := parseUnits(t, spec)
 
 	dir, err := resolveActorGoPackage(root, units[0].ir, mustGenerate(t, units[0]))

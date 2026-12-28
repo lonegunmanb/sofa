@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	stage15TaskRegistryCompose    = "contracts/actors/task_registry_compose.go"
+	stage15TaskRegistryCompose    = "nib/contracts/taskregistry/task_registry_compose.go"
 	stage15TaskRegistryMaxStates  = 800000
 	stage15TaskRegistryStaleGuard = `    /\ c \notin queued
     /\ ~HasNewerActiveOrQueued(c)

@@ -1,4 +1,4 @@
-package actors
+package controllertask
 
 import "github.com/lonegunmanb/sofa/nib/actorspec"
 
@@ -7,7 +7,7 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 // boundaries explicit, and the verified 16-action Next keeps a retained
 // TerminalReceipt until an explicit acknowledgement or expiry.
 //
-//sofa:compose name=ControllerTask pattern=controller_task specs=controller_participant.go,task_spec.go
+//sofa:compose name=ControllerTask pattern=controller_task specs=controller_participant.go,../task/task_spec.go
 //tla:model_set Tasks = {t1, t2}
 //tla:bound MaxTime = 8
 //tla:bound MaxExecutions = 2

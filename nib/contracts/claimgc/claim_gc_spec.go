@@ -30,7 +30,7 @@
 // collection. Explicit-IssuedAt callers use the prunable fence. MaxNow now runs
 // beyond the whole retention window, so TLC checks replay rejection after both
 // the ClosedClaims tombstone and any prunable evidence are gone.
-package actors
+package claimgc
 
 import (
 	"time"

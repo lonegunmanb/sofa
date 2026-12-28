@@ -1,4 +1,4 @@
-package actors
+package taskworker
 
 import "github.com/lonegunmanb/sofa/nib/actorspec"
 
@@ -7,7 +7,7 @@ import "github.com/lonegunmanb/sofa/nib/actorspec"
 // cluster. The cross-directory specs= reference binds TaskActor with the
 // pure memory-machine TaskWorkerActor spec under nib/contracts/workerstate.
 //
-//sofa:compose name=TaskWorkerCluster pattern=task_worker specs=task_spec.go,../../nib/contracts/workerstate/worker_state_spec.go
+//sofa:compose name=TaskWorkerCluster pattern=task_worker specs=../task/task_spec.go,../workerstate/worker_state_spec.go
 //tla:model_set Attempts = {a1, a2}
 //tla:model_set Processes = {p1, p2}
 //tla:wire_reply StartTask = {Accepted, Duplicate, Stale}

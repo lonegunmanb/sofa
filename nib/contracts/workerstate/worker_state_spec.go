@@ -161,7 +161,7 @@ func OnBeginReserve(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapSet(&ctrl.SlotAborted, req.Key, false)
 			actorspec.MapSet(&ctrl.SlotPaused, req.Key, false)
 			actorspec.MapSet(&ctrl.DrainEntryActive, req.Key, false)
-			ctrl.ActiveCount = ctrl.ActiveCount + 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount + 1
 		}
 	case ReserveDuplicate, ReserveStaleProcess, ReserveCapacityFull, ReserveUnsupportedExecutor, ReserveInvalidInput, ReserveDraining:
 	}
@@ -211,7 +211,7 @@ func OnCommitLaunch(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
-			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount - 1
 			if !actorspec.MapGet(ctrl.Completed, req.Key) {
 				if len(ctrl.CompletedOrder) >= ctrl.LedgerLimit && len(ctrl.CompletedOrder) > 0 {
 					evicted := actorspec.SeqHead(ctrl.CompletedOrder)
@@ -244,7 +244,7 @@ func OnRollbackReserve(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateD
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
-			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount - 1
 		}
 	case RollbackIgnored:
 	}
@@ -299,7 +299,7 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.SlotPaused, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
-			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount - 1
 			if !actorspec.MapGet(ctrl.Completed, req.Key) {
 				if len(ctrl.CompletedOrder) >= ctrl.LedgerLimit && len(ctrl.CompletedOrder) > 0 {
 					evicted := actorspec.SeqHead(ctrl.CompletedOrder)
@@ -324,7 +324,7 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			actorspec.MapDelete(&ctrl.ExecCount, req.Key, 0)
-			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount - 1
 		}
 	case SettleFenced:
 		if ctrl.Initialized && req.ProcessID == ctrl.CurrentProcess &&
@@ -338,7 +338,7 @@ func OnSettleActive(s *actorspec.Ctx, ctrl *WorkerStateCtrl, dom WorkerStateDoma
 			actorspec.MapDelete(&ctrl.DrainEntryActive, req.Key, false)
 			actorspec.MapDelete(&ctrl.DrainExplicitAbort, req.Key, false)
 			actorspec.MapDelete(&ctrl.ExecCount, req.Key, 0)
-			ctrl.ActiveCount = ctrl.ActiveCount - 1 //nolint:gocritic // actorspec TLA+ backend only lowers binary addition, not ++/--
+			ctrl.ActiveCount = ctrl.ActiveCount - 1
 		}
 	case SettleNotFound:
 	}

@@ -41,7 +41,8 @@ func mutateCompose(t *testing.T, old, new string) string {
 	}
 	dir := t.TempDir()
 	// The participant specs are resolved relative to the compose file, so the
-	// mutated copy needs them next to it.
+	// mutated copy needs them next to it. Cross-directory specs= entries are
+	// flattened to their base names to match the copied participant files.
 	unit, err := specgen.ParseComposeFile(composeFixturePath)
 	if err != nil {
 		t.Fatalf("ParseComposeFile(%s): %v", composeFixturePath, err)
@@ -55,8 +56,14 @@ func mutateCompose(t *testing.T, old, new string) string {
 			t.Fatalf("copy participant %s: %v", participant.Spec, err)
 		}
 	}
+	mutated := bytes.Replace(src, []byte(old), []byte(new), 1)
+	for _, raw := range unit.Specs {
+		if base := filepath.Base(raw); base != raw {
+			mutated = bytes.Replace(mutated, []byte(raw), []byte(base), 1)
+		}
+	}
 	path := filepath.Join(dir, "compose.go")
-	if err := os.WriteFile(path, bytes.Replace(src, []byte(old), []byte(new), 1), 0o644); err != nil {
+	if err := os.WriteFile(path, mutated, 0o644); err != nil {
 		t.Fatalf("write mutated compose file: %v", err)
 	}
 	return path

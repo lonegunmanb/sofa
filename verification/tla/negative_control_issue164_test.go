@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	issue164DispatcherSpecPath  = "contracts/actors/dispatcher_registry_spec.go"
+	issue164DispatcherSpecPath  = "nib/contracts/dispatcherregistry/dispatcher_registry_spec.go"
 	issue164DispatcherMaxStates = 150000
 	issue164FormalTimeout       = 5 * time.Minute
 )
