@@ -18,6 +18,7 @@ const (
 
 // TaskEvent is one fenced work-plane event emitted by a nib worker for a specific task assignment.
 type TaskEvent struct {
+	Namespace  string          `json:"namespace,omitempty"`
 	EventID    string          `json:"event_id,omitempty"`
 	TaskID     string          `json:"task_id"`
 	Generation uint64          `json:"generation"`
