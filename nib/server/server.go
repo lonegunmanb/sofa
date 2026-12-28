@@ -92,19 +92,26 @@ type Server struct {
 	stopDone        chan struct{}
 	stopErr         error
 
-	mu              sync.Mutex
-	started         bool
-	publicStarted   bool
-	internalStarted bool
-	publicLn        net.Listener
-	publicHTTP      *http.Server
-	publicAddr      string
-	internalAddr    string
-	internalErr     chan error
-	publicErr       chan error
-	taskEvents      *task.TaskEventBuffer
-	taskEventsOnce  sync.Once
-	resumeReplays   map[resumeReplayKey]resumeReplayEntry
+	mu                sync.Mutex
+	started           bool
+	publicStarted     bool
+	internalStarted   bool
+	publicLn          net.Listener
+	publicHTTP        *http.Server
+	publicAddr        string
+	internalAddr      string
+	internalErr       chan error
+	publicErr         chan error
+	taskEvents        *task.TaskEventBuffer
+	taskEventsOnce    sync.Once
+	taskEventIngestMu sync.Mutex
+	// afterTaskEventAppend is a deterministic test hook: task event ingestion
+	// invokes it after TaskEventBuffer.Append accepts an event and before
+	// TaskStageAggregator.Observe projects it.
+	afterTaskEventAppend func()
+	stages               *TaskStageAggregator
+	stagesOnce           sync.Once
+	resumeReplays        map[resumeReplayKey]resumeReplayEntry
 
 	gateMu             sync.Mutex
 	gateActionMu       sync.Mutex
@@ -162,6 +169,9 @@ func New(cfg Config) (*Server, error) {
 		sseDone:         make(chan struct{}),
 		internalAddr:    strings.TrimSpace(cfg.InternalAddr),
 		taskEvents:      task.NewTaskEventBuffer(512, 2048),
+	}
+	if s.cfg.StageSnapshotProvider == nil {
+		s.cfg.StageSnapshotProvider = s.stageAggregator().SnapshotJSON
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 	s.wireDispatcher()
@@ -554,6 +564,15 @@ func (s *Server) now() time.Time {
 		return s.cfg.Clock().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (s *Server) stageAggregator() *TaskStageAggregator {
+	s.stagesOnce.Do(func() {
+		if s.stages == nil {
+			s.stages = NewTaskStageAggregator(0, 0)
+		}
+	})
+	return s.stages
 }
 
 // authenticateBearer resolves the bearer credential on r into a tokenless
