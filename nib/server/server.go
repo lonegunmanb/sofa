@@ -54,6 +54,7 @@ type Config struct {
 	Decisions              DecisionStore
 	EventJournal           EventJournalStore
 	Runs                   RunStore
+	Schemas                SchemaStore
 	StageSnapshotProvider  func(taskID string, generation uint64) json.RawMessage
 	SSEKeepaliveInterval   time.Duration
 	SSEPollInterval        time.Duration
@@ -601,6 +602,9 @@ func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
 
 // Runs returns the configured run store.
 func (s *Server) Runs() RunStore { return s.cfg.Runs }
+
+// Schemas is the compile-only accessor for the pending schema catalog.
+func (s *Server) Schemas() SchemaStore { return nil }
 
 // InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
 func (s *Server) InternalHandler() http.Handler { return s.internalMux }

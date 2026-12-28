@@ -58,6 +58,8 @@ type serverConfig struct {
 	eventJournalMaxAge      time.Duration
 	runStoreBackend         string
 	runStoreMaxRuns         int
+	schemaStoreBackend      string
+	schemaStoreMaxSchemas   int
 }
 
 type serverBase struct {
