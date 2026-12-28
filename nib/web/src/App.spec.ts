@@ -155,7 +155,7 @@ describe('App shell', () => {
 
   it('sets and clears the token using only sessionStorage', async () => {
     const wrapper = mountApp()
-    const saveToStorage = vi.spyOn(Storage.prototype, 'setItem')
+    const saveToStorage = vi.spyOn(Object.getPrototypeOf(window.sessionStorage), 'setItem')
     const token = wrapper.findAll('button').find((button) => button.text().trim() === 'Token')
     expect(token).toBeDefined()
     await token!.trigger('click')
@@ -165,15 +165,15 @@ describe('App shell', () => {
     await save!.trigger('click')
     expect(saveToStorage.mock.contexts).toContain(window.sessionStorage)
     expect(saveToStorage.mock.contexts).not.toContain(window.localStorage)
-    expect(sessionStorage.getItem('nib_api_token')).toBe('fixture-token')
-    expect(localStorage.getItem('nib_api_token')).toBeNull()
+    expect(window.sessionStorage.getItem('nib_api_token')).toBe('fixture-token')
+    expect(window.localStorage?.getItem?.('nib_api_token') ?? null).toBeNull()
     expect(document.cookie).not.toContain('fixture-token')
     expect(location.href).not.toContain('fixture-token')
     if (!wrapper.find('input[type="password"]').exists()) await token!.trigger('click')
     const clear = wrapper.findAll('button').find((button) => /^clear(?: token)?$/i.test(button.text().trim()))
     expect(clear).toBeDefined()
     await clear!.trigger('click')
-    expect(sessionStorage.getItem('nib_api_token')).toBeNull()
+    expect(window.sessionStorage.getItem('nib_api_token')).toBeNull()
   })
 
   it('unsubscribes its unauthorized listener on unmount', () => {
