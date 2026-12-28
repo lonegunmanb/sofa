@@ -1,10 +1,39 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import App from './App.vue'
 import appSource from './App.vue?raw'
 import styleSource from './style.css?raw'
 import * as api from './api/client'
+import CatalogView from './views/CatalogView.vue'
+import RunsView from './views/RunsView.vue'
+import WorkersView from './views/WorkersView.vue'
+
+const routes = [
+  { label: 'Runs', path: '/runs', endpoint: '/api/v1/runs', component: RunsView },
+  { label: 'Catalog', path: '/catalog', endpoint: '/api/v1/catalog', component: CatalogView },
+  { label: 'Workers', path: '/workers', endpoint: '/api/v1/workers', component: WorkersView },
+] as const
+
+function stubViewIO() {
+  const fetch = vi.fn((path: string, _init?: RequestInit) => {
+    switch (new URL(path, location.href).pathname) {
+      case '/api/v1/runs': return Promise.resolve(Response.json({ runs: [] }))
+      case '/api/v1/catalog': return Promise.resolve(Response.json({ schemas: [] }))
+      case '/api/v1/workers': return Promise.resolve(Response.json({ workers: [], pending_queue_depth: 0, pending_claims: [] }))
+      default: return Promise.reject(new Error(`Unexpected request: ${path}`))
+    }
+  })
+  vi.stubGlobal('fetch', fetch)
+  vi.stubGlobal('WebSocket', class { close() {} })
+  return fetch
+}
+
+function clickButton(wrapper: ReturnType<typeof mountApp>, label: string, selector = 'button') {
+  const control = wrapper.findAll(selector).find((element) => element.text().trim() === label)
+  expect(control, label).toBeDefined()
+  return control!.trigger('click')
+}
 
 function mountApp() {
   const wrapper = mount(App, { attachTo: document.body })
@@ -56,6 +85,7 @@ function injectProductionCSS(): void {
 }
 
 beforeEach(() => {
+  stubViewIO()
   history.replaceState(null, '', '/')
   window.dispatchEvent(new PopStateEvent('popstate'))
   const theme = document.documentElement.getAttribute('data-theme')
@@ -105,8 +135,9 @@ describe('App shell', () => {
   })
 
   it('opens a non-blocking password input after a 401', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ code: 'UNAUTHORIZED', message: 'Sign in' }, { status: 401 })))
     const wrapper = mountApp()
+    await flushPromises()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ code: 'UNAUTHORIZED', message: 'Sign in' }, { status: 401 })))
     expect(wrapper.find('input[type="password"]').exists()).toBe(false)
     await expect(api.listRuns()).rejects.toBeInstanceOf(api.ApiError)
     await nextTick()
@@ -169,4 +200,56 @@ describe('App shell', () => {
     expect(contrastRatio(authLabel.element, authBar.element)).toBeGreaterThanOrEqual(4.5)
     expect(contrastRatio(saveButton!.element, saveButton!.element)).toBeGreaterThanOrEqual(4.5)
   })
+})
+
+describe('Stage 17 global routes', () => {
+  it.skip('mounts the real view for each route and keeps run detail as a separate placeholder', async () => {
+    const wrapper = mountApp()
+    expect(wrapper.findComponent(RunsView).exists()).toBe(true)
+    for (const target of [routes[1], routes[2], routes[0]]) {
+      await clickButton(wrapper, target.label, 'nav button')
+      expect(location.pathname).toBe(target.path)
+      expect(wrapper.findComponent(target.component).exists()).toBe(true)
+      for (const other of routes.filter((route) => route !== target)) {
+        expect(wrapper.findComponent(other.component).exists()).toBe(false)
+      }
+    }
+    history.pushState(null, '', '/runs/detail-id?task=task-id')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await nextTick()
+    expect(wrapper.get('[data-testid="run-detail-view"]').text()).toContain('Selected task: task-id')
+    for (const { component } of routes) expect(wrapper.findComponent(component).exists()).toBe(false)
+  })
+
+  for (const { label, path, endpoint, component } of routes) {
+    it.skip(`propagates save and clear to the mounted ${label} view and its next requests`, async () => {
+      history.replaceState(null, '', path)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+      const fetch = stubViewIO()
+      const wrapper = mountApp()
+      await flushPromises()
+      const view = wrapper.getComponent(component)
+      const initialVersion = view.props('authVersion')
+      expect(initialVersion).toEqual(expect.any(Number))
+      const authorizations = () => fetch.mock.calls
+        .filter(([url]) => new URL(url, location.href).pathname === endpoint)
+        .map(([, init]) => new Headers(init?.headers).get('Authorization'))
+      expect(authorizations()).toEqual([null])
+
+      await clickButton(wrapper, 'Token')
+      await wrapper.get('input[type="password"]').setValue('fixture-token')
+      await clickButton(wrapper, 'Save token')
+      await flushPromises()
+      expect(wrapper.getComponent(component).vm).toBe(view.vm)
+      expect(view.props('authVersion')).toBe(initialVersion! + 1)
+      expect(authorizations()).toEqual([null, 'Bearer fixture-token'])
+
+      if (!wrapper.find('input[type="password"]').exists()) await clickButton(wrapper, 'Token')
+      await clickButton(wrapper, 'Clear token')
+      await flushPromises()
+      expect(wrapper.getComponent(component).vm).toBe(view.vm)
+      expect(view.props('authVersion')).toBe(initialVersion! + 2)
+      expect(authorizations()).toEqual([null, 'Bearer fixture-token', null])
+    })
+  }
 })
