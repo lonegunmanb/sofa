@@ -17,6 +17,7 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		return &tasktypes.GetTaskResp{Found: false, Generation: rec.Generation, Reason: "NOT_FOUND"}
 	}
 	resp := &tasktypes.GetTaskResp{
+		IssuedAt: rec.IssuedAt, UpdatedAt: rec.UpdatedAt,
 		Found: true, Status: rec.Status, Generation: rec.Generation,
 		Attempt: rec.Attempt, CheckpointSeq: rec.CheckpointSeq,
 		Spec:                cloneSpec(rec.Spec),

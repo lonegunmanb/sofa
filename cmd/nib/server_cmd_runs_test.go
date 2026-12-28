@@ -5,12 +5,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/stretchr/testify/require"
@@ -20,18 +18,11 @@ import (
 	"github.com/lonegunmanb/sofa/nib/server"
 )
 
-// Keep pending assertions reachable to static analysis until Runs is implemented.
-var runsImplementationPending = true
-
 func TestServerRunStoreFlags(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		flags := newServerCommand().Flags()
 		backend, backendErr := flags.GetString("run-store-backend")
 		count, countErr := flags.GetInt("run-store-max-runs")
-		// PENDING_IMPL: CLI defaults match the documented file store and capacity.
-		if runsImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, backendErr)
 		require.NoError(t, countErr)
 		require.Equal(t, "file", backend)
@@ -51,28 +42,11 @@ func TestServerRunStoreFlags(t *testing.T) {
 				"--daprd-bin=" + filepath.Join(stateDir, "missing-daprd"), "--" + tc.flag + "=" + tc.value})
 			err := cmd.ExecuteContext(t.Context())
 			_, statErr := os.Stat(stateDir)
-			// PENDING_IMPL: recognize the flags and reject invalid values before initializing state.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.ErrorContains(t, err, tc.flag)
 			require.NotContains(t, err.Error(), "unknown flag")
 			require.ErrorIs(t, statErr, os.ErrNotExist)
 		})
 	}
-}
-
-// The new serverConfig fields live in a production file outside the test author's scope.
-func injectRunBundleConfig(cfg *serverConfig, backend string, maxRuns int) bool {
-	v := reflect.ValueOf(cfg).Elem()
-	backendField, maxField := v.FieldByName("runStoreBackend"), v.FieldByName("runStoreMaxRuns")
-	if !backendField.IsValid() || !maxField.IsValid() {
-		return false
-	}
-	// Replace this test-only bridge with direct field access once the fields exist.
-	reflect.NewAt(backendField.Type(), unsafe.Pointer(backendField.UnsafeAddr())).Elem().SetString(backend)
-	reflect.NewAt(maxField.Type(), unsafe.Pointer(maxField.UnsafeAddr())).Elem().SetInt(int64(maxRuns))
-	return true
 }
 
 func runBundleFixture(stateDir string) (serverConfig, serverBase) {
@@ -89,10 +63,6 @@ func TestServerRunStoreBundleZeroValue(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
-	// PENDING_IMPL: a zero-value run config and empty state path use memory.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	store := srv.Runs()
 	require.IsType(t, (*server.MemoryRunStore)(nil), store)
 	_, err = store.Upsert(t.Context(), client.UpsertRunRequest{RunID: "r", Namespace: "team"}, true)
@@ -127,10 +97,6 @@ func TestServerRunStoreBundleFailureClosesJournal(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		leaked = runBundleOpenFiles(t, path)
 	}
-	// PENDING_IMPL: a failed bundle keeps no live journal handle and returns no components.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.ErrorContains(t, err, "invalid blob legacy read namespace")
 	require.Nil(t, srv)
 	require.Nil(t, dispatcher)
@@ -163,18 +129,13 @@ func TestServerRunStoreBundleBackends(t *testing.T) {
 	for _, backend := range []string{"file", "dapr"} {
 		t.Run(backend, func(t *testing.T) {
 			cfg, base := runBundleFixture(t.TempDir())
-			hasConfig := injectRunBundleConfig(&cfg, backend, 1)
+			cfg.runStoreBackend, cfg.runStoreMaxRuns = backend, 1
 			dapr := &runBundleDaprClient{}
 			provider := func() daprclient.Client { return dapr }
 			srv, _, _, err := newServerBundle(cfg, base, provider, nil, nil)
 			require.NoError(t, err)
 			require.NotNil(t, srv)
 			t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
-			// PENDING_IMPL: select the configured backend and close it on server shutdown.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
-			require.True(t, hasConfig, "bundle is missing its run store configuration")
 			store := srv.Runs()
 			if backend == "dapr" {
 				require.IsType(t, (*server.DaprRunStore)(nil), store)
@@ -214,17 +175,12 @@ func requireFileRunBundlePersistence(t *testing.T, srv *server.Server, cfg serve
 
 func TestServerRunStoreBundleRejectsUnknownBackend(t *testing.T) {
 	cfg, base := runBundleFixture(t.TempDir())
-	hasConfig := injectRunBundleConfig(&cfg, "unknown", 1)
+	cfg.runStoreBackend, cfg.runStoreMaxRuns = "unknown", 1
 	dapr := &journalBundleDaprClient{}
 	srv, dispatcher, pins, err := newServerBundle(cfg, base, func() daprclient.Client { return dapr }, nil, nil)
 	if srv != nil {
 		t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
 	}
-	// PENDING_IMPL: the direct constructor rejects unsupported backends too.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
-	require.True(t, hasConfig, "bundle is missing its run store configuration")
 	require.ErrorContains(t, err, "unknown")
 	require.Nil(t, srv)
 	require.Nil(t, dispatcher)
@@ -290,10 +246,6 @@ func TestServerRunStoreBundleCorruptSnapshotClosesJournal(t *testing.T) {
 	if failed != nil {
 		t.Cleanup(func() { require.NoError(t, failed.Stop(context.Background())) })
 	}
-	// PENDING_IMPL: loading the corrupt file RunStore fails and releases the already opened journal.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.ErrorContains(t, err, "load run store file")
 	require.ErrorContains(t, err, "decode snapshot")
 	require.Nil(t, failed)
@@ -323,13 +275,6 @@ func TestServerRunStoreBundleCorruptSnapshotClosesJournal(t *testing.T) {
 func seedRunBundleSnapshot(t *testing.T, base serverBase, store server.RunStore) (string, client.RunRecord) {
 	t.Helper()
 	before := runBundleStateFiles(t, base.stateDir)
-	if store == nil && runsImplementationPending {
-		// Validate a genuine corrupt snapshot fixture before the bundle wires its RunStore.
-		var err error
-		store, err = server.NewFileRunStore(filepath.Join(base.stateDir, "runs-fixture.json"), server.RunStoreConfig{Clock: base.clock})
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store.Close()) })
-	}
 	require.IsType(t, (*server.FileRunStore)(nil), store)
 	record, err := store.Upsert(t.Context(), client.UpsertRunRequest{RunID: "run-before-restart", Namespace: "team"}, true)
 	require.NoError(t, err)

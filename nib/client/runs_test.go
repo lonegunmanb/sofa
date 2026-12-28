@@ -14,9 +14,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
-// Keep pending assertions reachable to static analysis until Runs is implemented.
-var runsImplementationPending = true
-
 func requireRunsSDKRequest(t *testing.T, exchange *batchExchange, method, escapedPath string) *http.Request {
 	t.Helper()
 	require.Len(t, exchange.requests, 1)
@@ -27,16 +24,82 @@ func requireRunsSDKRequest(t *testing.T, exchange *batchExchange, method, escape
 	return req
 }
 
+func decodeRunsSDKObject(t *testing.T, exchange *batchExchange) map[string]json.RawMessage {
+	t.Helper()
+	require.Len(t, exchange.bodies, 1)
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(exchange.bodies[0], &body))
+	return body
+}
+
+func TestRunsSDKExplicitClearsOnWire(t *testing.T) {
+	cases := []struct {
+		name     string
+		labels   map[string]string
+		nodes    []client.PlannedNode
+		wantKeys bool
+	}{
+		{"nil omits", nil, nil, false},
+		{"empty clears", map[string]string{}, []client.PlannedNode{}, true},
+	}
+	t.Run("UpsertRun", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sdk, exchange := batchSDK(t, http.StatusOK, client.RunRecord{RunID: "clear-run", Namespace: "team"})
+				_, err := sdk.UpsertRun(t.Context(), client.UpsertRunRequest{
+					RunID:        "clear-run",
+					Namespace:    "team",
+					Labels:       tc.labels,
+					PlannedNodes: tc.nodes,
+				})
+				require.NoError(t, err)
+				body := decodeRunsSDKObject(t, exchange)
+				requireRunCollections(t, body, tc.wantKeys)
+			})
+		}
+	})
+	t.Run("SubmitTasksWithRun", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sdk, exchange := batchSDK(t, http.StatusOK, client.SubmitTasksResponse{Tasks: []task.SubmitTaskResp{}})
+				run := &client.UpsertRunRequest{
+					RunID:        "clear-run",
+					Namespace:    "team",
+					Labels:       tc.labels,
+					PlannedNodes: tc.nodes,
+				}
+				_, err := sdk.SubmitTasksWithRun(t.Context(), []model.TaskSpec{batchSDKSpec("clear", 1)}, run, client.SubmitTaskOptions{})
+				require.NoError(t, err)
+				body := decodeRunsSDKObject(t, exchange)
+				rawRun, ok := body["run"]
+				require.True(t, ok, "batch payload must include run")
+				var runBody map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(rawRun, &runBody))
+				requireRunCollections(t, runBody, tc.wantKeys)
+			})
+		}
+	})
+}
+
+func requireRunCollections(t *testing.T, body map[string]json.RawMessage, wantKeys bool) {
+	t.Helper()
+	if !wantKeys {
+		require.NotContains(t, body, "labels")
+		require.NotContains(t, body, "planned_nodes")
+		return
+	}
+	require.Contains(t, body, "labels")
+	require.Contains(t, body, "planned_nodes")
+	require.JSONEq(t, "{}", string(body["labels"]))
+	require.JSONEq(t, "[]", string(body["planned_nodes"]))
+}
+
 func TestRunsSDKUpsertWireContract(t *testing.T) {
 	req := client.UpsertRunRequest{RunID: "release", Namespace: "team", Service: "build", RunKind: "release", DisplayName: "Release café", Labels: map[string]string{"stage": "ci"}, PlannedNodes: []client.PlannedNode{{TaskID: "publish"}}}
 	created := time.Date(2026, 9, 2, 3, 4, 5, 0, time.UTC)
 	want := client.RunRecord{RunID: req.RunID, Namespace: req.Namespace, Service: req.Service, RunKind: req.RunKind, DisplayName: req.DisplayName, Labels: req.Labels, PlannedNodes: req.PlannedNodes, TaskIDs: []string{"validate"}, CreatedAt: created, UpdatedAt: created.Add(time.Minute)}
 	sdk, exchange := batchSDK(t, http.StatusOK, want)
 	got, err := sdk.UpsertRun(t.Context(), req)
-	// PENDING_IMPL: POST only client-managed fields and decode the record.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	wire := requireRunsSDKRequest(t, exchange, http.MethodPost, "/api/v1/runs")
 	require.Equal(t, "application/json", wire.Header.Get("Content-Type"))
@@ -60,10 +123,6 @@ func TestRunsSDKListFilterWireContract(t *testing.T) {
 			want := client.ListRunsResponse{Runs: []client.RunSummary{{RunRecord: client.RunRecord{RunID: "r", Namespace: "team"}, Status: "RUNNING", TaskCounts: map[string]int{"QUEUED": 2}}}}
 			sdk, exchange := batchSDK(t, http.StatusOK, want)
 			got, err := sdk.ListRuns(t.Context(), tc.filter)
-			// PENDING_IMPL: encode the frozen query keys and return a decoded list.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			wire := requireRunsSDKRequest(t, exchange, http.MethodGet, "/api/v1/runs")
 			require.Equal(t, tc.query, wire.URL.Query())
@@ -79,10 +138,6 @@ func TestRunsSDKDetailAndTopologyEscapeRunID(t *testing.T) {
 	t.Run("detail", func(t *testing.T) {
 		sdk, exchange := batchSDK(t, http.StatusOK, summary)
 		got, err := sdk.GetRun(t.Context(), id)
-		// PENDING_IMPL: encode the run ID as a single path segment.
-		if runsImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, err)
 		wire := requireRunsSDKRequest(t, exchange, http.MethodGet, path)
 		require.Empty(t, wire.URL.RawQuery)
@@ -92,10 +147,6 @@ func TestRunsSDKDetailAndTopologyEscapeRunID(t *testing.T) {
 		want := client.RunTopologyResponse{Run: summary, Nodes: []client.TopologyNode{{TaskID: "real", Status: "RUNNING", StageSnapshot: json.RawMessage(`{"step":"build"}`)}, {TaskID: "planned", Status: "PLANNED", Planned: true}}, Edges: []client.TopologyEdge{{From: "real", To: "planned", EdgeKind: "logical"}}}
 		sdk, exchange := batchSDK(t, http.StatusOK, want)
 		got, err := sdk.GetRunTopology(t.Context(), id)
-		// PENDING_IMPL: append /topology after the escaped ID and decode the graph.
-		if runsImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, err)
 		wire := requireRunsSDKRequest(t, exchange, http.MethodGet, path+"/topology")
 		require.Empty(t, wire.URL.RawQuery)
@@ -117,10 +168,6 @@ func TestSubmitTasksWithRunSDKWireContract(t *testing.T) {
 	require.Equal(t, &want, legacy)
 	legacyWire := batchSDKPayload(t, older)
 	require.NotContains(t, legacyWire, "run")
-	// PENDING_IMPL: preserve the legacy batch shape and add only the optional top-level run.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	wire := requireRunsSDKRequest(t, exchange, http.MethodPost, "/api/v1/tasks:batch")
 	require.Equal(t, "application/json", wire.Header.Get("Content-Type"))
@@ -154,10 +201,6 @@ func TestRunsSDKDecodesAPIErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sdk, exchange := batchSDK(t, tc.status, map[string]string{"code": tc.code, "message": "message from server"})
 			err := tc.call(sdk)
-			// PENDING_IMPL: round-trip the wire error as *client.APIError.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			var apiErr *client.APIError
 			require.ErrorAs(t, err, &apiErr)
 			require.Len(t, exchange.requests, 1)

@@ -59,8 +59,6 @@ func TestProjectTaskTimestamps(t *testing.T) {
 	resp := Project(st, tasktypes.GetTaskReq{TaskID: "timed-task", Generation: 7})
 	require.True(t, resp.Found)
 	require.Equal(t, model.TaskStatusRunning, resp.Status)
-	// PENDING_IMPL: the read-only projection forwards both stored timestamps.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, issued, resp.IssuedAt)
 	require.Equal(t, updated, resp.UpdatedAt)
 }

@@ -11,15 +11,14 @@ import (
 	"testing"
 	"time"
 
+	gateruntime "github.com/lonegunmanb/sofa/nib/actor/depgate/runtime"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/stretchr/testify/require"
 )
-
-// Keep pending assertions reachable to static analysis until Runs is implemented.
-var runsImplementationPending = true
 
 const (
 	runsPath    = "/api/v1/runs"
@@ -85,6 +84,23 @@ func newRunsServer(t *testing.T, cfg server.Config) *server.Server {
 	return srv
 }
 
+func newRunsWildcardServer(t *testing.T, cfg server.Config) *server.Server {
+	t.Helper()
+	cfg.Clock = batchClock
+	srv := newTestServer(t, cfg)
+	t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
+	return srv
+}
+
+func newBatchActorsForRunNamespace(namespace string) (*batchTasks, *batchGate) {
+	trace := &batchTrace{}
+	tasks := &batchTasks{stage15TaskRouter: newStage15TaskRouter(batchClock), trace: trace}
+	gate := gateruntime.NewDependencyGateActor(gateruntime.Options{Clock: batchClock})
+	gate.SetID(namespace)
+	gate.SetStateManager(actorrt.NewMemStateManager())
+	return tasks, &batchGate{DepGateClient: gate, trace: trace}
+}
+
 func seedHTTPRun(t *testing.T, store server.RunStore, req client.UpsertRunRequest, ids ...string) {
 	t.Helper()
 	_, err := store.Upsert(t.Context(), req, true)
@@ -143,10 +159,6 @@ func testRunEarlyDenials(t *testing.T) {
 			} else {
 				resp = runsRequest(t, srv, tc.method, tc.path, tc.token, client.UpsertRunRequest{RunID: "hidden", Namespace: runsForeign})
 			}
-			// PENDING_IMPL: authorize before decoding writes or consulting the store.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, tc.status, tc.code)
 			require.Empty(t, store.reads)
 			require.Empty(t, store.writes)
@@ -164,10 +176,6 @@ func testRunForeignReads(t *testing.T) {
 			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 			denied := runsRequest(t, srv, http.MethodGet, runsPath+"/hidden"+suffix, runsReader, nil)
 			missing := runsRequest(t, srv, http.MethodGet, runsPath+"/missing"+suffix, runsReader, nil)
-			// PENDING_IMPL: check the stored namespace before hydrating either read route.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, denied, 403, "FORBIDDEN_NAMESPACE")
 			require.NotContains(t, denied.Body.String(), runsForeign)
 			requireBatchError(t, missing, 404, "RUN_NOT_FOUND")
@@ -190,10 +198,6 @@ func testRunConflictResponses(t *testing.T) {
 	first := post("collision-0", runsHome, runsWriter)
 	second := post("collision-1", runsHome, runsWriter)
 	wildcard := post("collision-0", runsHome, testAPIToken)
-	// PENDING_IMPL: scoped conflicts disclose neither the run ID nor its owning namespace.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireBatchError(t, direct, 403, "FORBIDDEN_NAMESPACE")
 	err := requireBatchError(t, first, 403, "FORBIDDEN_NAMESPACE")
 	require.NotEmpty(t, err.Message)
@@ -213,10 +217,6 @@ func TestRunsHTTPUpsertAndRead(t *testing.T) {
 	first := runsRequest(t, srv, http.MethodPost, runsPath, runsWriter, req)
 	replay := runsRequest(t, srv, http.MethodPost, runsPath, runsWriter, req)
 	detail := runsRequest(t, srv, http.MethodGet, runsPath+"/run", runsReader, nil)
-	// PENDING_IMPL: an idempotent update replaces plans and retains task links.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusOK, first.Code, first.Body.String())
 	require.Equal(t, http.StatusOK, replay.Code, replay.Body.String())
 	require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
@@ -250,10 +250,6 @@ func TestRunsHTTPCreatePreserveAndClearPlan(t *testing.T) {
 	preserved := read()
 	clear := rawRunPost(srv, runsWriter, base+`,"planned_nodes":[]}`)
 	cleared := read()
-	// PENDING_IMPL: POST creates the record and distinguishes omission from an explicit empty plan.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	want := client.RunRecord{RunID: "new-run", Namespace: runsHome, PlannedNodes: []client.PlannedNode{{TaskID: "later"}}, CreatedAt: batchClock(), UpdatedAt: batchClock()}
 	require.Equal(t, http.StatusOK, create.Code, create.Body.String())
 	require.Equal(t, want, created)
@@ -281,10 +277,6 @@ func TestRunsHTTPRejectsMalformedInputs(t *testing.T) {
 			store := newRunsStore(t)
 			srv := newRunsServer(t, server.Config{Runs: store})
 			resp := rawRunPost(srv, runsWriter, body)
-			// PENDING_IMPL: strict JSON and body bounds apply before a store write.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, 400, "INVALID_INPUT")
 			require.Empty(t, store.reads)
 			require.Empty(t, store.writes)
@@ -295,10 +287,6 @@ func TestRunsHTTPRejectsMalformedInputs(t *testing.T) {
 			store := newRunsStore(t)
 			srv := newRunsServer(t, server.Config{Runs: store})
 			resp := runsRequest(t, srv, http.MethodGet, runsPath+"?"+query, runsReader, nil)
-			// PENDING_IMPL: invalid queries fail before listing or hydrating runs.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, 400, "INVALID_INPUT")
 			require.Empty(t, store.reads)
 		})
@@ -325,10 +313,6 @@ func TestRunsHTTPStoreErrors(t *testing.T) {
 			tasks := &fakeTaskClient{}
 			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 			resp := runsRequest(t, srv, tc.method, runsPath+tc.suffix, runsWriter, client.UpsertRunRequest{RunID: "run", Namespace: runsHome})
-			// PENDING_IMPL: map store failures without hydrating tasks.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, tc.status, tc.code)
 			require.Empty(t, tasks.gets)
 		})
@@ -369,10 +353,6 @@ func TestRunsHTTPListFilterLimitsFanout(t *testing.T) {
 			}}
 			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 			resp := runsRequest(t, srv, http.MethodGet, prefix+tc.query, runsReader, nil)
-			// PENDING_IMPL: tenant and metadata filters precede hydration; stop at the selected limit.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 			got := decodeResponse[client.ListRunsResponse](t, resp)
 			require.NotNil(t, got.Runs)
@@ -403,10 +383,6 @@ func TestRunsHTTPListDefaultLimitBoundsHydration(t *testing.T) {
 			}}
 			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 			resp := runsRequest(t, srv, http.MethodGet, runsPath+tc.query, runsReader, nil)
-			// PENDING_IMPL: an omitted or zero limit hydrates only the first 100 eligible runs.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 			got := decodeResponse[client.ListRunsResponse](t, resp)
 			require.Len(t, got.Runs, 100)
@@ -433,10 +409,6 @@ func TestRunsHTTPListExplicitNamespaceFiltersWildcard(t *testing.T) {
 	}}
 	srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 	resp := runsRequest(t, srv, http.MethodGet, runsPath+"?service=build&run_kind=release&namespace="+runsHome, testAPIToken, nil)
-	// PENDING_IMPL: the explicit namespace constrains even wildcard principals before hydration.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	got := decodeResponse[client.ListRunsResponse](t, resp)
 	require.Len(t, got.Runs, 1)
@@ -450,10 +422,6 @@ func TestRunsHTTPStoreLifecycle(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		srv := newRunsServer(t, server.Config{})
 		resp := runsRequest(t, srv, http.MethodGet, runsPath, runsReader, nil)
-		// PENDING_IMPL: construction with no configured store installs a memory store.
-		if runsImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		require.IsType(t, (*server.MemoryRunStore)(nil), srv.Runs())
 		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 		require.JSONEq(t, `{"runs":[]}`, resp.Body.String())
@@ -463,10 +431,6 @@ func TestRunsHTTPStoreLifecycle(t *testing.T) {
 		srv := newRunsServer(t, server.Config{Runs: store})
 		first := srv.Stop(t.Context())
 		second := srv.Stop(t.Context())
-		// PENDING_IMPL: Stop releases the configured store even when never started.
-		if runsImplementationPending {
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, first)
 		require.NoError(t, second)
 		require.Same(t, store, srv.Runs())
@@ -532,10 +496,6 @@ func TestRunTopologyHTTPHybridUnion(t *testing.T) {
 	detail := runsRequest(t, srv, http.MethodGet, runsPath+"/hybrid", runsReader, nil)
 	readsCalledProvider := len(providerCalls)
 	resp := runsRequest(t, srv, http.MethodGet, runsPath+"/hybrid/topology", runsReader, nil)
-	// PENDING_IMPL: same-tenant task snapshots win over plans; foreign reads never project.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
 	require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
 	require.Zero(t, readsCalledProvider)
@@ -595,10 +555,6 @@ func TestRunTopologyHTTPStatusPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, counts := statusRunServer(t, tc.statuses)
 			resp := runsRequest(t, srv, http.MethodGet, runsPath+"/status/topology", runsReader, nil)
-			// PENDING_IMPL: report the dominant status and per-node counts.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 			got := decodeResponse[client.RunTopologyResponse](t, resp)
 			require.Equal(t, tc.want, got.Run.Status)
@@ -646,10 +602,6 @@ func TestRunTopologyHTTPWithoutTaskClient(t *testing.T) {
 		return nil
 	}})
 	resp := runsRequest(t, srv, http.MethodGet, runsPath+"/no-tasks/topology", runsReader, nil)
-	// PENDING_IMPL: planned nodes stay visible without a task client and an empty service has no schema reference.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	got := decodeResponse[client.RunTopologyResponse](t, resp)
 	require.Equal(t, []client.TopologyNode{{TaskID: "plan", Executor: "demo.exec", Planned: true, Status: "PLANNED"}}, got.Nodes)
@@ -668,10 +620,6 @@ func TestRunReadsHTTPTaskRPCFailure(t *testing.T) {
 			}}
 			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks})
 			resp := runsRequest(t, srv, http.MethodGet, path, runsReader, nil)
-			// PENDING_IMPL: an RPC failure is not converted into a missing task.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, 502, "TASK_SERVICE_ERROR")
 			require.Len(t, tasks.gets, 1)
 			require.Equal(t, "offline", tasks.gets[0].TaskID)
@@ -712,10 +660,6 @@ func TestRunGroupingHTTPPreflight(t *testing.T) {
 				}
 				srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate})
 				resp := runsRequest(t, srv, http.MethodPost, path, tc.token, body)
-				// PENDING_IMPL: deny before resolving dependencies, registering edges or submitting tasks.
-				if runsImplementationPending {
-					t.Skip("pending implementation in next worker")
-				}
 				requireBatchError(t, resp, tc.status, tc.code)
 				if tc.token != testAPIToken {
 					require.NotContains(t, resp.Body.String(), runsForeign)
@@ -770,10 +714,6 @@ func TestRunGroupingHTTPBatchPreflightsPerTaskRunRefs(t *testing.T) {
 	a.Run = &model.RunRef{RunID: "a-new"}
 	srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate})
 	resp := runsRequest(t, srv, http.MethodPost, batchPath, runsWriter, runBatchPayload([]model.TaskSpec{z, a}, nil))
-	// PENDING_IMPL: sorted ownership lookups include per-task refs even without a top-level run.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	apiErr := requireBatchError(t, resp, http.StatusForbidden, "FORBIDDEN_NAMESPACE")
 	require.NotEmpty(t, apiErr.Message)
 	for _, detail := range []string{runsForeign, "z-occupied", "a-new", "foreign-task"} {
@@ -793,10 +733,6 @@ func TestRunGroupingHTTPSingleAttach(t *testing.T) {
 	first := runsRequest(t, srv, http.MethodPost, singlePath, runsWriter, batchSubmitReq(spec))
 	replay := runsRequest(t, srv, http.MethodPost, singlePath, runsWriter, batchSubmitReq(spec))
 	stored, found, err := store.RunStore.Get(t.Context(), "implicit")
-	// PENDING_IMPL: an accepted single task creates one membership across replay.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	for _, resp := range []*httptest.ResponseRecorder{first, replay} {
 		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 		require.Equal(t, spec.TaskID, decodeResponse[task.SubmitTaskResp](t, resp).TaskID)
@@ -817,10 +753,6 @@ func TestRunGroupingHTTPBatchBackfill(t *testing.T) {
 	req := &client.UpsertRunRequest{RunID: "batch-run", Service: "build", RunKind: "release", DisplayName: "Batch group", Labels: map[string]string{"channel": "ci"}, PlannedNodes: []client.PlannedNode{{TaskID: "later"}}}
 	resp := runsRequest(t, srv, http.MethodPost, batchPath, runsWriter, runBatchPayload([]model.TaskSpec{root, child}, req))
 	stored, found, err := store.RunStore.Get(t.Context(), req.RunID)
-	// PENDING_IMPL: backfill only missing RunRefs and keep the submitted TaskIDs.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	results := decodeResponse[client.SubmitTasksResponse](t, resp).Tasks
 	require.Len(t, results, 2)
@@ -858,10 +790,6 @@ func TestRunGroupingHTTPBatchValidation(t *testing.T) {
 			run := client.UpsertRunRequest{RunID: "valid"}
 			tc.mutate(&spec, &run)
 			resp := runsRequest(t, srv, http.MethodPost, batchPath, runsWriter, runBatchPayload([]model.TaskSpec{spec}, &run))
-			// PENDING_IMPL: validate all run metadata before any store or actor call.
-			if runsImplementationPending {
-				t.Skip("pending implementation in next worker")
-			}
 			requireBatchError(t, resp, 400, tc.code)
 			require.Empty(t, store.reads)
 			require.Empty(t, store.writes)
@@ -891,10 +819,6 @@ func TestRunGroupingHTTPBatchRetryAndSortedGroups(t *testing.T) {
 	require.NoError(t, err)
 	store.attachErr = nil
 	replay := runsRequest(t, srv, http.MethodPost, batchPath, runsWriter, payload)
-	// PENDING_IMPL: retry an accepted batch with a failed attach without duplicating membership.
-	if runsImplementationPending {
-		t.Skip("pending implementation in next worker")
-	}
 	requireBatchError(t, failed, 503, "BATCH_PARTIAL_RETRYABLE")
 	require.ElementsMatch(t, []string{z.TaskID, a1.TaskID, a2.TaskID}, firstSubmits)
 	require.Equal(t, []string{"attach:a-run"}, firstWrites)
@@ -910,4 +834,203 @@ func TestRunGroupingHTTPBatchRetryAndSortedGroups(t *testing.T) {
 	require.Equal(t, "build", records[0].RunKind)
 	require.ElementsMatch(t, []string{a1.TaskID, a2.TaskID}, records[0].TaskIDs)
 	require.Equal(t, []string{z.TaskID}, records[1].TaskIDs)
+}
+
+func TestRunGroupingHTTPRunNamespaceBoundary(t *testing.T) {
+	for _, path := range []string{singlePath, batchPath} {
+		for _, tc := range []struct {
+			name       string
+			size       int
+			status     int
+			code       string
+			wantAttach bool
+		}{
+			{"64 bytes", 64, http.StatusOK, "", true},
+			{"65 bytes", 65, http.StatusBadRequest, "INVALID_RUN", false},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				namespace := strings.Repeat("n", tc.size)
+				store := newRunsStore(t)
+				tasks, gate := newBatchActorsForRunNamespace(namespace)
+				srv := newRunsWildcardServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate})
+				spec := batchSpec(namespace, "run-namespace-boundary")
+				spec.Run = &model.RunRef{RunID: "namespace-boundary-run"}
+				var body any = batchSubmitReq(spec)
+				if path == batchPath {
+					body = runBatchPayload([]model.TaskSpec{spec}, nil)
+				}
+				resp := runsRequest(t, srv, http.MethodPost, path, testAPIToken, body)
+				if !tc.wantAttach {
+					requireBatchError(t, resp, tc.status, tc.code)
+					require.Empty(t, store.reads)
+					require.Empty(t, store.writes)
+					require.Empty(t, tasks.trace.calls)
+					require.False(t, tasks.snapshot(t, spec).Found)
+					return
+				}
+				require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+				stored, found, err := store.RunStore.Get(t.Context(), spec.Run.RunID)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, namespace, stored.Namespace)
+				require.Equal(t, []string{spec.TaskID}, stored.TaskIDs)
+				require.Equal(t, []string{spec.Run.RunID}, store.reads)
+				require.Equal(t, []string{"attach:" + spec.Run.RunID}, store.writes)
+				require.Equal(t, []string{spec.TaskID}, tasks.trace.ids("submit"))
+			})
+		}
+	}
+}
+
+func TestRunGroupingHTTPNamespaceAuthorizationPrecedesRunValidation(t *testing.T) {
+	const teamAToken = "team-a-controller-token"
+	principals := []server.AuthPrincipal{{
+		ID:         "team-a-controller",
+		Token:      teamAToken,
+		Role:       server.RoleController,
+		Namespaces: []string{"team-a"},
+	}}
+	for _, path := range []string{singlePath, batchPath} {
+		t.Run(path, func(t *testing.T) {
+			store := newRunsStore(t)
+			tasks, gate := batchActors()
+			srv := newTestServer(t, server.Config{
+				Runs:           store,
+				Tasks:          tasks,
+				DepGate:        gate,
+				Clock:          batchClock,
+				AuthPrincipals: principals,
+			})
+			t.Cleanup(func() { require.NoError(t, srv.Stop(context.Background())) })
+			for _, tc := range []struct {
+				name, namespace, code string
+				status                int
+			}{
+				{"foreign namespace", "team-b", "FORBIDDEN_NAMESPACE", http.StatusForbidden},
+				{"authorized namespace", "team-a", "INVALID_RUN", http.StatusBadRequest},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					spec := batchSpec(tc.namespace, "scope-before-run")
+					spec.Run = &model.RunRef{}
+					var body any = batchSubmitReq(spec)
+					if path == batchPath {
+						body = runBatchPayload([]model.TaskSpec{spec}, nil)
+					}
+					resp := runsRequest(t, srv, http.MethodPost, path, teamAToken, body)
+					requireBatchError(t, resp, tc.status, tc.code)
+					require.Empty(t, store.reads)
+					require.Empty(t, store.writes)
+					require.Empty(t, tasks.trace.calls)
+					require.False(t, tasks.snapshot(t, spec).Found)
+				})
+			}
+		})
+	}
+}
+
+func TestRunGroupingHTTPSingleRootContinuesDispatchAfterRunWriteError(t *testing.T) {
+	store := newRunsStore(t)
+	store.attachErr = errors.New("transient run store attach error")
+	tasks, gate := batchActors()
+	dispatchTrace := &batchTrace{}
+	dispatchTasks := &batchTasks{stage15TaskRouter: tasks.stage15TaskRouter, trace: dispatchTrace}
+	registry := &fakeRegistryClient{}
+	dispatcher := &server.Dispatcher{Tasks: dispatchTasks, Registry: registry}
+	srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate, Dispatcher: dispatcher})
+	spec := batchSpec(runsHome, "root-run-write-error")
+	spec.Run = &model.RunRef{RunID: "root-run"}
+	resp := runsRequest(t, srv, http.MethodPost, singlePath, runsWriter, batchSubmitReq(spec))
+	requireBatchError(t, resp, http.StatusBadGateway, "RUN_STORE_ERROR")
+	require.Equal(t, []string{spec.TaskID}, tasks.trace.ids("submit"))
+	require.Equal(t, []string{"attach:root-run"}, store.writes)
+	require.Equal(t, []string{spec.TaskID}, dispatchTrace.ids("get"))
+	require.Len(t, registry.claims, 1)
+	require.NotEmpty(t, tasks.snapshot(t, spec).PendingClaimKey)
+	require.Equal(t, model.TaskStatusQueued, tasks.snapshot(t, spec).Status)
+}
+
+func TestRunGroupingHTTPSingleChildReleasesAfterRunWriteError(t *testing.T) {
+	store := newRunsStore(t)
+	store.attachErr = errors.New("transient run store attach error")
+	tasks, gate := batchActors()
+	upstream := batchSpec(runsHome, "single-succeeded-upstream")
+	child := batchChild("single-child-run-write-error", batchDep(upstream, model.DepOnSucceeded))
+	child.Run = &model.RunRef{RunID: "single-child-run"}
+	tasks.getHook = batchExternalSnapshot(tasks, upstream, func() task.GetTaskResp {
+		return task.GetTaskResp{Status: model.TaskStatusSucceeded}
+	})
+	srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate})
+	resp := runsRequest(t, srv, http.MethodPost, singlePath, runsWriter, batchSubmitReq(child))
+	requireBatchError(t, resp, http.StatusBadGateway, "RUN_STORE_ERROR")
+	require.Equal(t, model.TaskStatusQueued, tasks.snapshot(t, child).Status)
+	require.Equal(t, []string{child.TaskID}, tasks.trace.ids("submit"))
+	require.Equal(t, []string{child.TaskID}, tasks.trace.ids("release"))
+	require.Equal(t, []string{"attach:single-child-run"}, store.writes)
+}
+
+func TestRunGroupingHTTPBatchChildReleasesAfterRunWriteError(t *testing.T) {
+	for _, mode := range []string{"per-task", "top-level"} {
+		t.Run(mode, func(t *testing.T) {
+			store := newRunsStore(t)
+			store.attachErr = errors.New("transient run store attach error")
+			tasks, gate := batchActors()
+			upstream := batchSpec(runsHome, "batch-succeeded-upstream")
+			child := batchChild("batch-child-run-write-error", batchDep(upstream, model.DepOnSucceeded))
+			var topLevel *client.UpsertRunRequest
+			if mode == "per-task" {
+				child.Run = &model.RunRef{RunID: "batch-child-run"}
+			} else {
+				topLevel = &client.UpsertRunRequest{RunID: "batch-child-run"}
+			}
+			tasks.getHook = batchExternalSnapshot(tasks, upstream, func() task.GetTaskResp {
+				return task.GetTaskResp{Status: model.TaskStatusSucceeded}
+			})
+			srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, DepGate: gate})
+			resp := runsRequest(t, srv, http.MethodPost, batchPath, runsWriter, runBatchPayload([]model.TaskSpec{child}, topLevel))
+			requireBatchError(t, resp, http.StatusServiceUnavailable, "BATCH_PARTIAL_RETRYABLE")
+			require.Equal(t, model.TaskStatusQueued, tasks.snapshot(t, child).Status)
+			require.Equal(t, []string{child.TaskID}, tasks.trace.ids("submit"))
+			require.Equal(t, []string{child.TaskID}, tasks.trace.ids("release"))
+			if mode == "top-level" {
+				require.Equal(t, []string{"upsert:batch-child-run", "attach:batch-child-run"}, store.writes)
+			} else {
+				require.Equal(t, []string{"attach:batch-child-run"}, store.writes)
+			}
+		})
+	}
+}
+
+func TestRunTopologyHTTPStageSnapshotDefensiveCopy(t *testing.T) {
+	store := newRunsStore(t)
+	seedHTTPRun(t, store.RunStore, client.UpsertRunRequest{RunID: "snapshot-copy", Namespace: runsHome}, "first-task", "second-task")
+	first := runTaskSnapshot("first-task", runsHome, model.TaskStatusRunning)
+	second := runTaskSnapshot("second-task", runsHome, model.TaskStatusRunning)
+	tasks := &fakeTaskClient{getFn: func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		switch req.TaskID {
+		case "first-task":
+			return first, nil
+		case "second-task":
+			return second, nil
+		default:
+			return &task.GetTaskResp{Found: false}, nil
+		}
+	}}
+	shared := []byte(`{"stage":"first"}`)
+	providerCalls := 0
+	srv := newRunsServer(t, server.Config{Runs: store, Tasks: tasks, StageSnapshotProvider: func(taskID string, _ uint64) json.RawMessage {
+		providerCalls++
+		if taskID == "second-task" {
+			copy(shared, []byte(`{"stage":"other"}`))
+		}
+		return shared
+	}})
+	resp := runsRequest(t, srv, http.MethodGet, runsPath+"/snapshot-copy/topology", runsReader, nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	got := decodeResponse[client.RunTopologyResponse](t, resp)
+	require.Equal(t, 2, providerCalls)
+	require.Len(t, got.Nodes, 2)
+	require.Equal(t, "first-task", got.Nodes[0].TaskID)
+	require.JSONEq(t, `{"stage":"first"}`, string(got.Nodes[0].StageSnapshot))
+	require.Equal(t, "second-task", got.Nodes[1].TaskID)
+	require.JSONEq(t, `{"stage":"other"}`, string(got.Nodes[1].StageSnapshot))
 }
