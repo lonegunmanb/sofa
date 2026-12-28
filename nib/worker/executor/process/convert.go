@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -29,6 +30,7 @@ func taskToProto(task executor.AssignedTask) (*nibexecutorv1.AssignedTask, error
 		CheckpointDigest:   task.CheckpointDigest,
 		CheckpointBlobKey:  task.CheckpointBlobKey,
 		DecisionAnswerJson: append([]byte(nil), task.DecisionAnswer...),
+		LastAttemptReason:  strings.ToValidUTF8(task.LastAttemptReason, "\uFFFD"),
 	}, nil
 }
 

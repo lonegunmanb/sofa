@@ -57,6 +57,7 @@ type helperPayload struct {
 	DecisionID      string              `json:"decision_id"`
 	DecisionAnswer  string              `json:"decision_answer"`
 	ArtifactRefs    []model.ArtifactRef `json:"artifact_refs"`
+	StatusReport    *helperStatusReport `json:"status_report,omitempty"`
 }
 
 func TestExecutorHelperProcess(t *testing.T) {
@@ -203,6 +204,15 @@ func (e *helperExecution) closeRuntime() {
 	if conn != nil {
 		_ = conn.Close()
 	}
+}
+
+type helperStatusReport struct {
+	TaskID      string            `json:"task_id,omitempty"`
+	Generation  uint64            `json:"generation,omitempty"`
+	Attempt     uint64            `json:"attempt,omitempty"`
+	Ready       bool              `json:"ready"`
+	Message     string            `json:"message,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 type helperPluginServer struct {
@@ -368,6 +378,8 @@ func (s *helperPluginServer) runMode(
 		return sendHelperOutcome(stream, task, payload, model.TaskStatusFailed)
 	case "reverse":
 		return runHelperReverse(ctx, execution, task, payload, stream)
+	case "status_report":
+		return runHelperStatusReport(task, payload, stream)
 	case "block":
 		return runHelperBlock(ctx, execution, task, payload, stream)
 	case "pause_then_succeed":
@@ -539,6 +551,30 @@ func helperArtifactRoundTrip(ctx context.Context, client nibexecutorv1.RuntimeSe
 		return fmt.Errorf("get artifact mismatch: meta=%v got %q want %q", metaSeen, downloaded, data)
 	}
 	return nil
+}
+
+func runHelperStatusReport(task *nibexecutorv1.AssignedTask, payload helperPayload, stream nibexecutorv1.ExecutorPlugin_ExecuteServer) error {
+	if sr := payload.StatusReport; sr != nil {
+		if err := sendHelperStatus(stream, sr); err != nil {
+			return err
+		}
+	}
+	// The identity fields are optional. Send a valid follow-up to prove the
+	// stream continues after an ignored frame or a callback failure.
+	if err := sendHelperStatus(stream, &helperStatusReport{Message: "follow-up"}); err != nil {
+		return err
+	}
+	payload.OutcomeDigest = "reason:" + task.GetLastAttemptReason()
+	return sendHelperOutcome(stream, task, payload, model.TaskStatusSucceeded)
+}
+
+func sendHelperStatus(stream nibexecutorv1.ExecutorPlugin_ExecuteServer, sr *helperStatusReport) error {
+	return stream.Send(&nibexecutorv1.ExecuteEvent{Kind: &nibexecutorv1.ExecuteEvent_StatusReport{
+		StatusReport: &nibexecutorv1.StatusReport{
+			TaskId: sr.TaskID, Generation: sr.Generation, Attempt: sr.Attempt,
+			Ready: sr.Ready, Message: sr.Message, Annotations: sr.Annotations,
+		},
+	}})
 }
 
 func sendHelperOutcome(

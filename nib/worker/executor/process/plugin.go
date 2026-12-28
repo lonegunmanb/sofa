@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
 )
@@ -32,12 +35,14 @@ import (
 const ProtocolVersion uint32 = 2
 
 const (
-	controlRPCTimeout   = 2 * time.Second
-	forceKillReapPeriod = 2 * time.Second
-	pauseRetryInitial   = 10 * time.Millisecond
-	pauseRetryMax       = 250 * time.Millisecond
-	connectBackoffBase  = 25 * time.Millisecond
-	connectBackoffMax   = 200 * time.Millisecond
+	controlRPCTimeout       = 2 * time.Second
+	forceKillReapPeriod     = 2 * time.Second
+	statusReportDrainGrace  = 2 * time.Second
+	maxPendingStatusReports = 16
+	pauseRetryInitial       = 10 * time.Millisecond
+	pauseRetryMax           = 250 * time.Millisecond
+	connectBackoffBase      = 25 * time.Millisecond
+	connectBackoffMax       = 200 * time.Millisecond
 )
 
 var inheritedEnvAllowlist = []string{
@@ -466,10 +471,15 @@ func (p *pluginInstance) Execute(ctx context.Context, task executor.AssignedTask
 		return executor.Outcome{}, fmt.Errorf("process executor: execute %q: %w", p.name(), err)
 	}
 	var pause <-chan struct{}
+	var readiness executor.ReadinessRuntime
 	if rt != nil {
 		pause = rt.PauseRequested()
+		readiness, _ = rt.(executor.ReadinessRuntime)
+		if executor.IsNilCapability(readiness) {
+			readiness = nil
+		}
 	}
-	return p.collectExecution(ctx, task, stream, cancelStream, pause)
+	return p.collectExecution(ctx, task, stream, cancelStream, pause, readiness)
 }
 
 // Interact forwards one side-channel interaction over the v2 streaming RPC.
@@ -531,21 +541,171 @@ type executeEventResult struct {
 	err   error
 }
 
+type statusForwarder struct {
+	plugin    *pluginInstance
+	task      executor.AssignedTask
+	readiness executor.ReadinessRuntime
+	ctx       context.Context
+	mu        sync.Mutex
+	queue     []*nibexecutorv1.StatusReport
+	notify    chan struct{}
+	stopCh    chan struct{}
+	done      chan struct{}
+	closed    bool
+	draining  bool
+	inFlight  context.CancelFunc
+}
+
+func newStatusForwarder(
+	ctx context.Context,
+	p *pluginInstance,
+	task executor.AssignedTask,
+	readiness executor.ReadinessRuntime,
+) *statusForwarder {
+	forwarder := &statusForwarder{
+		plugin:    p,
+		task:      task,
+		readiness: readiness,
+		ctx:       ctx,
+		notify:    make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	go forwarder.run()
+	return forwarder
+}
+
+func (f *statusForwarder) run() {
+	defer close(f.done)
+	for {
+		report, callCtx, cancel, ok := f.next()
+		if !ok {
+			return
+		}
+		f.plugin.forwardStatusReport(callCtx, f.task, f.readiness, report)
+		f.mu.Lock()
+		f.inFlight = nil
+		f.mu.Unlock()
+		cancel()
+	}
+}
+
+func (f *statusForwarder) next() (*nibexecutorv1.StatusReport, context.Context, context.CancelFunc, bool) {
+	for {
+		f.mu.Lock()
+		if f.closed || f.ctx.Err() != nil {
+			f.mu.Unlock()
+			return nil, nil, nil, false
+		}
+		if len(f.queue) > 0 {
+			report := f.queue[0]
+			f.queue[0] = nil
+			f.queue = f.queue[1:]
+			callCtx, cancel := context.WithTimeout(f.ctx, protocol.DefaultStepRPCTimeout)
+			f.inFlight = cancel
+			f.mu.Unlock()
+			return report, callCtx, cancel, true
+		}
+		if f.draining {
+			f.mu.Unlock()
+			return nil, nil, nil, false
+		}
+		f.mu.Unlock()
+		select {
+		case <-f.notify:
+		case <-f.stopCh:
+			return nil, nil, nil, false
+		case <-f.ctx.Done():
+			return nil, nil, nil, false
+		}
+	}
+}
+
+func (f *statusForwarder) enqueue(report *nibexecutorv1.StatusReport) {
+	f.mu.Lock()
+	if f.closed || f.draining {
+		f.mu.Unlock()
+		return
+	}
+	if len(f.queue) >= maxPendingStatusReports {
+		copy(f.queue, f.queue[1:])
+		f.queue[len(f.queue)-1] = report
+	} else {
+		f.queue = append(f.queue, report)
+	}
+	f.mu.Unlock()
+	f.wake()
+}
+
+func (f *statusForwarder) wake() {
+	select {
+	case f.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (f *statusForwarder) pause() {
+	f.mu.Lock()
+	f.queue = nil
+	cancel := f.inFlight
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (f *statusForwarder) finish(grace time.Duration) {
+	f.mu.Lock()
+	f.draining = true
+	f.mu.Unlock()
+	f.wake()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-f.done:
+	case <-timer.C:
+		f.stop()
+	}
+}
+
+func (f *statusForwarder) stop() {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		<-f.done
+		return
+	}
+	f.closed = true
+	f.queue = nil
+	cancel := f.inFlight
+	close(f.stopCh)
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	<-f.done
+}
+
 func (p *pluginInstance) collectExecution(
 	ctx context.Context,
 	task executor.AssignedTask,
 	stream nibexecutorv1.ExecutorPlugin_ExecuteClient,
 	cancel context.CancelFunc,
 	pause <-chan struct{},
+	readiness executor.ReadinessRuntime,
 ) (executor.Outcome, error) {
 	events := make(chan executeEventResult, 8)
 	pumpDone := make(chan struct{})
 	stopPump := make(chan struct{})
 	go pumpExecuteStream(stream, events, pumpDone, stopPump)
 	var cancelPause context.CancelFunc
+	var forwarder *statusForwarder
 	defer func() {
 		if cancelPause != nil {
 			cancelPause()
+		}
+		if forwarder != nil {
+			forwarder.stop()
 		}
 		close(stopPump)
 		cancel()
@@ -560,6 +720,9 @@ func (p *pluginInstance) collectExecution(
 			return executor.Outcome{}, p.exitError()
 		case <-pause:
 			pause = nil
+			if forwarder != nil {
+				forwarder.pause()
+			}
 			cancelPause = p.startPauseRetry(ctx, task)
 		case result := <-events:
 			if result.err != nil {
@@ -570,10 +733,68 @@ func (p *pluginInstance) collectExecution(
 				return executor.Outcome{}, fmt.Errorf("process executor: plugin %q: %w", p.name(), err)
 			}
 			if terminal {
+				if forwarder != nil {
+					forwarder.finish(statusReportDrainGrace)
+				}
 				return outcome, nil
 			}
+			report := result.event.GetStatusReport()
+			if report == nil || !p.validStatusReport(task, report) || executor.IsNilCapability(readiness) {
+				continue
+			}
+			if forwarder == nil {
+				forwarder = newStatusForwarder(ctx, p, task, readiness)
+			}
+			forwarder.enqueue(report)
 		}
 	}
+}
+
+func (p *pluginInstance) validStatusReport(task executor.AssignedTask, report *nibexecutorv1.StatusReport) bool {
+	if report == nil {
+		return false
+	}
+	if statusReportMatchesAssignment(report, task) {
+		return true
+	}
+	slog.Warn("process executor: ignoring mismatched status report",
+		"plugin", p.name(), "task_id", task.TaskID,
+		"report_task_id", report.GetTaskId(),
+		"report_generation", report.GetGeneration(), "report_attempt", report.GetAttempt())
+	return false
+}
+
+func (p *pluginInstance) forwardStatusReport(
+	ctx context.Context,
+	task executor.AssignedTask,
+	readiness executor.ReadinessRuntime,
+	report *nibexecutorv1.StatusReport,
+) {
+	if !p.validStatusReport(task, report) {
+		return
+	}
+	if executor.IsNilCapability(readiness) {
+		return
+	}
+	callCtx, cancel := context.WithTimeout(ctx, protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	if err := readiness.ReportReadiness(callCtx, report.GetReady(), report.GetMessage(), maps.Clone(report.GetAnnotations())); err != nil {
+		slog.Warn("process executor: readiness report failed",
+			"plugin", p.name(), "task_id", task.TaskID, "err", err)
+	}
+}
+
+func statusReportMatchesAssignment(report *nibexecutorv1.StatusReport, task executor.AssignedTask) bool {
+	if id := report.GetTaskId(); id != "" && id != task.TaskID {
+		return false
+	}
+	if generation := report.GetGeneration(); generation != 0 && generation != task.Generation {
+		return false
+	}
+	if attempt := report.GetAttempt(); attempt != 0 && attempt != task.Attempt {
+		return false
+	}
+	return true
 }
 
 func pumpExecuteStream(

@@ -128,6 +128,7 @@ message AssignedTask {
   string checkpoint_digest = 10;
   string checkpoint_blob_key = 11;
   bytes decision_answer_json = 12;
+  string last_attempt_reason = 13;
 }
 
 message ExecuteRequest {
@@ -168,7 +169,17 @@ message ExecuteEvent {
     Heartbeat heartbeat = 1;
     Progress progress = 2;
     Outcome outcome = 3;
+    StatusReport status_report = 4;
   }
+}
+
+message StatusReport {
+  string task_id = 1;
+  uint64 generation = 2;
+  uint64 attempt = 3;
+  bool ready = 4;
+  string message = 5;
+  map<string, string> annotations = 6;
 }
 
 message CancelRequest {

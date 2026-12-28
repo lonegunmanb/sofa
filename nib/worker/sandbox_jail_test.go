@@ -877,7 +877,7 @@ func testScratchCleanupRepairsPermissions(t *testing.T) {
 	outside := t.TempDir()
 	require.NoError(t, os.Chmod(outside, 0o755))
 	marker := filepath.Join(outside, "keep")
-	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o400))
+	require.NoError(t, os.WriteFile(marker, []byte("keep"), 0o400)) //nolint:tmgocheck // intentional read-only fixture verifying cleanup preserves external file permissions
 	before, err := os.Stat(outside)
 	require.NoError(t, err)
 	dir, locked := makeScratchPermissionFixture(t, outside)
@@ -932,7 +932,7 @@ func makeScratchPermissionFixture(t *testing.T, linkTarget string) (string, stri
 	dir := filepath.Join(t.TempDir(), "scratch with space")
 	locked := filepath.Join(dir, "locked")
 	require.NoError(t, os.MkdirAll(locked, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(locked, ".entry"), nil, 0o400))
+	require.NoError(t, os.WriteFile(filepath.Join(locked, ".entry"), nil, 0o400)) //nolint:tmgocheck // intentional read-only fixture verifying cleanup repairs locked scratch entries
 	if linkTarget != "" {
 		makeScratchDirLink(t, linkTarget, filepath.Join(locked, "nested-link"))
 	}
@@ -950,7 +950,7 @@ func makeScratchPermissionFixture(t *testing.T, linkTarget string) (string, stri
 			}
 		}
 	})
-	require.NoError(t, os.Chmod(locked, 0o555))
+	require.NoError(t, os.Chmod(locked, 0o555)) //nolint:tmgocheck // intentional read-only directory fixture verifying cleanup repairs locked scratch permissions
 	return dir, locked
 }
 

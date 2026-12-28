@@ -8,11 +8,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// ReadinessReporter optionally projects readiness transitions into task state.
-type ReadinessReporter interface {
-	ReportReadiness(ctx context.Context, ready bool, message string) error
-}
-
 type cappedCollector struct {
 	mu     sync.Mutex
 	limit  int
@@ -72,8 +67,20 @@ func (s *probeState) observe(success bool, successThreshold, failureThreshold in
 	return s.ready, false, ""
 }
 
-func runReadinessProbeLoop(probeCtx context.Context, sb executor.SandboxManager, containerID string, probe *ReadinessProbe, onChange func(context.Context, bool, string)) {
+type readinessTransition struct {
+	ready   bool
+	message string
+}
+
+func runReadinessProbeLoop(
+	probeCtx context.Context,
+	sb executor.SandboxManager,
+	containerID string,
+	probe *ReadinessProbe,
+	onChange func(context.Context, bool, string) error,
+) {
 	state := probeState{}
+	var pending *readinessTransition
 	interval := time.Duration(probe.IntervalSeconds) * time.Second
 	if interval <= 0 {
 		interval = time.Duration(defaultProbeIntervalSeconds) * time.Second
@@ -87,8 +94,16 @@ func runReadinessProbeLoop(probeCtx context.Context, sb executor.SandboxManager,
 			return
 		}
 		ready, changed, message := state.observe(success, probe.SuccessThreshold, probe.FailureThreshold)
-		if changed && onChange != nil {
-			onChange(probeCtx, ready, message)
+		if changed {
+			pending = &readinessTransition{ready: ready, message: message}
+		}
+		if pending != nil && onChange != nil {
+			if reportReadiness(probeCtx, probe, onChange, pending) {
+				pending = nil
+			}
+		}
+		if probeCtx.Err() != nil {
+			return
 		}
 		timer := time.NewTimer(interval)
 		select {
@@ -98,6 +113,21 @@ func runReadinessProbeLoop(probeCtx context.Context, sb executor.SandboxManager,
 		case <-timer.C:
 		}
 	}
+}
+
+func reportReadiness(
+	probeCtx context.Context,
+	probe *ReadinessProbe,
+	onChange func(context.Context, bool, string) error,
+	transition *readinessTransition,
+) bool {
+	timeout := time.Duration(probe.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = time.Duration(defaultProbeTimeoutSeconds) * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(probeCtx, timeout)
+	defer cancel()
+	return onChange(callCtx, transition.ready, transition.message) == nil
 }
 
 func runSingleProbe(probeCtx context.Context, sb executor.SandboxManager, containerID string, probe *ReadinessProbe) bool {
