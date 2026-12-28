@@ -10707,14 +10707,18 @@ type resumeCheckpointRef struct {
 	Seq               uint64
 	Digest            string
 	BlobKey           string
+	Generation        uint64
+	Attempt           uint64
 	ConsumedQCRound   int
 	BaseQCRoundBudget int
 }
 
 type resumeCheckpointCandidate struct {
-	Seq     uint64
-	Digest  string
-	BlobKey string
+	Seq        uint64
+	Digest     string
+	BlobKey    string
+	Generation uint64
+	Attempt    uint64
 }
 
 const maxResumeCheckpointBlobBytes = 4 << 20
@@ -10774,9 +10778,18 @@ func resumeCheckpointCandidates(snapshot *task.GetTaskResp, prior resumeFailedNo
 	ordered := nibcheckpoint.OrderedCandidates(watermark, history, nibcheckpoint.Candidate{
 		Seq: prior.inheritedSeq, Digest: prior.inheritedDigest, BlobKey: prior.inheritedBlobKey,
 	})
+	scopes := make(map[string]artifactAttemptScope, len(snapshot.CheckpointHistory))
+	for _, ref := range snapshot.CheckpointHistory {
+		key := strings.TrimSpace(ref.BlobKey) + "|" + strings.TrimSpace(ref.OutcomeDigest)
+		scopes[key] = artifactAttemptScope{generation: ref.Generation, attempt: ref.Attempt}
+	}
 	out := make([]resumeCheckpointCandidate, 0, len(ordered))
 	for _, c := range ordered {
-		out = append(out, resumeCheckpointCandidate{Seq: c.Seq, Digest: c.Digest, BlobKey: c.BlobKey})
+		scope := scopes[strings.TrimSpace(c.BlobKey)+"|"+strings.TrimSpace(c.Digest)]
+		out = append(out, resumeCheckpointCandidate{
+			Seq: c.Seq, Digest: c.Digest, BlobKey: c.BlobKey,
+			Generation: scope.generation, Attempt: scope.attempt,
+		})
 	}
 	return out
 }
@@ -10792,7 +10805,10 @@ func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, cand
 	if key == "" || digest == "" {
 		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob reference is incomplete", nil
 	}
-	ref := resumeCheckpointRef{Seq: candidate.Seq, Digest: digest, BlobKey: key}
+	ref := resumeCheckpointRef{
+		Seq: candidate.Seq, Digest: digest, BlobKey: key,
+		Generation: candidate.Generation, Attempt: candidate.Attempt,
+	}
 	if store == nil {
 		return ref, checkpoint.CheckpointRecord{}, true, "", nil
 	}
@@ -11972,6 +11988,7 @@ type deleteCleanupInputs struct {
 	protectedSources []gitx.SourceRef
 	preserves        []gitx.PreserveRef
 	sourceAuthByRepo map[string]git.AuthConfig
+	artifactScopes   []artifactAttemptScope
 	runID            string
 	namespace        string
 	runOverrides     map[string]string
@@ -11982,6 +11999,7 @@ type deleteCleanupInputs struct {
 func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.LoadedArchive) *deleteCleanupInputs {
 	inputs := &deleteCleanupInputs{
 		sourceAuthByRepo: buildSourceAuthMap(st),
+		artifactScopes:   collectRunArtifactScopes(st),
 		runID:            st.RunID,
 		namespace:        st.Namespace,
 		runOverrides:     maps.Clone(st.RunOverrides),
@@ -12200,8 +12218,8 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 // deleteRunResources removes every non-branch artifact of the deleted Run.
 func (a *RunActor) deleteRunResources(ctx context.Context, inputs *deleteCleanupInputs) error {
 	if a.opts.BlobStore != nil {
-		if err := a.opts.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", inputs.runID)); err != nil {
-			return fmt.Errorf("delete run blobs: %w", err)
+		if err := deleteRunBlobs(ctx, a.opts.BlobStore, inputs.runID, inputs.artifactScopes); err != nil {
+			return err
 		}
 	}
 	if a.opts.ConfigManager != nil {

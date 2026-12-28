@@ -3,7 +3,9 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -62,16 +65,39 @@ func TestIssue185DivergeFromForceAcceptedUpstreamAdversarial(t *testing.T) {
 	require.Empty(t, remote.tip(git.BaseBranchName(divergeSourceRunID, "worker.impl")))
 	require.Empty(t, remote.tip(git.WorkBranchName(divergeSourceRunID, "worker.plan")))
 	issue185CheckDivergeAnchors(t, child.RunID, start.SeededLedgerEntries, remote)
-	// Explicitly make the source ZIP unavailable even if DeleteRun only swept legacy keys.
-	if _, err := store.Stat(ctx, source.BlobKey); err == nil {
-		require.NoError(t, store.Delete(ctx, source.BlobKey))
-	}
 	_, err = store.Stat(ctx, source.BlobKey)
-	require.ErrorIs(t, err, blob.ErrNotFound)
+	require.ErrorIs(t, err, blob.ErrNotFound, "DeleteRun must reclaim the source attempt-scoped artifact")
 
 	t.Run("scoped_artifact_survives_delete", func(t *testing.T) {
 		issue185CheckDivergeArtifact(t, store, start, source)
 	})
+	childKey := start.SeededArtifacts[source.ID].BlobKey
+	require.NotEmpty(t, childKey)
+	_, err = store.Stat(ctx, childKey)
+	require.NoError(t, err)
+	issue185DeleteChildRun(t, store, remote, start)
+	_, err = store.Stat(ctx, childKey)
+	require.ErrorIs(t, err, blob.ErrNotFound, "deleting the child must reclaim its copied scoped ZIP")
+}
+
+func issue185DeleteChildRun(t *testing.T, store blob.Store, remote *issue185DivergeRemote, start run.StartRunReq) *run.DeleteRunResp {
+	t.Helper()
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	require.NoError(t, sm.Set(ctx, "run_actor_v1", map[string]any{
+		"run_id": start.RunID, "namespace": start.Namespace, "status": run.RunStatusRunning,
+		"plan_blob_key": start.PlanBlobKey, "plan_sha256": start.PlanSHA256,
+		"ledger":              git.LedgerSnapshot{Entries: start.SeededLedgerEntries},
+		"published_artifacts": start.SeededArtifacts,
+	}))
+	require.NoError(t, sm.Save(ctx))
+	actor := run.NewRunActor(run.RunOptions{BlobStore: store, GitAdapter: remote, BundleCacheRoot: t.TempDir()})
+	actor.SetID(start.RunID)
+	actor.SetStateManager(sm)
+	resp, err := actor.DeleteRun(ctx, &run.DeleteRunReq{})
+	require.NoError(t, err)
+	require.True(t, resp.Deleted, resp.ErrorMessage)
+	return resp
 }
 
 func issue185CheckDivergeAnchors(t *testing.T, childID string, ledger []git.BranchEntry, remote *issue185DivergeRemote) {
@@ -99,8 +125,6 @@ func issue185CheckDivergeArtifact(t *testing.T, store blob.Store, start run.Star
 	if _, copied := start.SeededArtifacts[source.ID]; !copied {
 		require.Equal(t, source.BlobKey, seeded[0].BlobKey, "current clone silently leaves a source-owned reference in its seed")
 	}
-	// PENDING_IMPL: the clone must rewrite and copy the scoped key in both seed projections.
-	t.Skip("pending implementation in next worker")
 	wantKey := fmt.Sprintf("g2-a3/runs/%s/artifacts/%s.zip", start.RunID, source.ID)
 	copied, ok := start.SeededArtifacts[source.ID]
 	require.True(t, ok, "the cloned run requires its own artifact index entry")
@@ -234,4 +258,373 @@ func (r *issue185DivergeRemote) tip(branch string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.refs[git.BranchTarget{RepoURL: divergeRepoURL, Branch: branch}]
+}
+
+// QC-002: a diverge rejected by the late global-pause gate must remove every staged
+// child-owned attempt-scoped ZIP while leaving the source report readable.
+func TestIssue185DivergePauseRejectionReclaimsScopedArtifact(t *testing.T) {
+	ctx := context.Background()
+	remote := &issue185DivergeRemote{refs: make(map[git.BranchTarget]string)}
+	backend := &issue185DivergeBackend{}
+	var memory *memBackend
+	var pauseStore *issue185PauseOnScopedArtifactStore
+	srv, _, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		memory = cfg.Backend.(*memBackend)
+		backend.memBackend = memory
+		cfg.Backend, cfg.BranchAnchorer = backend, remote
+		pauseStore = &issue185PauseOnScopedArtifactStore{Store: cfg.BlobStore}
+		cfg.BlobStore = pauseStore
+	})
+	_, source := seedIssue185Diverge(t, memory, store, remote, backend)
+	var pauseErr error
+	var pauseOnce sync.Once
+	pauseStore.onLanded = func() {
+		pauseOnce.Do(func() {
+			_, pauseErr = memory.SystemPause(ctx, &run.SystemPauseReq{Immediate: true, Reason: "pause during diverge"})
+		})
+	}
+	url := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
+	response := issue185DivergeHTTP(srv, http.MethodPost, url, `{"base_mode":"base"}`)
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+	require.NoError(t, pauseErr)
+	require.Empty(t, memory.startCalls, "rejected diverge must never call StartRun")
+	childRunID := pauseStore.childRunID()
+	require.NotEmpty(t, childRunID, "the paused copy must have staged a child artifact")
+	childKey := fmt.Sprintf("g2-a3/runs/%s/artifacts/%s.zip", childRunID, source.ID)
+	_, err := store.Stat(ctx, childKey)
+	require.ErrorIs(t, err, blob.ErrNotFound, "pause rejection must reclaim the child scoped ZIP")
+	_, err = store.Stat(ctx, fmt.Sprintf("runs/%s/plan/plan.sofaplan", childRunID))
+	require.ErrorIs(t, err, blob.ErrNotFound, "pause rejection must reclaim the child plan")
+	imports := t.TempDir()
+	require.NoError(t, artifact.NewService(store, artifact.ServiceOptions{}).StageImports(ctx, imports, []artifact.ImportRequest{{
+		Name: "report", RelPath: "report.txt", Sources: []artifact.ImportSource{{Artifact: source}},
+	}}), "source ZIP must remain readable")
+	contents, err := os.ReadFile(filepath.Join(imports, "report.txt"))
+	require.NoError(t, err)
+	require.Equal(t, issue185DivergeReport, string(contents))
+}
+
+// QC-002: when a later artifact copy fails after an earlier one landed, the earlier
+// child-owned scoped ZIP must still be rolled back without touching source keys.
+func TestIssue185DivergePartialCopyFailureReclaimsLandedArtifact(t *testing.T) {
+	ctx := context.Background()
+	remote := &issue185DivergeRemote{refs: make(map[git.BranchTarget]string)}
+	backend := &issue185DivergeBackend{}
+	var memory *memBackend
+	var failStore *issue185FailSecondArtifactStore
+	srv, _, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		memory = cfg.Backend.(*memBackend)
+		backend.memBackend = memory
+		cfg.Backend, cfg.BranchAnchorer = backend, remote
+		failStore = &issue185FailSecondArtifactStore{Store: cfg.BlobStore, firstLanded: make(chan struct{})}
+		cfg.BlobStore = failStore
+	})
+	_, first := seedIssue185Diverge(t, memory, store, remote, backend)
+	second := issue185SeedScopedReport(t, store, divergeSourceRunID, "extra", "second report\n")
+	memory.runs[divergeSourceRunID].Nodes[0].Artifacts = append(memory.runs[divergeSourceRunID].Nodes[0].Artifacts, second)
+	failStore.firstID = first.ID
+	failStore.secondID = second.ID
+
+	url := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
+	response := issue185DivergeHTTP(srv, http.MethodPost, url, `{"base_mode":"base"}`)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Empty(t, memory.startCalls, "failed copy must never call StartRun")
+	firstKey := failStore.landedKey()
+	require.NotEmpty(t, firstKey, "the first artifact copy must have landed before the second failed")
+	_, err := store.Stat(ctx, firstKey)
+	require.ErrorIs(t, err, blob.ErrNotFound, "partial copy failure must reclaim the landed child ZIP")
+	for _, source := range []artifact.PublishedArtifact{first, second} {
+		_, statErr := store.Stat(ctx, source.BlobKey)
+		require.NoError(t, statErr, "source ZIP %s must remain readable", source.BlobKey)
+	}
+}
+
+func issue185SeedScopedReport(t *testing.T, store blob.Store, runID, name, body string) artifact.PublishedArtifact {
+	t.Helper()
+	ctx := context.Background()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(staging, name+".txt"), []byte(body), 0o600))
+	published, err := artifact.NewService(store, artifact.ServiceOptions{}).Publish(ctx, runID, staging, []artifact.Artifact{{
+		Name: name, Type: "file", Path: name + ".txt",
+	}})
+	require.NoError(t, err)
+	require.Len(t, published, 1)
+	art := published[0]
+	raw, _, err := store.Get(ctx, art.BlobKey, art.SHA256)
+	require.NoError(t, err)
+	scoped := "g2-a3/" + art.BlobKey
+	_, putErr := store.Put(ctx, scoped, raw, art.SHA256)
+	closeErr := raw.Close()
+	require.NoError(t, putErr)
+	require.NoError(t, closeErr)
+	require.NoError(t, store.Delete(ctx, art.BlobKey))
+	art.BlobKey = scoped
+	return art
+}
+
+func issue185ScopedArtifactChildRunID(key string) string {
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(key), "/"), "/")
+	if len(parts) < 5 || parts[1] != "runs" || parts[3] != "artifacts" {
+		return ""
+	}
+	if !isIssue185ScopeSegment(parts[0]) {
+		return ""
+	}
+	return parts[2]
+}
+
+func isIssue185ScopeSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "g") {
+		return false
+	}
+	gen, att, ok := strings.Cut(strings.TrimPrefix(segment, "g"), "-a")
+	return ok && gen != "" && att != ""
+}
+
+type issue185PauseOnScopedArtifactStore struct {
+	blob.Store
+	mu       sync.Mutex
+	childID  string
+	onLanded func()
+}
+
+func (s *issue185PauseOnScopedArtifactStore) Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error) {
+	meta, err := s.Store.Put(ctx, key, r, expectedSHA256)
+	if err != nil {
+		return meta, err
+	}
+	if child := issue185ScopedArtifactChildRunID(key); child != "" {
+		s.mu.Lock()
+		s.childID = child
+		onLanded := s.onLanded
+		s.mu.Unlock()
+		if onLanded != nil {
+			onLanded()
+		}
+	}
+	return meta, nil
+}
+
+func (s *issue185PauseOnScopedArtifactStore) childRunID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.childID
+}
+
+type issue185FailSecondArtifactStore struct {
+	blob.Store
+	mu          sync.Mutex
+	firstID     string
+	secondID    string
+	firstLanded chan struct{}
+	once        sync.Once
+	landed      string
+}
+
+func (s *issue185FailSecondArtifactStore) Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error) {
+	if issue185ScopedArtifactChildRunID(key) == "" {
+		return s.Store.Put(ctx, key, r, expectedSHA256)
+	}
+	if strings.HasSuffix(key, "/artifacts/"+s.firstID+".zip") {
+		meta, err := s.Store.Put(ctx, key, r, expectedSHA256)
+		if err != nil {
+			return meta, err
+		}
+		s.mu.Lock()
+		s.landed = key
+		s.mu.Unlock()
+		s.once.Do(func() { close(s.firstLanded) })
+		return meta, nil
+	}
+	if strings.HasSuffix(key, "/artifacts/"+s.secondID+".zip") {
+		select {
+		case <-s.firstLanded:
+		case <-ctx.Done():
+			return blob.ObjectMeta{}, ctx.Err()
+		}
+		return blob.ObjectMeta{}, errors.New("injected second artifact copy failure")
+	}
+	return s.Store.Put(ctx, key, r, expectedSHA256)
+}
+
+func (s *issue185FailSecondArtifactStore) landedKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.landed
+}
+
+type issue185SlowAnchor struct {
+	*issue185DivergeRemote
+	err error
+}
+
+func (r *issue185SlowAnchor) AnchorBranchesAtCommits(ctx context.Context, _ string, _ []git.BranchAnchorSpec, _ git.AuthConfig) error {
+	<-ctx.Done()
+	r.err = ctx.Err()
+	return r.err
+}
+
+// QC-004: when the detached commit deadline expires during branch anchoring, the pre-admission
+// rollback must reclaim every staged child-owned blob using a fresh cleanup context, while the
+// source report stays readable and StartRun is never called.
+func TestIssue185DivergeExpiredCommitReclaimsStagedArtifacts(t *testing.T) {
+	ctx := context.Background()
+	remote := &issue185DivergeRemote{refs: make(map[git.BranchTarget]string)}
+	anchor := &issue185SlowAnchor{issue185DivergeRemote: remote}
+	backend := &issue185DivergeBackend{}
+	var tracking *issue185PauseOnScopedArtifactStore
+	srv, memory, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		backend.memBackend = cfg.Backend.(*memBackend)
+		cfg.Backend, cfg.BranchAnchorer = backend, anchor
+		tracking = &issue185PauseOnScopedArtifactStore{Store: cfg.BlobStore}
+		cfg.BlobStore = tracking
+	})
+	_, source := seedIssue185Diverge(t, memory, store, remote, backend)
+	synctest.Test(t, func(t *testing.T) {
+		path := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
+		response := issue185DivergeHTTP(srv, http.MethodPost, path, `{"base_mode":"base"}`)
+		require.ErrorIs(t, anchor.err, context.DeadlineExceeded)
+		require.NotEqual(t, http.StatusCreated, response.Code)
+		require.Empty(t, memory.startCalls, "expired pre-admission diverge must never call StartRun")
+		child := tracking.childRunID()
+		require.NotEmpty(t, child, "the local store committed the copy before the deadline")
+		_, err := store.Stat(ctx, source.BlobKey)
+		require.NoError(t, err, "source report must remain readable")
+		childKey := strings.Replace(source.BlobKey, "/runs/"+divergeSourceRunID+"/", "/runs/"+child+"/", 1)
+		require.NotEqual(t, source.BlobKey, childKey)
+		_, err = store.Stat(ctx, childKey)
+		require.ErrorIs(t, err, blob.ErrNotFound, "expired pre-admission diverge must remove %s", childKey)
+		_, err = store.Stat(ctx, fmt.Sprintf("runs/%s/plan/plan.sofaplan", child))
+		require.ErrorIs(t, err, blob.ErrNotFound, "expired pre-admission diverge must remove the child plan")
+	})
+}
+
+type issue185LostStartReplyBackend struct {
+	*issue185DivergeBackend
+	store     blob.Store
+	committed *run.StartRunResp
+	artifact  artifact.PublishedArtifact
+	planKey   string
+}
+
+func (b *issue185LostStartReplyBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	for _, art := range req.SeededArtifacts {
+		if _, err := b.store.Stat(ctx, art.BlobKey); err != nil {
+			return nil, err
+		}
+		b.artifact = art
+	}
+	b.planKey = req.PlanBlobKey
+	resp, err := b.memBackend.StartRun(ctx, req)
+	if err != nil || resp == nil || !resp.Accepted {
+		return resp, err
+	}
+	b.committed = resp
+	return nil, io.ErrUnexpectedEOF
+}
+
+// QC-005: StartRun may commit the child and then lose its reply. The ambiguous error must retain
+// the child's plan, secrets and staged scoped report so downstream import still works.
+func TestIssue185DivergeLostStartReplyRetainsAdmittedArtifacts(t *testing.T) {
+	ctx := context.Background()
+	remote := &issue185DivergeRemote{refs: make(map[git.BranchTarget]string)}
+	inner := &issue185DivergeBackend{}
+	backend := &issue185LostStartReplyBackend{issue185DivergeBackend: inner}
+	srv, memory, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		inner.memBackend = cfg.Backend.(*memBackend)
+		cfg.Backend, cfg.BranchAnchorer = backend, remote
+		backend.store = cfg.BlobStore
+	})
+	_, source := seedIssue185Diverge(t, memory, store, remote, inner)
+	path := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
+	response := issue185DivergeHTTP(srv, http.MethodPost, path, `{"base_mode":"base","secrets":{"COPILOT_TOKEN":"diverged-secret"}}`)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+	require.NotNil(t, backend.committed, "the backend accepted the child before losing its reply")
+	child, err := memory.GetRunState(ctx, backend.committed.RunID)
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusRunning, child.Status)
+	require.NotEmpty(t, backend.artifact.BlobKey)
+	require.NotEqual(t, source.BlobKey, backend.artifact.BlobKey)
+	require.True(t, strings.HasPrefix(backend.artifact.BlobKey, "g2-a3/runs/"+child.RunID+"/artifacts/"),
+		"the admitted child must keep its attempt-scoped report key, got %s", backend.artifact.BlobKey)
+	_, err = store.Stat(ctx, source.BlobKey)
+	require.NoError(t, err, "source report must remain readable")
+	_, err = store.Stat(ctx, backend.artifact.BlobKey)
+	require.NoError(t, err, "accepted child must retain its required report")
+	_, err = store.Stat(ctx, backend.planKey)
+	require.NoError(t, err, "accepted child must retain its plan")
+	memory.mu.Lock()
+	_, secretRetained := memory.secrets[cfgKey(config.ScopeRun, "", child.RunID, "COPILOT_TOKEN")]
+	memory.mu.Unlock()
+	require.True(t, secretRetained, "ambiguous StartRun must retain the child-scoped secret")
+	imports := t.TempDir()
+	require.NoError(t, artifact.NewService(store, artifact.ServiceOptions{}).StageImports(ctx, imports, []artifact.ImportRequest{{
+		Name: "report", RelPath: "report.txt", Sources: []artifact.ImportSource{{Artifact: backend.artifact}},
+	}}))
+	contents, err := os.ReadFile(filepath.Join(imports, "report.txt"))
+	require.NoError(t, err)
+	require.Equal(t, issue185DivergeReport, string(contents))
+}
+
+type issue185RejectStartBackend struct {
+	*issue185DivergeBackend
+	store     blob.Store
+	calls     int
+	runID     string
+	planKey   string
+	artifacts []artifact.PublishedArtifact
+}
+
+func (b *issue185RejectStartBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	b.calls++
+	b.runID = req.RunID
+	b.planKey = req.PlanBlobKey
+	for _, art := range req.SeededArtifacts {
+		if _, err := b.store.Stat(ctx, art.BlobKey); err != nil {
+			return nil, err
+		}
+		b.artifacts = append(b.artifacts, art)
+	}
+	return &run.StartRunResp{
+		RunID:        req.RunID,
+		Accepted:     false,
+		ErrorCode:    run.ErrCodeConflict,
+		ErrorMessage: "admission rejected before commit",
+	}, run.ErrRunConflict
+}
+
+// QC-005: an explicit pre-admission rejection authorizes reclaiming the staged child plan, scoped
+// ZIP and secret scope while preserving the source report.
+func TestIssue185DivergeStartRunRejectionReclaimsStagedArtifacts(t *testing.T) {
+	ctx := context.Background()
+	remote := &issue185DivergeRemote{refs: make(map[git.BranchTarget]string)}
+	inner := &issue185DivergeBackend{}
+	backend := &issue185RejectStartBackend{issue185DivergeBackend: inner}
+	srv, memory, store, _ := newDivergeTestServer(t, func(cfg *server.Config) {
+		inner.memBackend = cfg.Backend.(*memBackend)
+		cfg.Backend, cfg.BranchAnchorer = backend, remote
+		backend.store = cfg.BlobStore
+	})
+	_, source := seedIssue185Diverge(t, memory, store, remote, inner)
+	path := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
+	response := issue185DivergeHTTP(srv, http.MethodPost, path, `{"base_mode":"base","secrets":{"COPILOT_TOKEN":"diverged-secret"}}`)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Equal(t, 1, backend.calls)
+	require.NotEmpty(t, backend.runID)
+	require.NotEqual(t, divergeSourceRunID, backend.runID)
+	require.NotEmpty(t, backend.planKey)
+	require.NotEmpty(t, backend.artifacts)
+	_, err := store.Stat(ctx, source.BlobKey)
+	require.NoError(t, err, "source report must remain readable")
+	_, err = store.Stat(ctx, backend.planKey)
+	require.ErrorIs(t, err, blob.ErrNotFound, "explicit rejection must reclaim the child plan")
+	for _, art := range backend.artifacts {
+		require.NotEqual(t, source.BlobKey, art.BlobKey)
+		_, err = store.Stat(ctx, art.BlobKey)
+		require.ErrorIs(t, err, blob.ErrNotFound, "explicit rejection must reclaim child ZIP %s", art.BlobKey)
+	}
+	memory.mu.Lock()
+	_, secretRetained := memory.secrets[cfgKey(config.ScopeRun, "", backend.runID, "COPILOT_TOKEN")]
+	memory.mu.Unlock()
+	require.False(t, secretRetained, "explicit rejection must reclaim the child secret scope")
 }

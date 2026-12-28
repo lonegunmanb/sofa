@@ -124,6 +124,14 @@ func (c *countingBlobStore) putCount() int {
 	return c.puts
 }
 
+func (c *countingBlobStore) List(ctx context.Context, prefix string) ([]string, error) {
+	lister, ok := c.Store.(blob.KeyLister)
+	if !ok {
+		return nil, blob.ErrUnsupportedOperation
+	}
+	return lister.List(ctx, prefix)
+}
+
 // anchorCall captures one AnchorBranchesAtCommits invocation.
 type anchorCall struct {
 	RepoURL string

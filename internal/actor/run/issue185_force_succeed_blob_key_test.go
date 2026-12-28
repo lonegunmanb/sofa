@@ -184,8 +184,6 @@ func issue185CheckArtifactImport(t *testing.T, h *runHarness, fake *issue157NibC
 		require.Empty(t, launch.contents)
 	}
 
-	// PENDING_IMPL: the persisted producer key must be usable by a different attempt.
-	t.Skip("pending implementation in next worker")
 	wantKey := fmt.Sprintf("g%d-a%d/%s", generation, attempt, rawKey)
 	assert.Equal(t, wantKey, persisted[art.ID].BlobKey)
 	_, err = h.blobStore.Stat(h.ctx, wantKey)
@@ -238,6 +236,14 @@ func (s *issue185BlobReads) count(key string) int {
 	return s.reads[key]
 }
 
+func (s *issue185BlobReads) List(ctx context.Context, prefix string) ([]string, error) {
+	lister, ok := s.Store.(blob.KeyLister)
+	if !ok {
+		return nil, blob.ErrUnsupportedOperation
+	}
+	return lister.List(ctx, prefix)
+}
+
 func TestIssue185ForceSucceedDeleteRunRefKinds(t *testing.T) {
 	h, fake, _, newActor := issue185StartArtifactRun(t)
 	producer := issue185SubmittedWorker(t, h, fake, issue185Producer, 1)
@@ -256,10 +262,27 @@ func TestIssue185ForceSucceedDeleteRunRefKinds(t *testing.T) {
 	require.NoError(t, err)
 	sibling := git.BaseBranchName("run-185-sibling", issue185Producer)
 	require.NoError(t, h.gitAdapter.AnchorBranchAtCommit(h.ctx, issue185Repo, node.BaseSHA, sibling, "", git.AuthConfig{}))
+	require.Len(t, node.Artifacts, 1)
+	runArtifactKey := node.Artifacts[0].BlobKey
+	require.NotEmpty(t, runArtifactKey)
+	_, statErr := h.blobStore.Stat(h.ctx, runArtifactKey)
+	require.NoError(t, statErr, "force-succeed must have published the run artifact")
+	checkpointSnapshotKey := fmt.Sprintf("g1-a1/runs/%s/checkpoints/%s/seq-4/artifacts.zip", h.runID, issue185Producer)
+	_, statErr = h.blobStore.Stat(h.ctx, checkpointSnapshotKey)
+	require.NoError(t, statErr)
+	siblingBlobKey := fmt.Sprintf("g1-a1/runs/run-185-sibling/artifacts/%s.zip", node.Artifacts[0].ID)
+	_, statErr = h.blobStore.Put(h.ctx, siblingBlobKey, strings.NewReader("sibling"), "")
+	require.NoError(t, statErr)
 	before := issue185RemoteRefs(h)
 	resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
 	require.NoError(t, err)
 	require.True(t, resp.Deleted, resp.ErrorMessage)
+	_, statErr = h.blobStore.Stat(h.ctx, runArtifactKey)
+	require.ErrorIs(t, statErr, blob.ErrNotFound, "DeleteRun must reclaim the force-succeed artifact ZIP")
+	_, statErr = h.blobStore.Stat(h.ctx, checkpointSnapshotKey)
+	require.ErrorIs(t, statErr, blob.ErrNotFound, "DeleteRun must reclaim the attempt-scoped checkpoint ZIP")
+	_, statErr = h.blobStore.Stat(h.ctx, siblingBlobKey)
+	require.NoError(t, statErr, "DeleteRun must leave a sibling run's scoped object")
 	after := issue185RemoteRefs(h)
 	require.Equal(t, node.BaseSHA, after[sibling], "deletion must leave the other run's anchor")
 	got := make(map[string]run.RefKind)

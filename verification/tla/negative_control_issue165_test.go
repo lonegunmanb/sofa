@@ -483,7 +483,7 @@ func issue165OrderedWrappedActions() map[string]bool {
 	names := []string{
 		"Kick", "NodeFail", "ResumeFailed", "ForceSucceed", "Rerun",
 		"GlobalPause", "SystemResume", "PublishHeadOutbox", "RetryHeadOutbox",
-		"SettleNetworkMsg(m)",
+		"SettleNetworkMsg(m)", "NormalComplete", "Diverge", "DeleteRun", "ImportArtifact",
 	}
 	for i := 0; i < 9; i++ {
 		names = append(names, "Reconcile_Branch"+strconv.Itoa(i))

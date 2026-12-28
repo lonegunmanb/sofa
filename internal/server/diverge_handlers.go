@@ -42,6 +42,9 @@ const (
 	// staging and StartRun) so a client disconnect can never abandon a half-started clone while a
 	// genuinely stuck backend still releases its resources.
 	divergeCommitTimeout = 5 * time.Minute
+	// divergeCleanupTimeout bounds best-effort rollback of a definitively rejected clone. Cleanup
+	// uses its own context so an expired commit deadline can never strand staged child objects.
+	divergeCleanupTimeout = 30 * time.Second
 )
 
 // BranchAnchorer is the narrow git boundary the diverge handler needs to materialize the branch
@@ -569,6 +572,8 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 			return nil, &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(pausedErr.Resp), Cause: run.ErrSystemPaused}
 		case errors.Is(cloneErr, errSystemPauseGateRead):
 			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("unable to read system pause state: " + cloneErr.Error()), Cause: cloneErr}
+		case errors.Is(cloneErr, errDivergeAdmissionAmbiguous):
+			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues)), Cause: cloneErr}
 		}
 		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues))}
 	}
@@ -1173,21 +1178,44 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 	}
 
 	// 1. The clone owns its own plan archive so a source Run deletion can never strand it.
+	staged := newDivergeStagedBlobs(s.cfg.BlobStore)
 	planSHA, err := s.copyBlob(ctx, sourcePlanKey, newPlanKey, strings.TrimSpace(in.source.PlanSHA256))
 	if err != nil {
 		return nil, fmt.Errorf("copy plan archive: %w", err)
 	}
+	staged.record(newPlanKey)
 	// 2. Reused nodes keep their published artifacts and winning-round logs under the new Run id.
 	reused := reusedNodeSummaries(in.source, in.resetSet)
-	seededArtifacts, err := s.copyReusedBlobs(ctx, in, reused)
+	seededArtifacts, err := s.copyReusedBlobsStaged(ctx, in, reused, staged)
 	if err != nil {
+		staged.rollback(ctx, in.newRunID)
 		return nil, err
 	}
 	// 3. Anchor every branch the clone depends on, exactly once per repository.
 	anchors, ledgerEntries, err := buildDivergeAnchors(in, reused)
 	if err != nil {
+		staged.rollback(ctx, in.newRunID)
 		return nil, err
 	}
+	if err := s.anchorDivergeBranches(ctx, anchors); err != nil {
+		staged.rollback(ctx, in.newRunID)
+		return nil, err
+	}
+	// 4. Request secrets live only in the NEW Run scope, and only if the Run actually starts.
+	scopedSecrets, err := s.writeDivergeSecrets(ctx, in)
+	if err != nil {
+		staged.rollback(ctx, in.newRunID)
+		return nil, err
+	}
+	if err := s.divergeAdmissionGate(ctx); err != nil {
+		s.cleanupDivergeStaging(ctx, staged, scopedSecrets, in.newRunID)
+		return nil, err
+	}
+	startReq := s.buildDivergeStartRunReq(in, newPlanKey, planSHA, reused, seededArtifacts, ledgerEntries)
+	return s.startDivergedRun(ctx, in.newRunID, startReq, staged, scopedSecrets)
+}
+
+func (s *Server) anchorDivergeBranches(ctx context.Context, anchors map[string][]git.BranchAnchorSpec) error {
 	repos := make([]string, 0, len(anchors))
 	for repoURL := range anchors {
 		repos = append(repos, repoURL)
@@ -1195,44 +1223,117 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 	sort.Strings(repos)
 	for _, repoURL := range repos {
 		if err := s.cfg.BranchAnchorer.AnchorBranchesAtCommits(ctx, repoURL, anchors[repoURL], git.AuthConfig{}); err != nil {
-			return nil, fmt.Errorf("anchor branches on %s: %w", repoURL, err)
+			return fmt.Errorf("anchor branches on %s: %w", repoURL, err)
 		}
 	}
+	return nil
+}
 
-	// 4. Request secrets live only in the NEW Run scope, and only if the Run actually starts.
-	scopedSecrets, err := s.writeDivergeSecrets(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *Server) divergeAdmissionGate(ctx context.Context) error {
 	if pauseResp, paused, gateErr := s.rejectIfSystemPaused(ctx); gateErr != nil {
-		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
-		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
-		return nil, fmt.Errorf("%w: %w", errSystemPauseGateRead, gateErr)
+		return fmt.Errorf("%w: %w", errSystemPauseGateRead, gateErr)
 	} else if paused {
-		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
-		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
-		return nil, &systemPausedAdmissionError{Resp: pauseResp}
+		return &systemPausedAdmissionError{Resp: pauseResp}
 	}
+	return nil
+}
 
-	startReq := s.buildDivergeStartRunReq(in, newPlanKey, planSHA, reused, seededArtifacts, ledgerEntries)
+func (s *Server) startDivergedRun(
+	ctx context.Context,
+	runID string,
+	startReq *run.StartRunReq,
+	staged *divergeStagedBlobs,
+	scopedSecrets []string,
+) (*divergeCloneResult, error) {
 	startResp, startErr := s.cfg.Backend.StartRun(ctx, startReq)
-	if startErr != nil || startResp == nil || !startResp.Accepted {
-		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
-		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
-		if errors.Is(startErr, run.ErrSystemPaused) || (startResp != nil && startResp.ErrorCode == run.ErrCodeSystemPaused) {
-			return nil, &systemPausedAdmissionError{}
-		}
-		if startErr != nil {
-			return nil, startErr
-		}
-		msg := "failed to start diverged run"
-		if startResp != nil && startResp.ErrorMessage != "" {
-			msg = startResp.ErrorMessage
-		}
-		return nil, errors.New(msg)
+	if startResp != nil && startResp.Accepted {
+		return &divergeCloneResult{runID: startResp.RunID, status: startResp.Status}, nil
 	}
-	return &divergeCloneResult{runID: startResp.RunID, status: startResp.Status}, nil
+	if !divergeAdmissionDefinitivelyRejected(startResp, startErr) {
+		// A transport failure or lost reply does not prove the child was rejected: StartRun may
+		// already have committed it. Keep its plan, secrets and staged blobs so the admitted Run
+		// can still import its required reports.
+		if startErr != nil {
+			return nil, fmt.Errorf("%w: %w", errDivergeAdmissionAmbiguous, startErr)
+		}
+		return nil, errDivergeAdmissionAmbiguous
+	}
+	s.cleanupDivergeStaging(ctx, staged, scopedSecrets, runID)
+	return nil, divergeStartRejectionError(startResp, startErr)
+}
+
+// errDivergeAdmissionAmbiguous marks a StartRun outcome that neither accepted nor definitively
+// rejected the child Run (for example a lost RPC reply). Staged child state must be retained.
+var errDivergeAdmissionAmbiguous = errors.New("diverge admission outcome is unknown; the child run may have been created")
+
+// divergeAdmissionDefinitivelyRejected reports whether the backend explicitly refused admission.
+// Only an authoritative refusal authorizes deleting the staged child-owned plan, blobs and secrets.
+func divergeAdmissionDefinitivelyRejected(resp *run.StartRunResp, err error) bool {
+	if resp != nil {
+		return !resp.Accepted
+	}
+	return errors.Is(err, run.ErrSystemPaused) || errors.Is(err, run.ErrRunConflict)
+}
+
+func divergeStartRejectionError(resp *run.StartRunResp, err error) error {
+	if errors.Is(err, run.ErrSystemPaused) || (resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused) {
+		return &systemPausedAdmissionError{}
+	}
+	if err != nil {
+		return err
+	}
+	msg := "failed to start diverged run"
+	if resp != nil && resp.ErrorMessage != "" {
+		msg = resp.ErrorMessage
+	}
+	return errors.New(msg)
+}
+
+func (s *Server) cleanupDivergeStaging(ctx context.Context, staged *divergeStagedBlobs, scopedSecrets []string, runID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), divergeCleanupTimeout)
+	defer cancel()
+	staged.rollback(cleanupCtx, runID)
+	s.cleanupDivergeSecrets(cleanupCtx, scopedSecrets, runID)
+}
+
+type divergeStagedBlobs struct {
+	store blob.Store
+	mu    sync.Mutex
+	keys  []string
+}
+
+func newDivergeStagedBlobs(store blob.Store) *divergeStagedBlobs {
+	return &divergeStagedBlobs{store: store}
+}
+
+func (b *divergeStagedBlobs) record(key string) {
+	if b == nil || b.store == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	b.mu.Lock()
+	b.keys = append(b.keys, key)
+	b.mu.Unlock()
+}
+
+// rollback removes every staged child-owned object without touching any source key.
+func (b *divergeStagedBlobs) rollback(ctx context.Context, runID string) {
+	if b == nil || b.store == nil {
+		return
+	}
+	// Cleanup must survive an expired commit deadline: LocalStore and S3 reject Delete calls made
+	// with a canceled context, which would leave staged child artifacts behind.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), divergeCleanupTimeout)
+	defer cancel()
+	b.mu.Lock()
+	keys := slices.Clone(b.keys)
+	b.keys = nil
+	b.mu.Unlock()
+	for _, key := range keys {
+		_ = b.store.Delete(cleanupCtx, key)
+	}
+	if strings.TrimSpace(runID) != "" {
+		_ = b.store.DeletePrefix(cleanupCtx, fmt.Sprintf("runs/%s/", runID))
+	}
 }
 
 // buildDivergeStartRunReq assembles the StartRun request for a cloned diverge Run.
@@ -1263,7 +1364,7 @@ func (s *Server) buildDivergeStartRunReq(
 		},
 		CreatedBy:           in.caller.Normalize(),
 		MCPLineageDepth:     in.lineageDepth,
-		SeededNodes:         buildSeededNodes(in, reused),
+		SeededNodes:         buildSeededNodes(in, reused, seededArtifacts),
 		SeededArtifacts:     seededArtifacts,
 		SeededLedgerEntries: ledgerEntries,
 		PinnedNodeBases:     buildPinnedBases(in),
@@ -1327,7 +1428,20 @@ func reusedNodeSummaries(state *run.GetRunStateResp, resetSet map[string]struct{
 
 // copyReusedBlobs copies the artifacts and the winning-round log stream of every reused node under
 // the new Run id. A bounded fan-out keeps a wide DAG from stampeding the object store.
-func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reused []run.NodeRunSummary) (map[string]artifact.PublishedArtifact, error) {
+func (s *Server) copyReusedBlobs(
+	ctx context.Context,
+	in divergeCloneInput,
+	reused []run.NodeRunSummary,
+) (map[string]artifact.PublishedArtifact, error) {
+	return s.copyReusedBlobsStaged(ctx, in, reused, nil)
+}
+
+func (s *Server) copyReusedBlobsStaged(
+	ctx context.Context,
+	in divergeCloneInput,
+	reused []run.NodeRunSummary,
+	staged *divergeStagedBlobs,
+) (map[string]artifact.PublishedArtifact, error) {
 	seeded := make(map[string]artifact.PublishedArtifact)
 	if len(reused) == 0 {
 		return seeded, nil
@@ -1342,7 +1456,7 @@ func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reus
 		}
 		for _, art := range summary.Artifacts {
 			group.Go(func() error {
-				copied, err := s.copyArtifactBlob(groupCtx, in, addr, art)
+				copied, err := s.copyArtifactBlob(groupCtx, in, addr, art, staged)
 				if err != nil {
 					return err
 				}
@@ -1359,7 +1473,7 @@ func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reus
 		group.Go(func() error {
 			sourceKey := runner.NodeLogBlobKey(in.source.RunID, addr, epoch)
 			targetKey := runner.NodeLogBlobKey(in.newRunID, addr, 1)
-			if err := s.copyBlobIfPresent(groupCtx, sourceKey, targetKey); err != nil {
+			if err := s.copyBlobIfPresent(groupCtx, sourceKey, targetKey, staged); err != nil {
 				return fmt.Errorf("copy log stream of %s: %w", addr, err)
 			}
 			return nil
@@ -1372,7 +1486,13 @@ func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reus
 }
 
 // copyArtifactBlob duplicates one published artifact under the new Run's artifact namespace.
-func (s *Server) copyArtifactBlob(ctx context.Context, in divergeCloneInput, addr string, art artifact.PublishedArtifact) (artifact.PublishedArtifact, error) {
+func (s *Server) copyArtifactBlob(
+	ctx context.Context,
+	in divergeCloneInput,
+	addr string,
+	art artifact.PublishedArtifact,
+	staged *divergeStagedBlobs,
+) (artifact.PublishedArtifact, error) {
 	sourceKey := strings.TrimSpace(art.BlobKey)
 	if sourceKey == "" {
 		sourceKey = fmt.Sprintf("runs/%s/artifacts/%s.zip", in.source.RunID, art.ID)
@@ -1385,6 +1505,7 @@ func (s *Server) copyArtifactBlob(ctx context.Context, in divergeCloneInput, add
 	if err != nil {
 		return art, fmt.Errorf("copy artifact %s of %s: %w", art.ID, addr, err)
 	}
+	staged.record(targetKey)
 	copied := art
 	copied.BlobKey = targetKey
 	if sha != "" {
@@ -1394,23 +1515,52 @@ func (s *Server) copyArtifactBlob(ctx context.Context, in divergeCloneInput, add
 }
 
 // copyBlobIfPresent copies a blob that may legitimately be absent (a node without a log stream).
-func (s *Server) copyBlobIfPresent(ctx context.Context, sourceKey, targetKey string) error {
+func (s *Server) copyBlobIfPresent(ctx context.Context, sourceKey, targetKey string, staged *divergeStagedBlobs) error {
 	if _, err := s.copyBlob(ctx, sourceKey, targetKey, ""); err != nil {
 		if errors.Is(err, blob.ErrNotFound) {
 			return nil
 		}
 		return err
 	}
+	staged.record(targetKey)
 	return nil
 }
 
 // rewriteRunScopedKey moves a `runs/<old>/...` blob key into the new Run's namespace.
 func rewriteRunScopedKey(key, oldRunID, newRunID string) string {
+	key = strings.TrimPrefix(strings.TrimSpace(key), "/")
+	scopePrefix := ""
+	if segment, rest, ok := strings.Cut(key, "/"); ok {
+		if isDivergeAttemptScopeSegment(segment) {
+			scopePrefix = segment + "/"
+			key = rest
+		}
+	}
 	prefix := fmt.Sprintf("runs/%s/", oldRunID)
 	if !strings.HasPrefix(key, prefix) {
 		return ""
 	}
-	return fmt.Sprintf("runs/%s/%s", newRunID, strings.TrimPrefix(key, prefix))
+	return scopePrefix + fmt.Sprintf("runs/%s/%s", newRunID, strings.TrimPrefix(key, prefix))
+}
+
+func isDivergeAttemptScopeSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "g") {
+		return false
+	}
+	generation, attempt, ok := strings.Cut(strings.TrimPrefix(segment, "g"), "-a")
+	return ok && isDivergeDigits(generation) && isDivergeDigits(attempt)
+}
+
+func isDivergeDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // buildDivergeAnchors groups the branch pointers the clone needs by repository, so the whole clone
@@ -1494,7 +1644,7 @@ func divergeNodeBranchKind(nodeKind string) git.BranchKind {
 }
 
 // buildSeededNodes projects the reused subgraph into the clone's seed payload.
-func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[string]run.SeededNodeSpec {
+func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary, seededArtifacts map[string]artifact.PublishedArtifact) map[string]run.SeededNodeSpec {
 	if len(reused) == 0 {
 		return nil
 	}
@@ -1508,6 +1658,13 @@ func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[str
 		if addr != "" && strings.TrimSpace(summary.RepoURL) != "" && strings.TrimSpace(summary.CommitSHA) != "" {
 			workBranch = git.WorkBranchName(in.newRunID, addr)
 		}
+		artifacts := make([]artifact.PublishedArtifact, 0, len(summary.Artifacts))
+		for _, art := range summary.Artifacts {
+			if copied, ok := seededArtifacts[art.ID]; ok {
+				art = copied
+			}
+			artifacts = append(artifacts, art)
+		}
 		seeded[addr] = run.SeededNodeSpec{
 			Status:      summary.Status,
 			Kind:        summary.Kind,
@@ -1515,7 +1672,7 @@ func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[str
 			RepoURL:     summary.RepoURL,
 			WorkBranch:  workBranch,
 			CommitSHA:   summary.CommitSHA,
-			Artifacts:   slices.Clone(summary.Artifacts),
+			Artifacts:   artifacts,
 			DynamicKeys: slices.Clone(summary.DynamicKeys),
 			ReusedFrom: &run.ReusedNodeOrigin{
 				SourceRunID: in.source.RunID,

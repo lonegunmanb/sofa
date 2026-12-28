@@ -28,6 +28,8 @@ type forceSucceedCheckpoint struct {
 	CommitSHA          string
 	GatekeeperVerified bool
 	Artifacts          []artifact.PublishedArtifact
+	ArtifactGeneration uint64
+	ArtifactAttempt    uint64
 }
 
 type forceSucceedNodePrior struct {
@@ -80,7 +82,10 @@ func lineageCandidatesFromRecord(rec *nodeStateRecord) []resumeCheckpointCandida
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, resumeCheckpointCandidate{Seq: ref.Seq, Digest: digest, BlobKey: blobKey})
+		out = append(out, resumeCheckpointCandidate{
+			Seq: ref.Seq, Digest: digest, BlobKey: blobKey,
+			Generation: ref.Generation, Attempt: ref.Attempt,
+		})
 	}
 	return out
 }
@@ -482,8 +487,10 @@ func (a *RunActor) forceSucceedCandidateCheckpoint(
 			AwakenedDownstream: []string{},
 		}, nil
 	}
+	scope := resolveArtifactAttemptScope(ref.Generation, ref.Attempt, ref.BlobKey, record.Epoch)
 	return forceSucceedCheckpoint{
 		Ref: ref, Record: record, CommitSHA: sha, GatekeeperVerified: verified,
+		ArtifactGeneration: scope.generation, ArtifactAttempt: scope.attempt,
 	}, true, "", nil, nil
 }
 
@@ -807,8 +814,10 @@ func (a *RunActor) forceSucceedPublishCheckpointArtifacts(ctx context.Context, p
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	var svc *artifact.Service
+	scope := resolveArtifactAttemptScope(cp.ArtifactGeneration, cp.ArtifactAttempt, cp.Ref.BlobKey, cp.Record.Epoch)
 	if a.opts.BlobStore != nil {
-		svc = artifact.NewService(a.opts.BlobStore, artifact.ServiceOptions{})
+		scopedStore := &artifactAttemptScopedStore{Store: a.opts.BlobStore, scope: scope}
+		svc = artifact.NewService(scopedStore, artifact.ServiceOptions{})
 	}
 	// A nil snapshot means the checkpoint staged no files. Validate an empty directory against
 	// the declarations so missing required artifacts fail and absent optional artifacts pass,
@@ -836,6 +845,9 @@ func (a *RunActor) forceSucceedPublishCheckpointArtifacts(ctx context.Context, p
 	published, err := svc.Publish(ctx, prior.runID, tmpDir, validDecls)
 	if err != nil {
 		return refuse(fmt.Sprintf("publish artifacts: %v", err))
+	}
+	for i := range published {
+		published[i].BlobKey = scope.scopeKey(published[i].BlobKey)
 	}
 	cp.Artifacts = published
 	return cp, nil, nil

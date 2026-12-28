@@ -115,6 +115,7 @@ internal/server/bridge.go Sha256HexFile # substrate bridge re-export (slice 191)
 internal/server/bridge.go VarsBackendAPIError # substrate bridge re-export (slice 191) for downstream products
 internal/server/bridge.go WriteJSON # substrate bridge re-export (slice 191) for downstream products
 internal/server/bridge.go WriteJSONError # substrate bridge re-export (slice 191) for downstream products
+internal/server/diverge_handlers.go Server.copyReusedBlobs # test-only compatibility wrapper retained for qc verdict rework coverage
 internal/server/handlers.go splitNDJSONLines # NDJSON framing test seam matching log_window behavior
 internal/server/nib_proxy.go NewNibClient # embedded nib HTTP client constructor used by tests and downstream shells
 internal/server/nib_task_events.go nibTaskQueryFromResponse # task-event query projection helper covered by tests

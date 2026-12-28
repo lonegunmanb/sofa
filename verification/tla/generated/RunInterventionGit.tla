@@ -21,7 +21,7 @@ VARIABLES state, outbox, network, reminders, probes
 
 vars == <<state, outbox, network, reminders, probes>>
 
-StateSet == [run_status : {"RUNNING", "FAILED", "PAUSED"}, global_paused : BOOLEAN, pause_used : BOOLEAN, node_status : [Nodes -> {"PENDING", "QUEUED_SLOT", "RUNNING", "SUCCEEDED", "FAILED", "PROMOTING"}], node_gen : [Nodes -> 0..MaxNodeGen], force_accepted : [Nodes -> BOOLEAN], force_attempted : [Nodes -> BOOLEAN], pending_git_op : [Nodes -> {"NONE", "PROMOTE_IN_FLIGHT"}], git_confirmed : [Nodes -> BOOLEAN], resume_state : [Nodes -> {"IDLE", "PENDING", "DISPATCHED", "CANCELLED"}], resume_gen : [Nodes -> 0..MaxResumeGen], node_input_gen : [Nodes -> 0..MaxNodeInputGen], dispatch_since_promotion : BOOLEAN, promotion_accepted_while_paused : BOOLEAN, parked_confirmation : BOOLEAN]
+StateSet == [run_status : {"RUNNING", "FAILED", "PAUSED"}, global_paused : BOOLEAN, pause_used : BOOLEAN, node_status : [Nodes -> {"PENDING", "QUEUED_SLOT", "RUNNING", "SUCCEEDED", "FAILED", "PROMOTING"}], node_gen : [Nodes -> 0..MaxNodeGen], force_accepted : [Nodes -> BOOLEAN], force_attempted : [Nodes -> BOOLEAN], pending_git_op : [Nodes -> {"NONE", "PROMOTE_IN_FLIGHT"}], git_confirmed : [Nodes -> BOOLEAN], resume_state : [Nodes -> {"IDLE", "PENDING", "DISPATCHED", "CANCELLED"}], resume_gen : [Nodes -> 0..MaxResumeGen], node_input_gen : [Nodes -> 0..MaxNodeInputGen], dispatch_since_promotion : BOOLEAN, promotion_accepted_while_paused : BOOLEAN, parked_confirmation : BOOLEAN, producer_artifact_scope : {"G2_A3"}, consumer_artifact_scope : {"G1_A7"}, published_artifact_scope : {"NONE", "UNSCOPED", "G2_A3", "G1_A7"}, import_read_scope : {"NONE", "UNSCOPED", "G2_A3", "G1_A7"}, source_base_anchored : BOOLEAN, source_base_kind : {"NONE", "BASE_BRANCH", "WORK_BRANCH"}, diverged : BOOLEAN, child_base_anchored : BOOLEAN, child_anchor_kind : {"NONE", "BASE_BRANCH", "WORK_BRANCH"}]
 
 TypeOK ==
   /\ state \in StateSet
@@ -31,7 +31,7 @@ TypeOK ==
   /\ probes = {}
 
 Init ==
-  /\ state = [run_status |-> "RUNNING", global_paused |-> FALSE, pause_used |-> FALSE, node_status |-> [k \in Nodes |-> "PENDING"], node_gen |-> [k \in Nodes |-> 0], force_accepted |-> [k \in Nodes |-> FALSE], force_attempted |-> [k \in Nodes |-> FALSE], pending_git_op |-> [k \in Nodes |-> "NONE"], git_confirmed |-> [k \in Nodes |-> FALSE], resume_state |-> [k \in Nodes |-> "IDLE"], resume_gen |-> [k \in Nodes |-> 0], node_input_gen |-> [k \in Nodes |-> 0], dispatch_since_promotion |-> FALSE, promotion_accepted_while_paused |-> FALSE, parked_confirmation |-> FALSE]
+  /\ state = [run_status |-> "RUNNING", global_paused |-> FALSE, pause_used |-> FALSE, node_status |-> [k \in Nodes |-> "PENDING"], node_gen |-> [k \in Nodes |-> 0], force_accepted |-> [k \in Nodes |-> FALSE], force_attempted |-> [k \in Nodes |-> FALSE], pending_git_op |-> [k \in Nodes |-> "NONE"], git_confirmed |-> [k \in Nodes |-> FALSE], resume_state |-> [k \in Nodes |-> "IDLE"], resume_gen |-> [k \in Nodes |-> 0], node_input_gen |-> [k \in Nodes |-> 0], dispatch_since_promotion |-> FALSE, promotion_accepted_while_paused |-> FALSE, parked_confirmation |-> FALSE, producer_artifact_scope |-> "G2_A3", consumer_artifact_scope |-> "G1_A7", published_artifact_scope |-> "NONE", import_read_scope |-> "NONE", source_base_anchored |-> FALSE, source_base_kind |-> "NONE", diverged |-> FALSE, child_base_anchored |-> FALSE, child_anchor_kind |-> "NONE"]
   /\ outbox = <<>>
   /\ network = {}
   /\ reminders = {}
@@ -172,6 +172,17 @@ NodeFail ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
 
+NormalComplete ==
+  \/ \E req_node \in Nodes :
+     /\ (state.published_artifact_scope = "NONE")
+     /\ (state.run_status = "RUNNING")
+     /\ (state.node_status[req_node] = "RUNNING")
+     /\ state' = CanonicalizeState([state EXCEPT !.published_artifact_scope = state.producer_artifact_scope], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
 ResumeFailed ==
   \/ \E req_node \in Nodes :
      /\ (state.run_status = "FAILED")
@@ -193,7 +204,7 @@ ForceSucceed ==
      /\ (state.node_status[req_node] = "FAILED")
      /\ (state.pending_git_op[req_node] = "NONE")
      /\ (state.force_attempted[req_node] = FALSE)
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_since_promotion = FALSE, !.force_accepted = [state.force_accepted EXCEPT ![req_node] = TRUE], !.force_attempted = [state.force_attempted EXCEPT ![req_node] = TRUE], !.git_confirmed = [state.git_confirmed EXCEPT ![req_node] = FALSE], !.node_status = [state.node_status EXCEPT ![req_node] = "PROMOTING"], !.pending_git_op = [state.pending_git_op EXCEPT ![req_node] = "PROMOTE_IN_FLIGHT"], !.promotion_accepted_while_paused = state.global_paused], probes, (reminders \cup {[name |-> "run-reconcile", epoch |-> 0], [name |-> "run-reconcile", epoch |-> 1], [name |-> "run-reconcile", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 0], [name |-> "git-promotion-callback", epoch |-> 1], [name |-> "git-promotion-callback", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 3], [name |-> "git-promotion-callback", epoch |-> 4], [name |-> "git-promotion-callback", epoch |-> 5]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_since_promotion = FALSE, !.force_accepted = [state.force_accepted EXCEPT ![req_node] = TRUE], !.force_attempted = [state.force_attempted EXCEPT ![req_node] = TRUE], !.git_confirmed = [state.git_confirmed EXCEPT ![req_node] = FALSE], !.node_status = [state.node_status EXCEPT ![req_node] = "PROMOTING"], !.pending_git_op = [state.pending_git_op EXCEPT ![req_node] = "PROMOTE_IN_FLIGHT"], !.promotion_accepted_while_paused = state.global_paused, !.published_artifact_scope = state.producer_artifact_scope, !.source_base_anchored = TRUE, !.source_base_kind = "BASE_BRANCH"], probes, (reminders \cup {[name |-> "run-reconcile", epoch |-> 0], [name |-> "run-reconcile", epoch |-> 1], [name |-> "run-reconcile", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 0], [name |-> "git-promotion-callback", epoch |-> 1], [name |-> "git-promotion-callback", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 3], [name |-> "git-promotion-callback", epoch |-> 4], [name |-> "git-promotion-callback", epoch |-> 5]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "run-reconcile", epoch |-> 0], [name |-> "run-reconcile", epoch |-> 1], [name |-> "run-reconcile", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 0], [name |-> "git-promotion-callback", epoch |-> 1], [name |-> "git-promotion-callback", epoch |-> 2], [name |-> "git-promotion-callback", epoch |-> 3], [name |-> "git-promotion-callback", epoch |-> 4], [name |-> "git-promotion-callback", epoch |-> 5]})
      /\ UNCHANGED outbox
@@ -201,7 +212,7 @@ ForceSucceed ==
 
 GitPromotionCallback_Branch0 ==
   \/ \E req \in {r \in reminders : r.name = "git-promotion-callback"} :
-     /\ (((req.epoch = 0) /\ (state.node_status["w1"] = "PROMOTING")) /\ (state.pending_git_op["w1"] = "PROMOTE_IN_FLIGHT"))
+     /\ ((((req.epoch = 0) /\ (state.node_status["w1"] = "PROMOTING")) /\ (state.pending_git_op["w1"] = "PROMOTE_IN_FLIGHT")) /\ (state.published_artifact_scope = state.producer_artifact_scope))
      /\ (state.global_paused = FALSE)
      /\ state' = CanonicalizeState([state EXCEPT !.git_confirmed = [state.git_confirmed EXCEPT !["w1"] = TRUE], !.node_status = [state.node_status EXCEPT !["w1"] = "SUCCEEDED"], !.parked_confirmation = FALSE, !.pending_git_op = [state.pending_git_op EXCEPT !["w1"] = "NONE"], !.run_status = "RUNNING"], probes, reminders)
      /\ probes' = probes
@@ -212,7 +223,7 @@ GitPromotionCallback_Branch0 ==
 
 GitPromotionCallback_Branch1 ==
   \/ \E req \in {r \in reminders : r.name = "git-promotion-callback"} :
-     /\ (((req.epoch = 0) /\ (state.node_status["w1"] = "PROMOTING")) /\ (state.pending_git_op["w1"] = "PROMOTE_IN_FLIGHT"))
+     /\ ((((req.epoch = 0) /\ (state.node_status["w1"] = "PROMOTING")) /\ (state.pending_git_op["w1"] = "PROMOTE_IN_FLIGHT")) /\ (state.published_artifact_scope = state.producer_artifact_scope))
      /\ ~((state.global_paused = FALSE))
      /\ state' = CanonicalizeState([state EXCEPT !.git_confirmed = [state.git_confirmed EXCEPT !["w1"] = TRUE], !.node_status = [state.node_status EXCEPT !["w1"] = "SUCCEEDED"], !.parked_confirmation = TRUE, !.pending_git_op = [state.pending_git_op EXCEPT !["w1"] = "NONE"]], probes, reminders)
      /\ probes' = probes
@@ -306,6 +317,38 @@ GitPromotionCallback ==
   \/ GitPromotionCallback_Branch7
   \/ GitPromotionCallback_Branch8
 
+Diverge ==
+  \/ /\ state.force_accepted["w1"]
+     /\ (state.published_artifact_scope = state.producer_artifact_scope)
+     /\ (state.source_base_anchored = TRUE)
+     /\ (state.source_base_kind = "BASE_BRANCH")
+     /\ (state.diverged = FALSE)
+     /\ state' = CanonicalizeState([state EXCEPT !.child_anchor_kind = "BASE_BRANCH", !.child_base_anchored = TRUE, !.diverged = TRUE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
+DeleteRun ==
+  \/ /\ (state.diverged = TRUE)
+     /\ (state.source_base_anchored = TRUE)
+     /\ state' = CanonicalizeState([state EXCEPT !.source_base_anchored = FALSE], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
+ImportArtifact ==
+  \/ /\ (state.node_status["w1"] = "SUCCEEDED")
+     /\ state.git_confirmed["w1"]
+     /\ (state.published_artifact_scope = state.producer_artifact_scope)
+     /\ (state.import_read_scope = "NONE")
+     /\ state' = CanonicalizeState([state EXCEPT !.import_read_scope = state.producer_artifact_scope], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
 Rerun ==
   \/ \E req_node \in Nodes :
      /\ (state.global_paused = FALSE)
@@ -384,9 +427,13 @@ Next ==
   \/ Kick
   \/ Reconcile
   \/ NodeFail
+  \/ NormalComplete
   \/ ResumeFailed
   \/ ForceSucceed
   \/ GitPromotionCallback
+  \/ Diverge
+  \/ DeleteRun
+  \/ ImportArtifact
   \/ Rerun
   \/ GlobalPause
   \/ SystemResume
@@ -414,6 +461,10 @@ Inv_CancelledResumeSuperseded == (((((state.resume_state["w1"] = "CANCELLED")) =
 Inv_DownstreamInputGenerationFresh == (((state.node_status["w2"] # "PENDING")) => ((state.node_input_gen["w2"] = state.node_gen["w1"])))
 
 Inv_ParkedConfirmationRequiresPause == ((state.parked_confirmation) => (state.global_paused))
+
+Inv_ForceAcceptedArtifactUsesProducerScope == ((((state.force_accepted["w1"]) => ((state.published_artifact_scope = state.producer_artifact_scope))) /\ ((((state.node_status["w1"] = "SUCCEEDED") /\ state.git_confirmed["w1"])) => ((state.published_artifact_scope = state.producer_artifact_scope)))) /\ (((state.import_read_scope # "NONE")) => ((((state.import_read_scope = state.producer_artifact_scope) /\ (state.published_artifact_scope = state.producer_artifact_scope)) /\ (state.consumer_artifact_scope # state.producer_artifact_scope)))))
+
+Inv_DivergedBaseAnchorSurvivesSourceDelete == ((state.diverged) => ((((state.source_base_kind = "BASE_BRANCH") /\ state.child_base_anchored) /\ (state.child_anchor_kind = "BASE_BRANCH"))))
 
 Live_ResumeFailedDispatches == (([]((((state.resume_state["w1"] = "PENDING")) => (<>((((state.resume_state["w1"] = "DISPATCHED") \/ (state.resume_state["w1"] = "CANCELLED")) \/ [](((state.run_status # "RUNNING") \/ state.global_paused))))))) /\ []((((state.resume_state["w2"] = "PENDING")) => (<>((((state.resume_state["w2"] = "DISPATCHED") \/ (state.resume_state["w2"] = "CANCELLED")) \/ [](((state.run_status # "RUNNING") \/ state.global_paused)))))))) /\ []((((state.resume_state["w3"] = "PENDING")) => (<>((((state.resume_state["w3"] = "DISPATCHED") \/ (state.resume_state["w3"] = "CANCELLED")) \/ [](((state.run_status # "RUNNING") \/ state.global_paused))))))))
 
