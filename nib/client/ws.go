@@ -16,7 +16,9 @@ import (
 
 const (
 	// WebSocketSubprotocol is negotiated with the server.
-	WebSocketSubprotocol = "sofa.v1"
+	NibWebSocketSubprotocol  = "nib.v1"
+	NibWebSocketBearerPrefix = "nib.bearer."
+	WebSocketSubprotocol     = "sofa.v1"
 	// WebSocketBearerPrefix allows browser-style token delivery through the
 	// Sec-WebSocket-Protocol header.
 	WebSocketBearerPrefix = "sofa.bearer."
@@ -24,9 +26,10 @@ const (
 
 // EventStream is one authenticated WebSocket subscription.
 type EventStream struct {
-	conn   *websocket.Conn
-	mu     sync.Mutex
-	closed bool
+	conn        *websocket.Conn
+	mu          sync.Mutex
+	closed      bool
+	subprotocol string
 }
 
 // WatchEvents opens /api/v1/ws with optional topic filtering.
@@ -36,10 +39,10 @@ func (c *Client) WatchEvents(ctx context.Context, topics []string) (*EventStream
 		return nil, err
 	}
 	headers := http.Header{}
-	protocols := []string{WebSocketSubprotocol}
+	protocols := []string{NibWebSocketSubprotocol, WebSocketSubprotocol}
 	if c != nil && c.Token != "" {
 		headers.Set("Authorization", "Bearer "+c.Token)
-		protocols = append(protocols, WebSocketBearerPrefix+encodeToken(c.Token))
+		protocols = append(protocols, NibWebSocketBearerPrefix+encodeToken(c.Token))
 	}
 	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader:   headers,
@@ -54,7 +57,7 @@ func (c *Client) WatchEvents(ctx context.Context, topics []string) (*EventStream
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
-	return &EventStream{conn: conn}, nil
+	return &EventStream{conn: conn, subprotocol: conn.Subprotocol()}, nil
 }
 
 func websocketURL(base string, topics []string) (string, error) {
@@ -137,4 +140,12 @@ func (s *EventStream) CloseNow() {
 
 func encodeToken(token string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(token))
+}
+
+// Subprotocol returns the negotiated WebSocket application subprotocol.
+func (s *EventStream) Subprotocol() string {
+	if s == nil {
+		return ""
+	}
+	return s.subprotocol
 }
