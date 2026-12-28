@@ -36,6 +36,15 @@ type RunInterventionGitCtrl struct {
 	DispatchSincePromotion       bool              `tla:"kind=Scalar, desc=Fresh unrelated dispatch marker reset by force acceptance and run failure"`
 	PromotionAcceptedWhilePaused bool              `tla:"kind=Scalar, desc=Fresh force acceptance observed under global pause"`
 	ParkedConfirmation           bool              `tla:"kind=Scalar, desc=Git confirmation received while globally paused"`
+	ProducerArtifactScope        string            `tla:"kind=Scalar, values={G2_A3}, desc=Canonical producer attempt scope (g2-a3) for required report publication"`
+	ConsumerArtifactScope        string            `tla:"kind=Scalar, values={G1_A7}, desc=Downstream consumer attempt scope (g1-a7) distinct from the producer"`
+	PublishedArtifactScope       string            `tla:"kind=Scalar, values={NONE,UNSCOPED,G2_A3,G1_A7}, desc=Scope prefix used for the latest published artifact"`
+	ImportReadScope              string            `tla:"kind=Scalar, values={NONE,UNSCOPED,G2_A3,G1_A7}, desc=Scope prefix used when importing an artifact"`
+	SourceBaseAnchored           bool              `tla:"kind=Scalar, desc=Source run sofa/base anti-GC anchor exists"`
+	SourceBaseKind               string            `tla:"kind=Scalar, values={NONE,BASE_BRANCH,WORK_BRANCH}, desc=Managed ref kind of the source base anchor"`
+	Diverged                     bool              `tla:"kind=Scalar, desc=A child run has been diverged from the force-accepted source"`
+	ChildBaseAnchored            bool              `tla:"kind=Scalar, desc=Child run sofa/base anti-GC anchor exists"`
+	ChildAnchorKind              string            `tla:"kind=Scalar, values={NONE,BASE_BRANCH,WORK_BRANCH}, desc=Managed ref kind of the child base anchor"`
 }
 
 // ResumeFailedRequest asks to resume a failed node from its checkpoint.
@@ -93,6 +102,32 @@ type NodeFailRequest struct {
 
 // NodeFailResponse is an empty ack.
 type NodeFailResponse struct{}
+
+// NormalCompleteRequest reports normal worker artifact publication.
+type NormalCompleteRequest struct {
+	Node string
+}
+
+// NormalCompleteResponse is an empty ack.
+type NormalCompleteResponse struct{}
+
+// DivergeRequest creates a self-contained child run from a force-accepted source.
+type DivergeRequest struct{}
+
+// DivergeResponse is an empty ack.
+type DivergeResponse struct{}
+
+// DeleteRunRequest deletes the source run while preserving child anchors.
+type DeleteRunRequest struct{}
+
+// DeleteRunResponse is an empty ack.
+type DeleteRunResponse struct{}
+
+// ImportArtifactRequest imports a published artifact into a downstream node.
+type ImportArtifactRequest struct{}
+
+// ImportArtifactResponse is an empty ack.
+type ImportArtifactResponse struct{}
 
 // RunInterventionGitDomain is the pure decision interface of this TLA-only
 // model; every transition is specified directly in the control projection.
@@ -178,6 +213,17 @@ func OnNodeFail(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunIntervent
 	return &NodeFailResponse{}
 }
 
+// OnNormalComplete publishes worker artifacts under the canonical producer scope.
+//
+//sofa:rpc method=NormalComplete req=NormalCompleteRequest resp=*NormalCompleteResponse
+func OnNormalComplete(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInterventionGitDomain, req NormalCompleteRequest) *NormalCompleteResponse {
+	s.Require(ctrl.PublishedArtifactScope == "NONE")
+	s.Require(ctrl.RunStatus == "RUNNING")
+	s.Require(ctrl.NodeStatus[req.Node] == "RUNNING")
+	ctrl.PublishedArtifactScope = ctrl.ProducerArtifactScope
+	return &NormalCompleteResponse{}
+}
+
 // OnResumeFailed accepts a failed node resume, moving it to PENDING with a new
 // fenced generation for the internal reconcile loop to dispatch.
 //
@@ -223,6 +269,9 @@ func OnForceSucceed(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInter
 	actorspec.MapSet(&ctrl.GitConfirmed, req.Node, false)
 	ctrl.DispatchSincePromotion = false
 	ctrl.PromotionAcceptedWhilePaused = ctrl.GlobalPaused
+	ctrl.PublishedArtifactScope = ctrl.ProducerArtifactScope
+	ctrl.SourceBaseAnchored = true
+	ctrl.SourceBaseKind = "BASE_BRANCH"
 	s.ScheduleReminder("run-reconcile", time.Minute, 0)
 	s.ScheduleReminder("run-reconcile", time.Minute, 1)
 	s.ScheduleReminder("run-reconcile", time.Minute, 2)
@@ -242,7 +291,7 @@ func OnForceSucceed(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInter
 func OnGitPromotionCallback(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInterventionGitDomain, req ReminderRequest) *GitPromotionCallbackResponse {
 	switch req.Epoch {
 	case 0:
-		s.BranchRequire(req.Epoch == 0 && ctrl.NodeStatus["w1"] == "PROMOTING" && ctrl.PendingGitOp["w1"] == "PROMOTE_IN_FLIGHT")
+		s.BranchRequire(req.Epoch == 0 && ctrl.NodeStatus["w1"] == "PROMOTING" && ctrl.PendingGitOp["w1"] == "PROMOTE_IN_FLIGHT" && ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope)
 		actorspec.MapSet(&ctrl.NodeStatus, "w1", "SUCCEEDED")
 		actorspec.MapSet(&ctrl.PendingGitOp, "w1", "NONE")
 		actorspec.MapSet(&ctrl.GitConfirmed, "w1", true)
@@ -294,6 +343,43 @@ func OnGitPromotionCallback(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom 
 		actorspec.MapSet(&ctrl.GitConfirmed, "w3", false)
 	}
 	return &GitPromotionCallbackResponse{}
+}
+
+// OnDiverge clones a force-accepted source run and anchors the child's base ref.
+//
+//sofa:rpc method=Diverge req=DivergeRequest resp=*DivergeResponse
+func OnDiverge(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInterventionGitDomain, req DivergeRequest) *DivergeResponse {
+	s.Require(ctrl.ForceAccepted["w1"])
+	s.Require(ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope)
+	s.Require(ctrl.SourceBaseAnchored == true)
+	s.Require(ctrl.SourceBaseKind == "BASE_BRANCH")
+	s.Require(ctrl.Diverged == false)
+	ctrl.Diverged = true
+	ctrl.ChildBaseAnchored = true
+	ctrl.ChildAnchorKind = "BASE_BRANCH"
+	return &DivergeResponse{}
+}
+
+// OnDeleteRun reclaims source-owned refs without touching the child's sofa/base anchor.
+//
+//sofa:rpc method=DeleteRun req=DeleteRunRequest resp=*DeleteRunResponse
+func OnDeleteRun(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInterventionGitDomain, req DeleteRunRequest) *DeleteRunResponse {
+	s.Require(ctrl.Diverged == true)
+	s.Require(ctrl.SourceBaseAnchored == true)
+	ctrl.SourceBaseAnchored = false
+	return &DeleteRunResponse{}
+}
+
+// OnImportArtifact reads an artifact using the canonical published scope.
+//
+//sofa:rpc method=ImportArtifact req=ImportArtifactRequest resp=*ImportArtifactResponse
+func OnImportArtifact(s *actorspec.Ctx, ctrl *RunInterventionGitCtrl, dom RunInterventionGitDomain, req ImportArtifactRequest) *ImportArtifactResponse {
+	s.Require(ctrl.NodeStatus["w1"] == "SUCCEEDED")
+	s.Require(ctrl.GitConfirmed["w1"])
+	s.Require(ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope)
+	s.Require(ctrl.ImportReadScope == "NONE")
+	ctrl.ImportReadScope = ctrl.ProducerArtifactScope
+	return &ImportArtifactResponse{}
 }
 
 // OnRerun resets the addressed node and its DAG downstream cascade (w1 -> w2)
@@ -475,6 +561,30 @@ func Inv_DownstreamInputGenerationFresh(ctrl *RunInterventionGitCtrl) bool {
 //sofa:invariant
 func Inv_ParkedConfirmationRequiresPause(ctrl *RunInterventionGitCtrl) bool {
 	return actorspec.Implies(ctrl.ParkedConfirmation, ctrl.GlobalPaused)
+}
+
+//sofa:invariant
+func Inv_ForceAcceptedArtifactUsesProducerScope(ctrl *RunInterventionGitCtrl) bool {
+	return actorspec.Implies(
+		ctrl.ForceAccepted["w1"],
+		ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope,
+	) && actorspec.Implies(
+		ctrl.NodeStatus["w1"] == "SUCCEEDED" && ctrl.GitConfirmed["w1"],
+		ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope,
+	) && actorspec.Implies(
+		ctrl.ImportReadScope != "NONE",
+		ctrl.ImportReadScope == ctrl.ProducerArtifactScope &&
+			ctrl.PublishedArtifactScope == ctrl.ProducerArtifactScope &&
+			ctrl.ConsumerArtifactScope != ctrl.ProducerArtifactScope,
+	)
+}
+
+//sofa:invariant
+func Inv_DivergedBaseAnchorSurvivesSourceDelete(ctrl *RunInterventionGitCtrl) bool {
+	return actorspec.Implies(
+		ctrl.Diverged,
+		ctrl.SourceBaseKind == "BASE_BRANCH" && ctrl.ChildBaseAnchored && ctrl.ChildAnchorKind == "BASE_BRANCH",
+	)
 }
 
 //sofa:liveness

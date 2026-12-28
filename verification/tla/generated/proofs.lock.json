@@ -148,8 +148,8 @@
       ],
       "tla_file": "verification/tla/generated/RunInterventionGit.tla",
       "cfg_file": "verification/tla/generated/RunInterventionGit.cfg",
-      "artifact_sha256": "86cf96a5401c5dd78173d7a30c49aa7b812d7a5fa08455cf9259c01dce5ecea1",
-      "distinct_states": 7252
+      "artifact_sha256": "8f4cf26a0706b031a5679a72e9579e861553ebd6be00ab0eccbbae27af05d461",
+      "distinct_states": 39534
     },
     "Task": {
       "kind": "single",
