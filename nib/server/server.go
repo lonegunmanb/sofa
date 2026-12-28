@@ -406,6 +406,10 @@ func (s *Server) registerActorHost(svc common.Service) error {
 		actorCfg.ReadinessNotifier,
 		s.TaskReadinessNotifier(),
 	)
+	actorCfg.JournalNotifier = s.combineJournalNotifiers(
+		s.TaskJournalNotifier(),
+		actorCfg.JournalNotifier,
+	)
 	bus, err := RegisterActors(svc, actorCfg)
 	if err != nil {
 		return err
@@ -449,8 +453,11 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		{
 			topic: workerTopic,
 			route: "/pubsub/nib-worker-events",
-			handle: func(_ context.Context, event *common.TopicEvent) (bool, error) {
-				return false, s.hub.HandleWorkerLifecycle(workerTopic, event.RawData)
+			handle: func(ctx context.Context, event *common.TopicEvent) (bool, error) {
+				if event == nil {
+					return false, nil
+				}
+				return s.handleWorkerLifecycleEvent(ctx, workerTopic, event.RawData)
 			},
 		},
 		{

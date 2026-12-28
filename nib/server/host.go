@@ -31,6 +31,7 @@ type ActorHostConfig struct {
 	PinStore          artifact.PinStore
 	TerminalNotifier  gentask.TerminalNotifier
 	ReadinessNotifier gentask.ReadinessNotifier
+	JournalNotifier   gentask.JournalNotifier
 	// WorkerEventsTopic overrides the PubSub topic worker lifecycle events are
 	// published to. Blank falls back to registry.DefaultWorkerEventsTopic.
 	WorkerEventsTopic string
@@ -84,6 +85,7 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 			RelayPublisher:        bus,
 			TerminalNotifier:      cfg.TerminalNotifier,
 			ReadinessNotifier:     cfg.ReadinessNotifier,
+			JournalNotifier:       cfg.JournalNotifier,
 			HasDaprClient:         cfg.ClientProvider != nil,
 			SuppressNonDaprOutbox: true,
 			BaseContext:           cfg.BaseContext,
