@@ -111,6 +111,39 @@ message HandshakeResponse {
   string plugin_version = 2;
   uint32 protocol_version = 3;
   repeated string supported_executors = 4;
+  repeated ExecutorSchema schemas = 5;
+}
+
+message StageDefinition {
+  string id = 1;
+  string label = 2;
+  string color = 3;
+}
+
+message TaskCapabilities {
+  bool checkpoint = 1;
+  bool pause = 2;
+  bool decision = 3;
+  bool live_query = 4;
+  bool readiness = 5;
+}
+
+message TaskKindSchema {
+  string kind = 1;
+  string display_name = 2;
+  string description = 3;
+  string icon = 4;
+  bytes payload_schema_json = 5;
+  repeated StageDefinition stages = 6;
+  TaskCapabilities capabilities = 7;
+}
+
+message ExecutorSchema {
+  string service = 1;
+  string executor = 2;
+  string display_name = 3;
+  string version = 4;
+  repeated TaskKindSchema task_kinds = 5;
 }
 
 // AssignedTask carries the immutable assignment identity plus the opaque JSON

@@ -168,6 +168,11 @@ func (w *TaskWorker) SupportedExecutors() []string {
 	return w.executors.SupportedExecutors()
 }
 
+// SupportedSchemas returns the schemas advertised by the current executors.
+func (w *TaskWorker) SupportedSchemas() []executor.ExecutorSchema {
+	return nil // Pending schema discovery implementation.
+}
+
 // ActiveTasks returns the number of currently running tasks.
 func (w *TaskWorker) ActiveTasks() int {
 	w.mu.Lock()
