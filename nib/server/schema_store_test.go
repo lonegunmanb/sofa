@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/stretchr/testify/require"
@@ -88,7 +89,6 @@ func TestSchemaStoreAdversarialParity(t *testing.T) {
 		{"memory", func(_ *testing.T, cfg SchemaStoreConfig) SchemaStore { return NewMemorySchemaStore(cfg) }},
 		{"file", func(t *testing.T, cfg SchemaStoreConfig) SchemaStore {
 			store, err := NewFileSchemaStore(filepath.Join(t.TempDir(), "schemas.json"), cfg)
-			skipPendingSchemaStore(t, err)
 			require.NoError(t, err)
 			return store
 		}},
@@ -132,14 +132,6 @@ func useTestSchemaStore(t *testing.T, store SchemaStore) SchemaStore {
 	return store
 }
 
-func skipPendingSchemaStore(t *testing.T, err error) {
-	t.Helper()
-	// PENDING_IMPL: Enable the behavioral assertions once the real store replaces its stub.
-	if errors.Is(err, errSchemaStorePending) {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func schemaTestTime() time.Time {
 	return time.Date(2026, 5, 1, 8, 0, 0, 0, time.FixedZone("test offset", 3600))
 }
@@ -159,7 +151,6 @@ func schemaFixture(service, executor string) client.ExecutorSchema {
 func putTestSchema(t *testing.T, store SchemaStore, schema client.ExecutorSchema) client.ExecutorSchema {
 	t.Helper()
 	got, err := store.Put(t.Context(), schema)
-	skipPendingSchemaStore(t, err)
 	require.NoError(t, err)
 	return got
 }
@@ -167,7 +158,6 @@ func putTestSchema(t *testing.T, store SchemaStore, schema client.ExecutorSchema
 func getTestSchema(t *testing.T, store SchemaStore, service, executor string) client.ExecutorSchema {
 	t.Helper()
 	got, found, err := store.Get(t.Context(), service, executor)
-	skipPendingSchemaStore(t, err)
 	require.NoError(t, err)
 	require.True(t, found, "missing schema %s/%s", service, executor)
 	return got
@@ -176,7 +166,6 @@ func getTestSchema(t *testing.T, store SchemaStore, service, executor string) cl
 func requireMissingTestSchema(t *testing.T, store SchemaStore, service, executor string) {
 	t.Helper()
 	_, found, err := store.Get(t.Context(), service, executor)
-	skipPendingSchemaStore(t, err)
 	require.NoError(t, err)
 	require.False(t, found, "unexpected schema %s/%s", service, executor)
 }
@@ -184,7 +173,6 @@ func requireMissingTestSchema(t *testing.T, store SchemaStore, service, executor
 func listTestSchemas(t *testing.T, store SchemaStore) []client.ExecutorSchema {
 	t.Helper()
 	got, err := store.List(t.Context())
-	skipPendingSchemaStore(t, err)
 	require.NoError(t, err)
 	require.NotNil(t, got, "empty catalog must be a non-nil slice")
 	return got
@@ -353,6 +341,9 @@ func testSchemaValidation(t *testing.T, store SchemaStore, _ *time.Time) {
 		{"icon whitespace", func(s *client.ExecutorSchema) { s.TaskKinds[0].Icon = " icon" }},
 		{"payload non-object", func(s *client.ExecutorSchema) { s.TaskKinds[0].PayloadSchema = json.RawMessage(`[]`) }},
 		{"payload malformed", func(s *client.ExecutorSchema) { s.TaskKinds[0].PayloadSchema = json.RawMessage(`{"type":`) }},
+		{"payload invalid utf8", func(s *client.ExecutorSchema) {
+			s.TaskKinds[0].PayloadSchema = legacyInvalidUTF8Payload()
+		}},
 		{"stage duplicate", func(s *client.ExecutorSchema) {
 			s.TaskKinds[0].Stages = append(s.TaskKinds[0].Stages, s.TaskKinds[0].Stages[0])
 		}},
@@ -368,7 +359,6 @@ func testSchemaValidation(t *testing.T, store SchemaStore, _ *time.Time) {
 			bad := schemaFixture("team", "worker")
 			tc.mutate(&bad)
 			_, err := store.Put(t.Context(), bad)
-			skipPendingSchemaStore(t, err)
 			require.ErrorIs(t, err, ErrInvalidSchema)
 			requireMissingTestSchema(t, store, "team", "worker")
 		})
@@ -397,7 +387,6 @@ func testSchemaVersionTab(t *testing.T, store SchemaStore, _ *time.Time) {
 	schema := schemaTextBoundaryFixture()
 	schema.Version = "v\t1"
 	_, err := store.Put(t.Context(), schema)
-	skipPendingSchemaStore(t, err)
 	require.ErrorIs(t, err, ErrInvalidSchema)
 }
 
@@ -414,7 +403,6 @@ func testSchemaRawPayloadBoundary(t *testing.T, store SchemaStore, _ *time.Time)
 		require.Equal(t, json.RawMessage(object), stored.TaskKinds[0].PayloadSchema)
 		schema.TaskKinds[0].PayloadSchema = json.RawMessage(padded + " ")
 		_, err := store.Put(t.Context(), schema)
-		skipPendingSchemaStore(t, err)
 		require.ErrorIs(t, err, ErrInvalidSchema)
 	})
 	t.Run("whitespace only", func(t *testing.T) {
@@ -439,7 +427,6 @@ func testSchemaRawPayloadBoundary(t *testing.T, store SchemaStore, _ *time.Time)
 		require.Nil(t, listed.TaskKinds[0].PayloadSchema, "List")
 		schema.TaskKinds[0].PayloadSchema = json.RawMessage(blank + " ")
 		_, err := store.Put(t.Context(), schema)
-		skipPendingSchemaStore(t, err)
 		require.ErrorIs(t, err, ErrInvalidSchema)
 	})
 }
@@ -449,7 +436,6 @@ func TestSchemaStoreFilePersistenceBoundaries(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "nested", "schemas.json")
 		first := func() client.ExecutorSchema {
 			store, err := NewFileSchemaStore(path, SchemaStoreConfig{Clock: schemaTestTime})
-			skipPendingSchemaStore(t, err)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, store.Close()) }()
 			require.Empty(t, listTestSchemas(t, store))
@@ -458,7 +444,6 @@ func TestSchemaStoreFilePersistenceBoundaries(t *testing.T) {
 		second := func() client.ExecutorSchema {
 			now := schemaTestTime().Add(time.Minute)
 			store, err := NewFileSchemaStore(path, SchemaStoreConfig{Clock: func() time.Time { return now }})
-			skipPendingSchemaStore(t, err)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, store.Close()) }()
 			require.Equal(t, first, getTestSchema(t, store, "team", "one"))
@@ -467,7 +452,6 @@ func TestSchemaStoreFilePersistenceBoundaries(t *testing.T) {
 			return second
 		}()
 		recovered, err := NewFileSchemaStore(path, SchemaStoreConfig{})
-		skipPendingSchemaStore(t, err)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, recovered.Close()) })
 		require.Equal(t, []client.ExecutorSchema{first, second}, listTestSchemas(t, recovered))
@@ -487,7 +471,6 @@ func TestSchemaStoreFilePersistenceBoundaries(t *testing.T) {
 		if store != nil {
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 		}
-		skipPendingSchemaStore(t, err)
 		require.ErrorIs(t, err, ErrInvalidSchema)
 		require.Nil(t, store)
 	})
@@ -495,14 +478,12 @@ func TestSchemaStoreFilePersistenceBoundaries(t *testing.T) {
 		parent := t.TempDir()
 		path := filepath.Join(parent, "schemas.json")
 		store, err := NewFileSchemaStore(path, SchemaStoreConfig{})
-		skipPendingSchemaStore(t, err)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
 		putTestSchema(t, store, schemaFixture("team", "stable"))
 		require.NoError(t, os.Remove(path))
 		require.NoError(t, os.Mkdir(path, 0o700))
 		_, err = store.Put(t.Context(), schemaFixture("team", "failed"))
-		skipPendingSchemaStore(t, err)
 		require.Error(t, err)
 		require.Equal(t, []string{"team/stable"}, schemaKeys(listTestSchemas(t, store)))
 	})
@@ -520,7 +501,6 @@ func TestDaprSchemaStoreFirstWriteAndRetry(t *testing.T) {
 				return nil
 			}
 			_, err := store.Put(t.Context(), schemaFixture("team", "worker"))
-			skipPendingSchemaStore(t, err)
 			if conflicts == 8 {
 				require.Error(t, err)
 				require.Len(t, spy.writes, 8)
@@ -538,7 +518,6 @@ func TestDaprSchemaStoreFirstWriteAndRetry(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		spy.onSave = func(int) error { cancel(); return status.Error(codes.Aborted, "etag conflict") }
 		_, err := store.Put(ctx, schemaFixture("team", "worker"))
-		skipPendingSchemaStore(t, err)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Len(t, spy.writes, 1)
 	})
@@ -559,7 +538,6 @@ func TestDaprSchemaStoreCache(t *testing.T) {
 func readSchemaCacheThroughGet(t *testing.T, store SchemaStore) []client.ExecutorSchema {
 	t.Helper()
 	row, found, err := store.Get(t.Context(), "team", "worker")
-	skipPendingSchemaStore(t, err)
 	require.NoError(t, err)
 	if !found {
 		return []client.ExecutorSchema{}
@@ -690,7 +668,6 @@ func TestDaprSchemaStoreExplicitPayloadLimit(t *testing.T) {
 		spy := &schemaStateSpy{}
 		store := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{MaxPayloadBytes: budget}))
 		_, err := store.Put(t.Context(), one)
-		skipPendingSchemaStore(t, err)
 		require.ErrorIs(t, err, ErrSchemaPayloadTooLarge)
 		require.Empty(t, spy.writes)
 	})
@@ -717,10 +694,161 @@ func TestFileSchemaStoreDaprLoadValidation(t *testing.T) {
 			if store != nil {
 				t.Cleanup(func() { require.NoError(t, store.Close()) })
 			}
-			skipPendingSchemaStore(t, openErr)
 			require.ErrorIs(t, openErr, ErrInvalidSchema)
 			require.Nil(t, store)
 		}
+	})
+}
+
+func TestSchemaSnapshotPreservesHTMLSensitivePayloadAtLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		char string
+	}{
+		{"ampersand", "&"},
+		{"less than", "<"},
+		{"greater than", ">"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const suffix = `"}`
+			prefix := `{"description":"Research & Development <a&b> ` + tc.char
+			payload := prefix + strings.Repeat("x", schemaRawPayloadLimit-len(prefix)-len(suffix)) + suffix
+			require.Len(t, payload, schemaRawPayloadLimit)
+			schema := schemaFixture("team", "docs")
+			schema.TaskKinds[0].PayloadSchema = json.RawMessage(payload)
+			t.Run("file restart", func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "schemas.json")
+				store, err := NewFileSchemaStore(path, SchemaStoreConfig{})
+				require.NoError(t, err)
+				putTestSchema(t, store, schema)
+				require.NoError(t, store.Close())
+				reopened, err := NewFileSchemaStore(path, SchemaStoreConfig{})
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+				got := getTestSchema(t, reopened, schema.Service, schema.Executor)
+				require.JSONEq(t, payload, string(got.TaskKinds[0].PayloadSchema))
+				require.Equal(t, payload, string(got.TaskKinds[0].PayloadSchema))
+			})
+			t.Run("dapr reload and next put", func(t *testing.T) {
+				spy := &schemaStateSpy{}
+				first := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{}))
+				putTestSchema(t, first, schema)
+				second := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{}))
+				got := getTestSchema(t, second, schema.Service, schema.Executor)
+				require.JSONEq(t, payload, string(got.TaskKinds[0].PayloadSchema))
+				require.Equal(t, payload, string(got.TaskKinds[0].PayloadSchema))
+				putTestSchema(t, second, schemaFixture("team", "next"))
+				require.Len(t, listTestSchemas(t, second), 2)
+			})
+		})
+	}
+}
+
+func TestSchemaSnapshotRejectsInvalidUTF8(t *testing.T) {
+	schema := schemaFixture("team", "docs")
+	validSnapshot := schemaSnapshotBytes(t, schema)
+	raw := bytes.Replace(validSnapshot, []byte("Batch executor"), []byte{'C', 'a', 'f', 0xe9}, 1)
+	require.NotEqual(t, validSnapshot, raw)
+	require.False(t, utf8.Valid(raw))
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "schemas.json")
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		store, err := NewFileSchemaStore(path, SchemaStoreConfig{})
+		if store != nil {
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+		}
+		require.ErrorIs(t, err, ErrInvalidSchema)
+		require.Nil(t, store)
+	})
+	t.Run("dapr", func(t *testing.T) {
+		spy := &schemaStateSpy{item: schemaStateItem("restored", raw)}
+		store := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{}))
+		_, err := store.List(t.Context())
+		require.ErrorIs(t, err, ErrInvalidSchema)
+		_, found, getErr := store.Get(t.Context(), schema.Service, schema.Executor)
+		require.ErrorIs(t, getErr, ErrInvalidSchema)
+		require.False(t, found)
+
+		valid := schemaFixture("team", "docs")
+		valid.UpdatedAt = schemaTestTime().UTC()
+		spy.item = schemaStateItem("restored", schemaSnapshotBytes(t, valid))
+		reads := len(spy.reads)
+		got := getTestSchema(t, store, valid.Service, valid.Executor)
+		require.Equal(t, valid, got)
+		require.Greater(t, len(spy.reads), reads, "invalid snapshot must not populate the ETag cache")
+	})
+}
+
+func legacyInvalidUTF8Payload() json.RawMessage {
+	return json.RawMessage("{\"description\":\"Caf\xe9\"}")
+}
+
+func rejectedLegacyPayloadSchema(payload json.RawMessage) client.ExecutorSchema {
+	schema := schemaFixture("team", "legacy")
+	schema.TaskKinds[0].PayloadSchema = payload
+	return schema
+}
+
+func openTestFileSchemaStore(t *testing.T, path string) SchemaStore {
+	t.Helper()
+	store, err := NewFileSchemaStore(path, SchemaStoreConfig{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
+}
+
+func assertSchemaCatalogAfterRejectedPayload(t *testing.T, store SchemaStore) {
+	t.Helper()
+	getTestSchema(t, store, "team", "healthy")
+	requireMissingTestSchema(t, store, "team", "legacy")
+	putTestSchema(t, store, schemaFixture("team", "next"))
+	require.Equal(t, []string{"team/healthy", "team/next"}, schemaKeys(listTestSchemas(t, store)))
+}
+
+func TestSchemaPutRejectsInvalidUTF8PayloadWithoutChangingCatalog(t *testing.T) {
+	payload := legacyInvalidUTF8Payload()
+	require.True(t, json.Valid(payload), "fixture must remain syntactically valid JSON")
+	require.False(t, utf8.Valid(payload), "fixture must contain malformed UTF-8")
+
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "schemas.json")
+		writer := openTestFileSchemaStore(t, path)
+		putTestSchema(t, writer, schemaFixture("team", "healthy"))
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		_, err = writer.Put(t.Context(), rejectedLegacyPayloadSchema(payload))
+		require.ErrorIs(t, err, ErrInvalidSchema)
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, before, after, "rejected payload must leave persisted snapshot unchanged")
+		require.NoError(t, writer.Close())
+
+		assertSchemaCatalogAfterRejectedPayload(t, openTestFileSchemaStore(t, path))
+	})
+
+	t.Run("dapr", func(t *testing.T) {
+		spy := &schemaStateSpy{}
+		writer := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{}))
+		putTestSchema(t, writer, schemaFixture("team", "healthy"))
+		writesBefore := len(spy.writes)
+
+		_, err := writer.Put(t.Context(), rejectedLegacyPayloadSchema(payload))
+		require.ErrorIs(t, err, ErrInvalidSchema)
+		require.Len(t, spy.writes, writesBefore, "rejected payload must not trigger a Dapr save")
+
+		reader := useTestSchemaStore(t, NewDaprSchemaStore(spy, SchemaStoreConfig{}))
+		assertSchemaCatalogAfterRejectedPayload(t, reader)
+	})
+
+	t.Run("memory", func(t *testing.T) {
+		store := useTestSchemaStore(t, NewMemorySchemaStore(SchemaStoreConfig{}))
+		putTestSchema(t, store, schemaFixture("team", "healthy"))
+
+		_, err := store.Put(t.Context(), rejectedLegacyPayloadSchema(payload))
+		require.ErrorIs(t, err, ErrInvalidSchema)
+
+		assertSchemaCatalogAfterRejectedPayload(t, store)
 	})
 }
 
