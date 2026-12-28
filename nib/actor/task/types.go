@@ -387,6 +387,8 @@ type GetTaskReq struct {
 
 // GetTaskResp reports the durable task snapshot.
 type GetTaskResp struct {
+	IssuedAt            time.Time         `json:"issued_at,omitempty,omitzero"`
+	UpdatedAt           time.Time         `json:"updated_at,omitempty,omitzero"`
 	Found               bool              `json:"found"`
 	Spec                model.TaskSpec    `json:"spec,omitempty"`
 	Status              model.TaskStatus  `json:"status,omitempty"`

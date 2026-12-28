@@ -53,6 +53,8 @@ type Config struct {
 	BlobPresignTTL         time.Duration
 	Decisions              DecisionStore
 	EventJournal           EventJournalStore
+	Runs                   RunStore
+	StageSnapshotProvider  func(taskID string, generation uint64) json.RawMessage
 	SSEKeepaliveInterval   time.Duration
 	SSEPollInterval        time.Duration
 	Clock                  func() time.Time
@@ -582,6 +584,9 @@ func (s *Server) BlobGrantSigner() *blob.GrantSigner {
 
 // PublicHandler returns the public HTTP/WebSocket router.
 func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
+
+// Runs returns the configured run store.
+func (s *Server) Runs() RunStore { return s.cfg.Runs }
 
 // InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
 func (s *Server) InternalHandler() http.Handler { return s.internalMux }

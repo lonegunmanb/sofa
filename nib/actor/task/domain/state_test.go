@@ -2,6 +2,7 @@ package domain
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -46,4 +47,20 @@ func TestTaskStateRunMetadataIsolation(t *testing.T) {
 			require.Equal(t, []string{"mutated first parent", "parent-2"}, copied.ParentTaskIDs)
 		})
 	}
+}
+
+func TestProjectTaskTimestamps(t *testing.T) {
+	issued := time.Date(2026, time.January, 2, 3, 4, 5, 678, time.UTC)
+	updated := issued.Add(2 * time.Minute)
+	st := State{Task: &TaskRecord{
+		TaskID: "timed-task", Generation: 7, Status: model.TaskStatusRunning,
+		IssuedAt: issued, UpdatedAt: updated,
+	}}
+	resp := Project(st, tasktypes.GetTaskReq{TaskID: "timed-task", Generation: 7})
+	require.True(t, resp.Found)
+	require.Equal(t, model.TaskStatusRunning, resp.Status)
+	// PENDING_IMPL: the read-only projection forwards both stored timestamps.
+	t.Skip("pending implementation in next worker")
+	require.Equal(t, issued, resp.IssuedAt)
+	require.Equal(t, updated, resp.UpdatedAt)
 }

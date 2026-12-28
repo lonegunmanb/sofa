@@ -12,10 +12,10 @@ import (
 
 // SubmitTasksRequest is the POST /api/v1/tasks:batch payload.
 type SubmitTasksRequest struct {
-	Tasks          []model.TaskSpec `json:"tasks"`
-	IssuedAt       time.Time        `json:"issued_at,omitzero"`
-	SubmitDeadline time.Time        `json:"submit_deadline,omitzero"`
-	Run            json.RawMessage  `json:"run,omitempty"`
+	Tasks          []model.TaskSpec  `json:"tasks"`
+	IssuedAt       time.Time         `json:"issued_at,omitzero"`
+	SubmitDeadline time.Time         `json:"submit_deadline,omitzero"`
+	Run            *UpsertRunRequest `json:"run,omitempty"`
 }
 
 // SubmitTasksResponse contains one result per submitted task, in input order.
@@ -24,10 +24,10 @@ type SubmitTasksResponse struct {
 }
 
 type submitTasksWire struct {
-	Tasks          []submitTaskWire `json:"tasks"`
-	IssuedAt       time.Time        `json:"issued_at,omitzero"`
-	SubmitDeadline time.Time        `json:"submit_deadline,omitzero"`
-	Run            json.RawMessage  `json:"run,omitempty"`
+	Tasks          []submitTaskWire  `json:"tasks"`
+	IssuedAt       time.Time         `json:"issued_at,omitzero"`
+	SubmitDeadline time.Time         `json:"submit_deadline,omitzero"`
+	Run            *UpsertRunRequest `json:"run,omitempty"`
 }
 
 type submitTaskWire struct {
@@ -59,6 +59,11 @@ func (c *Client) SubmitTasks(
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// SubmitTasksWithRun submits a batch with optional run metadata.
+func (c *Client) SubmitTasksWithRun(context.Context, []model.TaskSpec, *UpsertRunRequest, SubmitTaskOptions) (*SubmitTasksResponse, error) {
+	return nil, errRunsPending
 }
 
 func defaultSubmitTasksWindow(req *SubmitTasksRequest) {
