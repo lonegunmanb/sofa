@@ -83,6 +83,52 @@ func (b *BuiltinExecutor) Lookup(name string) (TaskExecutor, bool) {
 	return exec, ok
 }
 
+type registeredExecutor struct {
+	name string
+	exec TaskExecutor
+}
+
+// ExecutorSchemas returns normalized, deduplicated schemas advertised by
+// registered executors, sorted by (Service, Executor).
+func (b *BuiltinExecutor) ExecutorSchemas() []ExecutorSchema {
+	if b == nil {
+		return nil
+	}
+	entries := b.snapshotExecutors()
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	seen := make(map[schemaKey]struct{})
+	var out []ExecutorSchema
+	for _, entry := range entries {
+		provider, ok := entry.exec.(SchemaProvider)
+		if !ok || provider == nil {
+			continue
+		}
+		for _, raw := range provider.ExecutorSchemas() {
+			schema, key, valid := normalizeSchemaIdentity(raw)
+			if !valid || key.executor != entry.name {
+				continue
+			}
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, schema)
+		}
+	}
+	sortExecutorSchemas(out)
+	return out
+}
+
+func (b *BuiltinExecutor) snapshotExecutors() []registeredExecutor {
+	b.mu.RLock()
+	entries := make([]registeredExecutor, 0, len(b.executors))
+	for name, exec := range b.executors {
+		entries = append(entries, registeredExecutor{name: name, exec: exec})
+	}
+	b.mu.RUnlock()
+	return entries
+}
+
 // Execute dispatches task to the executor named by task.Spec.Executor.
 func (b *BuiltinExecutor) Execute(ctx context.Context, task AssignedTask, rt Runtime) (Outcome, error) {
 	exec, ok := b.Lookup(task.Spec.Executor)

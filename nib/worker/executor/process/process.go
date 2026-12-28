@@ -181,6 +181,68 @@ func (p *ProcessExecutor) Lookup(name string) (executor.TaskExecutor, bool) {
 	return nil, false
 }
 
+// ExecutorSchemas returns normalized schemas from live plugins, honoring the
+// same executor-owner precedence as Lookup and Execute.
+func (p *ProcessExecutor) ExecutorSchemas() []executor.ExecutorSchema {
+	if p == nil {
+		return nil
+	}
+	alive := p.alivePlugins()
+	owners := make(map[string]int)
+	for index, inst := range alive {
+		for _, name := range inst.executors {
+			if _, exists := owners[name]; !exists {
+				owners[name] = index
+			}
+		}
+	}
+	seen := make(map[schemaIdentity]struct{})
+	var out []executor.ExecutorSchema
+	for index, inst := range alive {
+		for _, raw := range executor.CloneExecutorSchemas(inst.schemas) {
+			service := strings.TrimSpace(raw.Service)
+			execName := strings.TrimSpace(raw.Executor)
+			if service == "" || execName == "" || strings.EqualFold(service, "nib") {
+				continue
+			}
+			if owners[execName] != index {
+				continue
+			}
+			key := schemaIdentity{service: service, executor: execName}
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
+			seen[key] = struct{}{}
+			raw.Service = service
+			raw.Executor = execName
+			out = append(out, raw)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Service != out[j].Service {
+			return out[i].Service < out[j].Service
+		}
+		return out[i].Executor < out[j].Executor
+	})
+	return out
+}
+
+type schemaIdentity struct {
+	service  string
+	executor string
+}
+
+func (p *ProcessExecutor) alivePlugins() []*pluginInstance {
+	plugins := p.snapshotPlugins()
+	alive := make([]*pluginInstance, 0, len(plugins))
+	for _, inst := range plugins {
+		if inst.alive() {
+			alive = append(alive, inst)
+		}
+	}
+	return alive
+}
+
 // Execute dispatches task to the live plugin advertising task.Spec.Executor.
 func (p *ProcessExecutor) Execute(ctx context.Context, task executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
 	impl, ok := p.Lookup(task.Spec.Executor)

@@ -71,6 +71,7 @@ type pluginInstance struct {
 	pluginVersion             string
 	negotiatedProtocolVersion uint32
 	executors                 []string
+	schemas                   []executor.ExecutorSchema
 	pctx                      context.Context
 	pcancel                   context.CancelFunc
 	cmd                       *exec.Cmd
@@ -344,7 +345,42 @@ func (p *pluginInstance) applyHandshake(resp *nibexecutorv1.HandshakeResponse) e
 	p.pluginVersion = strings.TrimSpace(resp.PluginVersion)
 	p.negotiatedProtocolVersion = resp.ProtocolVersion
 	p.executors = executors
+	p.schemas = collectHandshakeSchemas(resp.GetSchemas(), executors)
 	return nil
+}
+
+type handshakeSchemaKey struct {
+	service  string
+	executor string
+}
+
+func collectHandshakeSchemas(in []*nibexecutorv1.ExecutorSchema, supported []string) []executor.ExecutorSchema {
+	supportedSet := make(map[string]struct{}, len(supported))
+	for _, name := range supported {
+		supportedSet[name] = struct{}{}
+	}
+	converted := executorSchemasFromProto(in)
+	seen := make(map[handshakeSchemaKey]struct{}, len(converted))
+	out := make([]executor.ExecutorSchema, 0, len(converted))
+	for _, schema := range converted {
+		service := strings.TrimSpace(schema.Service)
+		execName := strings.TrimSpace(schema.Executor)
+		if service == "" || execName == "" || strings.EqualFold(service, "nib") {
+			continue
+		}
+		if _, ok := supportedSet[execName]; !ok {
+			continue
+		}
+		key := handshakeSchemaKey{service: service, executor: execName}
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		schema.Service = service
+		schema.Executor = execName
+		out = append(out, schema)
+	}
+	return out
 }
 
 func normalizeExecutors(in []string) []string {

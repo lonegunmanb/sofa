@@ -14,7 +14,10 @@ import (
 
 func TestAllocateEndpointUsesShortUDSPathAndRemovesSocketDir(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Setenv("TMPDIR", shortSocketTempDir(t))
+		dir := shortSocketTempDir(t)
+		t.Setenv("TMPDIR", dir)
+		t.Setenv("TMP", dir)
+		t.Setenv("TEMP", dir)
 	}
 	allocated, err := allocateEndpoint(context.Background(), "")
 	require.NoError(t, err)
@@ -90,7 +93,10 @@ func TestRelativeSocketDirResolvesToAbsoluteEndpoints(t *testing.T) {
 
 func TestListenLocalRuntimeEndpointSetsModeAndCleansUp(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Setenv("TMPDIR", shortSocketTempDir(t))
+		dir := shortSocketTempDir(t)
+		t.Setenv("TMPDIR", dir)
+		t.Setenv("TMP", dir)
+		t.Setenv("TEMP", dir)
 	}
 	listener, err := listenLocal(context.Background(), "")
 	require.NoError(t, err)

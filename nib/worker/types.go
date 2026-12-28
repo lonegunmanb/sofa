@@ -129,11 +129,17 @@ type BlobPresigner interface {
 	PresignBlob(ctx context.Context, req BlobPresignRequest) (blob.PresignedURL, error)
 }
 
+// SchemaSyncer publishes worker-discovered executor schemas to the control plane.
+type SchemaSyncer interface {
+	SyncSchemas(ctx context.Context, schemas []executor.ExecutorSchema) error
+}
+
 // Options configures a TaskWorker.
 type Options struct {
 	ProcessID                string
 	AppID                    string
 	Executors                executor.ExecutorRegistry
+	SchemaSyncer             SchemaSyncer
 	Capacity                 Capacity
 	Taints                   []string
 	HeartbeatInterval        time.Duration
@@ -462,6 +468,9 @@ type TaskWorker struct {
 	// publishes drain events. Both are guarded by mu.
 	registrationInFlight int
 	registrationIdle     chan struct{}
+	schemaSyncMu         sync.Mutex
+	schemaSyncPending    context.Context
+	schemaSyncRunning    bool
 }
 
 // WorkerShutdownPublisher publishes graceful-shutdown lifecycle events to the

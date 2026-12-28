@@ -168,6 +168,18 @@ func (w *TaskWorker) SupportedExecutors() []string {
 	return w.executors.SupportedExecutors()
 }
 
+// SupportedSchemas returns the schemas advertised by the current executors.
+func (w *TaskWorker) SupportedSchemas() []executor.ExecutorSchema {
+	if w == nil || w.executors == nil {
+		return nil
+	}
+	provider, ok := w.executors.(executor.SchemaProvider)
+	if !ok || provider == nil {
+		return nil
+	}
+	return executor.CloneExecutorSchemas(provider.ExecutorSchemas())
+}
+
 // ActiveTasks returns the number of currently running tasks.
 func (w *TaskWorker) ActiveTasks() int {
 	w.mu.Lock()
@@ -228,7 +240,55 @@ func (w *TaskWorker) registerProcess(ctx context.Context, requireNotDraining boo
 	}
 	w.finishRegistrationLocked()
 	w.mu.Unlock()
+	w.syncSchemasBestEffort(ctx)
 	return resp, nil
+}
+
+const schemaSyncTimeout = 5 * time.Second
+
+func (w *TaskWorker) syncSchemasBestEffort(ctx context.Context) {
+	if w == nil || w.opts.SchemaSyncer == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.schemaSyncMu.Lock()
+	w.schemaSyncPending = ctx
+	if w.schemaSyncRunning {
+		w.schemaSyncMu.Unlock()
+		return
+	}
+	w.schemaSyncRunning = true
+	w.schemaSyncMu.Unlock()
+	go w.runSchemaSync()
+}
+
+func (w *TaskWorker) runSchemaSync() {
+	for {
+		w.schemaSyncMu.Lock()
+		ctx := w.schemaSyncPending
+		w.schemaSyncPending = nil
+		if ctx == nil {
+			w.schemaSyncRunning = false
+			w.schemaSyncMu.Unlock()
+			return
+		}
+		w.schemaSyncMu.Unlock()
+		w.syncSchemasOnce(ctx)
+	}
+}
+
+func (w *TaskWorker) syncSchemasOnce(ctx context.Context) {
+	schemas := w.SupportedSchemas()
+	if len(schemas) == 0 {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, schemaSyncTimeout)
+	defer cancel()
+	if err := w.opts.SchemaSyncer.SyncSchemas(syncCtx, schemas); err != nil {
+		w.warnf("sync executor schemas: %v", err)
+	}
 }
 
 // finishRegistrationLocked decrements the admitted registration count and
