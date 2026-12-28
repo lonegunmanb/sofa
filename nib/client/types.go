@@ -444,3 +444,45 @@ type ExecutorSchema struct {
 type CatalogResponse struct {
 	Schemas []ExecutorSchema `json:"schemas"`
 }
+
+const (
+	// TaskEventStage identifies the standard task stage event.
+	TaskEventStage       = "nib.task.stage"
+	StageStatusRunning   = "RUNNING"
+	StageStatusSucceeded = "SUCCEEDED"
+	StageStatusFailed    = "FAILED"
+	StageStatusSkipped   = "SKIPPED"
+)
+
+// TaskStageEvent is the payload of a task stage event.
+type TaskStageEvent struct {
+	StageID    string             `json:"stage_id"`
+	Iteration  uint32             `json:"iteration,omitempty"`
+	Status     string             `json:"status"`
+	Summary    string             `json:"summary,omitempty"`
+	StartedAt  time.Time          `json:"started_at,omitempty"`  //nolint:tmgocheck // preserve the frozen timestamp wire tag
+	FinishedAt time.Time          `json:"finished_at,omitempty"` //nolint:tmgocheck // preserve the frozen timestamp wire tag
+	Metrics    map[string]float64 `json:"metrics,omitempty"`     //nolint:tmgocheck // omit optional metrics when empty
+}
+
+// TaskStageEntry is the latest state of one stage iteration.
+type TaskStageEntry struct {
+	StageID    string             `json:"stage_id"`
+	Iteration  uint32             `json:"iteration,omitempty"`
+	Status     string             `json:"status"`
+	Summary    string             `json:"summary,omitempty"`
+	StartedAt  time.Time          `json:"started_at,omitempty"`  //nolint:tmgocheck // preserve the frozen timestamp wire tag
+	FinishedAt time.Time          `json:"finished_at,omitempty"` //nolint:tmgocheck // preserve the frozen timestamp wire tag
+	Metrics    map[string]float64 `json:"metrics,omitempty"`     //nolint:tmgocheck // omit optional metrics when empty
+	UpdatedAt  time.Time          `json:"updated_at"`
+}
+
+// TaskStageSnapshot is the ordered stage timeline for one task attempt.
+type TaskStageSnapshot struct {
+	TaskID       string           `json:"task_id"`
+	Generation   uint64           `json:"generation"`
+	Attempt      uint64           `json:"attempt"`
+	CurrentStage string           `json:"current_stage,omitempty"`
+	Stages       []TaskStageEntry `json:"stages"`
+	UpdatedAt    time.Time        `json:"updated_at"`
+}
