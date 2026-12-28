@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +17,22 @@ import (
 )
 
 const issue192Repo = "https://example.test/repo.git"
+
+const (
+	issue192WaitDelayHelperEnv  = "SOFA_ISSUE192_WAITDELAY_HELPER"
+	issue192WaitDelayChildEnv   = "SOFA_ISSUE192_WAITDELAY_CHILD"
+	issue192WaitDelayExitAtEnv  = "SOFA_ISSUE192_WAITDELAY_EXIT_AT"
+	issue192WaitDelayReleaseEnv = "SOFA_ISSUE192_WAITDELAY_RELEASE"
+)
+
+func init() {
+	if os.Getenv(issue192WaitDelayChildEnv) == "1" {
+		os.Exit(issue192WaitDelayChildMain())
+	}
+	if os.Getenv(issue192WaitDelayHelperEnv) == "1" {
+		os.Exit(issue192WaitDelayHelperMain())
+	}
+}
 
 func TestIssue192WaitDelayIsTransientRemoteGitError(t *testing.T) {
 	t.Parallel()
@@ -28,7 +48,6 @@ func TestIssue192WaitDelayIsTransientRemoteGitError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := isTransientRemoteGitError(tc.err)
-			t.Skip("pending implementation in next worker")
 			assert.True(t, got)
 		})
 	}
@@ -57,7 +76,6 @@ func TestIssue192WaitDelayDoesNotOverrideParentContext(t *testing.T) {
 			defer cancel()
 			<-parent.Done()
 			got := retryableRemoteGitError(parent, exec.ErrWaitDelay)
-			t.Skip("pending implementation in next worker")
 			assert.False(t, got, "parent context cancellation must win over the attempt error")
 		})
 	}
@@ -85,7 +103,6 @@ func TestIssue192RetryRemoteGitRetriesWaitDelayWithExponentialBackoff(t *testing
 		return nil
 	})
 
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	assert.Equal(t, 3, attempts)
 	assert.Equal(t, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}, sleeps)
@@ -129,7 +146,6 @@ func TestIssue192CLIAdapterRecoversWaitDelayAtRemoteEntrypoints(t *testing.T) {
 				callErr = adapter.AnchorBranchAtCommit(context.Background(), issue192Repo, retryTestSHA, "sofa/base/issue192", "", AuthConfig{})
 			}
 
-			t.Skip("pending implementation in next worker")
 			require.NoError(t, callErr)
 			assert.Equal(t, 2, attempts, "the failed remote command should be retried exactly once")
 			assert.Equal(t, []time.Duration{100 * time.Millisecond}, sleeps)
@@ -157,7 +173,6 @@ func TestIssue192CLIAdapterFailsClosedForWaitDelay(t *testing.T) {
 		}
 		_, _, _, err := adapter.runRemoteGit(context.Background(), "", nil, nil, "push", issue192Repo)
 
-		t.Skip("pending implementation in next worker")
 		require.ErrorIs(t, err, exec.ErrWaitDelay)
 		assert.Equal(t, 2, attempts)
 		assert.Len(t, sleeps, 1)
@@ -181,11 +196,195 @@ func TestIssue192CLIAdapterFailsClosedForWaitDelay(t *testing.T) {
 			}
 			_, _, _, err := adapter.runRemoteGit(context.Background(), "", nil, nil, "push", issue192Repo)
 
-			t.Skip("pending implementation in next worker")
 			require.ErrorIs(t, err, exec.ErrWaitDelay)
 			assert.Equal(t, 1, attempts)
 		})
 	}
+}
+
+func TestIssue192NonfatalSSHPermissionWarningStillRetries(t *testing.T) {
+	t.Parallel()
+
+	const warning = "Could not create directory '/home/worker/.ssh' (Permission denied)."
+	const combined = "git ls-remote: exit status 128 (" + warning + "\nConnection reset by peer\nfatal: Could not read from remote repository.)"
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "combined_transport_diagnostic", err: errors.New(combined)},
+		{name: "combined_transport_diagnostic_with_waitdelay", err: fmt.Errorf("%s: %w", combined, exec.ErrWaitDelay)},
+		{name: "warning_with_waitdelay", err: fmt.Errorf("git ls-remote: %w (%s)", exec.ErrWaitDelay, warning)},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attempts, sleeps int
+			err := RetryRemoteGit(context.Background(), RemoteRetryOptions{
+				MaxAttempts:    2,
+				InitialBackoff: 10 * time.Millisecond,
+				Sleep: func(context.Context, time.Duration) error {
+					sleeps++
+					return nil
+				},
+				Jitter: func(delay time.Duration) time.Duration { return delay },
+			}, "ls-remote", nil, func(context.Context) error {
+				attempts++
+				if attempts == 1 {
+					return tc.err
+				}
+				return nil
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, 2, attempts)
+			assert.Equal(t, 1, sleeps)
+		})
+	}
+}
+
+func TestIssue192PermissionRejectionsWithWaitDelayDoNotRetry(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  string
+	}{
+		{name: "ssh_publickey", err: "git@example.test: Permission denied (publickey).\nfatal: Could not read from remote repository."},
+		{name: "exit_status_bare_permission_denied", err: "git push: exit status 128 (permission denied)"},
+		{name: "exit_status_bare_permission_denied_period", err: "git push: exit status 128 (permission denied.)"},
+		{name: "bare_permission_denied", err: "git push: permission denied"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attempts int
+			err := RetryRemoteGit(context.Background(), RemoteRetryOptions{
+				MaxAttempts: 3,
+				Sleep: func(context.Context, time.Duration) error {
+					t.Error("permission rejection must not back off")
+					return nil
+				},
+				Jitter: func(delay time.Duration) time.Duration { return delay },
+			}, "push", nil, func(context.Context) error {
+				attempts++
+				return fmt.Errorf("%s: %w", tc.err, exec.ErrWaitDelay)
+			})
+
+			require.ErrorIs(t, err, exec.ErrWaitDelay)
+			assert.Equal(t, 1, attempts)
+		})
+	}
+}
+
+func TestIssue192CanceledRetryParentStopsBeforeBackoff(t *testing.T) {
+	t.Parallel()
+
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var attempts, sleeps int
+	err := RetryRemoteGit(parent, RemoteRetryOptions{
+		MaxAttempts:    3,
+		InitialBackoff: 10 * time.Millisecond,
+		Sleep: func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		},
+		Jitter: func(delay time.Duration) time.Duration { return delay },
+	}, "ls-remote", nil, func(ctx context.Context) error {
+		attempts++
+		cancel()
+		<-ctx.Done()
+		return exec.ErrWaitDelay
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, attempts)
+	assert.Zero(t, sleeps, "a canceled parent must stop before backoff even when the attempt error is WaitDelay")
+}
+
+func TestIssue192CLIAdapterPreservesWaitDelayAtAttemptDeadline(t *testing.T) {
+	t.Parallel()
+
+	const attemptTimeout = 1500 * time.Millisecond
+	releasePath := filepath.Join(t.TempDir(), "release-child")
+	t.Cleanup(func() {
+		_ = os.WriteFile(releasePath, []byte("release"), 0o600)
+	})
+	gitBin, err := filepath.Abs(os.Args[0])
+	require.NoError(t, err)
+	sshRef := "issue192-waitdelay"
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{
+		GitBin: gitBin,
+		PrepareAuth: func(context.Context, string, AuthConfig) ([]string, error) {
+			exitAt := time.Now().Add(attemptTimeout - 100*time.Millisecond)
+			return []string{
+				"GORACE=atexit_sleep_ms=0",
+				issue192WaitDelayHelperEnv + "=1",
+				issue192WaitDelayReleaseEnv + "=" + releasePath,
+				issue192WaitDelayExitAtEnv + "=" + strconv.FormatInt(exitAt.UnixNano(), 10),
+			}, nil
+		},
+		RemoteRetry: RemoteRetryOptions{
+			MaxAttempts:    1,
+			AttemptTimeout: attemptTimeout,
+		},
+	})
+	_, err = adapter.ResolveBranchSHA(context.Background(), issue192Repo, "main", AuthConfig{SSHKeyRef: &sshRef})
+	require.ErrorIs(t, err, exec.ErrWaitDelay)
+}
+
+func issue192WaitDelayHelperMain() int {
+	child := exec.Command(os.Args[0])
+	child.Env = issue192WaitDelayChildEnvVars()
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	if err := child.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "issue192 waitdelay helper: start pipe-holder child: %v\n", err)
+		return 2
+	}
+	_ = child.Process.Release()
+	if raw := strings.TrimSpace(os.Getenv(issue192WaitDelayExitAtEnv)); raw != "" {
+		if nanos, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if remaining := time.Until(time.Unix(0, nanos)); remaining > 0 {
+				time.Sleep(remaining)
+			}
+		}
+	}
+	return 0
+}
+
+func issue192WaitDelayChildEnvVars() []string {
+	parent := os.Environ()
+	env := make([]string, 0, len(parent)+2)
+	for _, kv := range parent {
+		if strings.HasPrefix(kv, "SOFA_ISSUE192_WAITDELAY_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		issue192WaitDelayChildEnv+"=1",
+		issue192WaitDelayReleaseEnv+"="+os.Getenv(issue192WaitDelayReleaseEnv),
+	)
+}
+
+func issue192WaitDelayChildMain() int {
+	releasePath := os.Getenv(issue192WaitDelayReleaseEnv)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if releasePath != "" {
+			if _, err := os.Stat(releasePath); err == nil {
+				return 0
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return 0
 }
 
 func issue192AnchorSetupCommand(args []string) (string, string, int, error) {
