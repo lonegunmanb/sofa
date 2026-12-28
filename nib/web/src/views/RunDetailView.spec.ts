@@ -47,8 +47,13 @@ function fakeIO() {
     const match = /^[/]api[/]v1[/]runs[/]([^/]+)[/]topology$/.exec(pathname)
     if (match) return topology(decodeURIComponent(match[1]))
     const taskMatch = /^[/]api[/]v1[/]tasks[/]([^/]+)$/.exec(pathname)
-    if (taskMatch) return graph.nodes.some((node) => node.task_id === decodeURIComponent(taskMatch[1]))
-      ? Response.json({ found: true, generation: 1, status: 'RUNNING' } satisfies GetTaskResp) : failure(404, 'Task not found')
+    if (taskMatch) {
+      const taskId = decodeURIComponent(taskMatch[1])
+      const node = graph.nodes.find((item) => item.task_id === taskId)
+      return node
+        ? Response.json({ found: true, generation: 1, status: node.status as GetTaskResp['status'] } satisfies GetTaskResp)
+        : failure(404, 'Task not found')
+    }
     throw new Error(`Unexpected request: ${path}`)
   })
   return { topology, catalog, sockets }
@@ -83,25 +88,20 @@ function button(wrapper: VueWrapper | ReturnType<VueWrapper['get']>, label: RegE
   return found!
 }
 
-// The compile-only phase still renders the old inspector. Prefer the drawer seam when present.
-const legacyInspector = '[data-testid="task-inspector-placeholder"]'
 function expectInspector(wrapper: VueWrapper, taskId?: string, status?: string) {
   const drawer = wrapper.findComponent(TaskInspectorDrawer)
-  if (taskId === undefined) return expect(drawer.exists() || wrapper.find(legacyInspector).exists()).toBe(false)
-  if (drawer.exists()) {
-    expect(drawer.props('taskId')).toBe(taskId)
-    expect(drawer.props('node')?.status).toBe(status)
-  } else {
-    const text = wrapper.get(legacyInspector).text()
-    expect(text).toContain(taskId)
-    expect(text).toContain(status ?? 'UNKNOWN')
-  }
+  expect(wrapper.find('[data-testid="task-inspector-placeholder"]').exists()).toBe(false)
+  if (taskId === undefined) return expect(drawer.exists()).toBe(false)
+  expect(drawer.exists()).toBe(true)
+  expect(drawer.text()).toContain(taskId)
+  if (status !== undefined) expect(drawer.text()).toContain(status)
 }
 async function closeInspector(wrapper: VueWrapper) {
   const drawer = wrapper.findComponent(TaskInspectorDrawer)
-  if (!drawer.exists()) return button(wrapper.get(legacyInspector), /close/i).trigger('click')
-  drawer.vm.$emit('close')
+  expect(drawer.exists()).toBe(true)
+  await button(drawer, /^close$/i).trigger('click')
   await nextTick()
+  await flushPromises()
 }
 function expectDenied(wrapper: VueWrapper) {
   expect(wrapper.findComponent(RunDagCanvas).exists()).toBe(false)
@@ -115,7 +115,12 @@ function setURL(url: string) {
 function travel(delta: number) {
   const moved = new Promise<void>((done) => window.addEventListener('popstate', () => done(), { once: true }))
   history.go(delta)
-  return moved.then(() => nextTick())
+  return moved.then(async () => {
+    await nextTick()
+    await flushPromises()
+    await nextTick()
+    await flushPromises()
+  })
 }
 async function advance(ms: number) {
   await vi.advanceTimersByTimeAsync(ms)
@@ -178,6 +183,7 @@ describe('RunDetailView', () => {
     expect([replace.mock.calls, push.mock.calls]).toEqual([[], []])
     canvas.vm.$emit('select-task', 't1')
     await nextTick()
+    await flushPromises()
     expect(location.search).toBe('?task=t1')
     expectInspector(wrapper, 't1', 'RUNNING')
     expect(replace).toHaveBeenCalledTimes(1)
@@ -198,13 +204,14 @@ describe('RunDetailView', () => {
     const canvas = wrapper.getComponent(RunDagCanvas)
     expect(canvas.props('selectedTaskId')).toBe('missing/☃')
     expectInspector(wrapper, 'missing/☃')
+    expect(wrapper.get('[data-testid="task-missing"]').text()).toMatch(/not found|missing/i)
     await closeInspector(wrapper)
     expect(`${location.search}${location.hash}`).toBe('?filter=keep#view')
     expect(canvas.props('selectedTaskId')).toBeUndefined()
     expectInspector(wrapper)
   })
 
-  it.skip('refreshes topology immediately on drawer mutation and forwards the updated node', async () => {
+  it('refreshes topology immediately on drawer mutation and forwards the updated node', async () => {
     const io = fakeIO()
     setURL('/runs/r1?task=t1')
     const { wrapper } = await loadedDetail({ selectedTaskId: 't1', authVersion: 7 })

@@ -78,7 +78,7 @@ function decisionInput(wrapper: VueWrapper) { return wrapper.get<HTMLInputElemen
 // Probe 4: Deferred replies, denied auth, decision outage, and version conflict.
 // Probe 5: Real client wire bytes, schema lookup, and mounted production components.
 describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => {
-  it.skip('keeps a planned node RPC-free and fetches when the same node becomes real', async () => {
+  it('keeps a planned node RPC-free and fetches when the same node becomes real', async () => {
     const io = wire()
     const wrapper = drawer({ node: { ...liveNode, status: 'PLANNED', planned: true } })
     await flushPromises()
@@ -100,7 +100,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text()).not.toContain('PLANNED')
   })
 
-  it.skip('selects Overview when a schema update removes the active Interact tab', async () => {
+  it('selects Overview when a schema update removes the active Interact tab', async () => {
     wire()
     const wrapper = drawer({ node: liveNode })
     await flushPromises()
@@ -113,7 +113,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text()).toContain('process-visible')
   })
 
-  it.skip('selects Overview when a real node becomes planned while Logs is active', async () => {
+  it('selects Overview when a real node becomes planned while Logs is active', async () => {
     const io = wire()
     const wrapper = drawer({ node: liveNode })
     await flushPromises()
@@ -126,7 +126,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(io.task).toHaveBeenCalledTimes(1)
   })
 
-  it.skip('falls back when Checkpoints is disabled and no checkpoint exists', async () => {
+  it('falls back when Checkpoints is disabled and no checkpoint exists', async () => {
     wire()
     const wrapper = drawer({ node: liveNode })
     await flushPromises()
@@ -137,7 +137,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text()).toContain('process-visible')
   })
 
-  it.skip('clears the tab, stage filter, cancel confirmation and decision draft when switching tasks', async () => {
+  it('clears the tab, stage filter, cancel confirmation and decision draft when switching tasks', async () => {
     const first = decision()
     const second = decision('decision-b', { task_id: 'task-b', prompt: 'Choose output size' })
     const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: first.id }), [first])
@@ -164,7 +164,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.getComponent(TaskLogPanel).props()).toMatchObject({ taskId: 'task-b', stageFilter: '' })
   })
 
-  it.skip('clears old task detail and controls while the next task is still loading', async () => {
+  it('clears old task detail and controls while the next task is still loading', async () => {
     const io = wire()
     const wrapper = drawer()
     await flushPromises()
@@ -186,7 +186,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
   })
 
   for (const [context, change] of [['task', { taskId: 'task-b' }], ['auth', { authVersion: 2 }]] as const) {
-    it.skip(`clears action and decision errors while the replacement ${context} request is pending`, async () => {
+    it(`clears action and decision errors while the replacement ${context} request is pending`, async () => {
       const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: 'decision-a' }))
       io.decisions.mockReturnValueOnce(failure(503, 'DECISION_STORE_UNAVAILABLE', 'Decision store unavailable'))
       io.mutation.mockReturnValueOnce(failure(403, 'FORBIDDEN_ROLE', 'Role cannot cancel this task'))
@@ -216,7 +216,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     })
   }
 
-  it.skip('ignores an old task detail that arrives after the replacement task', async () => {
+  it('ignores an old task detail that arrives after the replacement task', async () => {
     const io = wire()
     const previous = deferred()
     io.task.mockReturnValueOnce(previous.promise)
@@ -236,7 +236,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     [403, 'FORBIDDEN_NAMESPACE', 'Namespace access denied'],
     [404, 'TASK_NOT_FOUND', 'Task no longer exists'],
   ] as const) {
-    it.skip(`refetches on auth changes and clears old detail, drafts and decisions after HTTP ${status}`, async () => {
+    it(`refetches on auth changes and clears old detail, drafts and decisions after HTTP ${status}`, async () => {
       const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: 'decision-a' }), [decision()])
       const wrapper = drawer()
       await flushPromises()
@@ -263,7 +263,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     })
   }
 
-  it.skip('fences an in-flight decision lookup across auth versions', async () => {
+  it('fences an in-flight decision lookup across auth versions', async () => {
     const previous = decision()
     const current = decision('decision-new', { prompt: 'Confirm the preview size' })
     const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: previous.id }))
@@ -292,7 +292,52 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text()).not.toContain('process-visible')
   })
 
-  it.skip('allows DECISION_ANSWERED to Resume with its decision ID even when pause is disabled', async () => {
+  it('loads pending decisions when decision capability arrives after task detail', async () => {
+    const queued = decision('decision-late', { prompt: 'Pick output size' })
+    const io = wire(detail({ status: 'PAUSED' }), [queued])
+    const wrapper = drawer({
+      node: { ...liveNode, status: 'PAUSED' },
+      catalogIndex: new Map<string, ExecutorSchema>(),
+    })
+    await flushPromises()
+    expect(io.task).toHaveBeenCalledExactlyOnceWith(taskId)
+    expect(io.decisions).not.toHaveBeenCalled()
+    await wrapper.setProps({ catalogIndex: catalog({ decision: true }) })
+    await flushPromises()
+    expect(io.decisions).toHaveBeenCalledTimes(1)
+    expect(Object.fromEntries(io.decisions.mock.calls[0][0].searchParams)).toEqual({ task_id: taskId, status: 'PENDING' })
+    expect(wrapper.text()).toContain('Pick output size')
+  })
+
+  it('refreshes the open drawer on a live status transition and resumes with its decision ID', async () => {
+    const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: 'decision-live', decision_answer: null }))
+    const wrapper = drawer({
+      node: { ...liveNode, status: 'WAITING_HUMAN' },
+      catalogIndex: catalog({ pause: false, decision: true }),
+    })
+    await flushPromises()
+    expect(control(wrapper, /^Resume$/i)).toBeUndefined()
+    await click(wrapper, /Schema.*Payload/i)
+    io.task.mockReturnValueOnce(Response.json(detail({
+      status: 'DECISION_ANSWERED',
+      pending_decision_id: 'decision-live',
+      decision_answer: 'continue',
+      control_version: 7,
+    })))
+    await wrapper.setProps({ node: { ...liveNode, status: 'DECISION_ANSWERED' } })
+    await flushPromises()
+    expect(control(wrapper, /Schema.*Payload/i, true)!.attributes('aria-selected')).toBe('true')
+    expect(control(wrapper, /^Resume$/i, true)!.element.disabled).toBe(false)
+    await click(wrapper, /^Resume$/i)
+    await flushPromises()
+    expect(io.mutation).toHaveBeenCalledExactlyOnceWith('/api/v1/tasks/task-a/resume', {
+      generation: 3,
+      control_version: 8,
+      decision_id: 'decision-live',
+    })
+  })
+
+  it('allows DECISION_ANSWERED to Resume with its decision ID even when pause is disabled', async () => {
     const io = wire(detail({ status: 'DECISION_ANSWERED', pending_decision_id: 'decision-a', decision_answer: 'continue' }))
     const wrapper = drawer({ catalogIndex: catalog({ pause: false, decision: true }) })
     await flushPromises()
@@ -307,7 +352,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.emitted('mutated')).toHaveLength(1)
   })
 
-  it.skip('orders matching pending decisions first and sends a Plain Text answer through one JSON encoding', async () => {
+  it('orders matching pending decisions first and sends a Plain Text answer through one JSON encoding', async () => {
     const current = decision('decision-current')
     const unversioned = decision('unversioned', { generation: undefined, prompt: 'Unversioned prompt' })
     const stale = decision('older-generation', { generation: 2, prompt: 'Stale generation prompt' })
@@ -333,7 +378,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.emitted('mutated')).toHaveLength(1)
   })
 
-  it.skip('preserves loaded task detail when the pending decision store returns HTTP 503', async () => {
+  it('preserves loaded task detail when the pending decision store returns HTTP 503', async () => {
     const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: 'decision-a' }))
     io.decisions.mockReturnValueOnce(failure(503, 'DECISION_STORE_UNAVAILABLE', 'Decision store unavailable'))
     const wrapper = drawer()
@@ -348,7 +393,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.getComponent(JsonSchemaViewer).props('schema')).toEqual(payloadSchema)
   })
 
-  it.skip('refetches on control-version conflict and uses the current version on retry', async () => {
+  it('refetches on control-version conflict and uses the current version on retry', async () => {
     const io = wire()
     io.mutation.mockReturnValueOnce(failure(409, 'CONTROL_VERSION_STALE', 'Control version is stale'))
     io.task.mockReturnValueOnce(Response.json(detail())).mockReturnValueOnce(Response.json(detail({ control_version: 14 })))
@@ -360,14 +405,16 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(io.mutation.mock.calls[0]).toEqual(['/api/v1/tasks/task-a/pause', expect.objectContaining({ generation: 3, control_version: 9 })])
     expect(io.task).toHaveBeenCalledTimes(2)
     expect(wrapper.emitted('mutated')).toBeUndefined()
+    expect(wrapper.text()).toContain('HTTP 409 CONTROL_VERSION_STALE')
     await click(wrapper, /^Pause$/i)
     await flushPromises()
     expect(io.mutation).toHaveBeenCalledTimes(2)
     expect(io.mutation.mock.calls[1]).toEqual(['/api/v1/tasks/task-a/pause', expect.objectContaining({ generation: 3, control_version: 15 })])
     expect(wrapper.emitted('mutated')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('HTTP 409 CONTROL_VERSION_STALE')
   })
 
-  it.skip('refreshes both task and decision list on a decision conflict without emitting mutated', async () => {
+  it('refreshes both task and decision list on a decision conflict without emitting mutated', async () => {
     const previous = decision()
     const current = decision('decision-current', { prompt: 'Fresh pending decision' })
     const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: previous.id }), [previous])
@@ -385,9 +432,35 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text()).toContain('Fresh pending decision')
     expect(wrapper.text()).not.toContain('Choose render quality')
     expect(wrapper.emitted('mutated')).toBeUndefined()
+    expect(wrapper.text()).toContain('HTTP 409 DECISION_ALREADY_ANSWERED')
   })
 
-  it.skip('renders safe artifact metadata and only a boolean badge for each cross-namespace grant', async () => {
+  it('keeps DECISION_ALREADY_ANSWERED feedback visible after an empty recovery list', async () => {
+    const previous = decision()
+    const io = wire(detail({ status: 'WAITING_HUMAN', pending_decision_id: previous.id }), [previous])
+    const wrapper = drawer()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Choose render quality')
+    await decisionInput(wrapper).setValue('continue')
+    io.mutation.mockReturnValueOnce(failure(409, 'DECISION_ALREADY_ANSWERED', 'Already answered'))
+    io.task.mockReturnValueOnce(Response.json(detail({
+      status: 'DECISION_ANSWERED',
+      pending_decision_id: previous.id,
+      decision_answer: 'continue',
+    })))
+    io.decisions.mockReturnValueOnce(Response.json({ decisions: [] }))
+    await click(wrapper, /^(Submit( answer)?|Answer)$/i)
+    await flushPromises()
+    expect(io.mutation).toHaveBeenCalledTimes(1)
+    expect(io.task).toHaveBeenCalledTimes(2)
+    expect(io.decisions).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('DECISION_ANSWERED')
+    expect(wrapper.text()).toContain('HTTP 409 DECISION_ALREADY_ANSWERED')
+    expect(wrapper.text()).not.toContain('Choose render quality')
+    expect(wrapper.emitted('mutated')).toBeUndefined()
+  })
+
+  it('renders safe artifact metadata and only a boolean badge for each cross-namespace grant', async () => {
     const base = detail({ status: 'SUCCEEDED' })
     const inputSentinel = 'fixture-input-capability-marker'
     const outputSentinel = 'fixture-output-capability-marker'
@@ -416,7 +489,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.text().match(/Cross-NS Grant: attached/g)).toHaveLength(1)
   })
 
-  it.skip('shows only the name, source, and scope of a SecretRef even with extra wire fields', async () => {
+  it('shows only the name, source, and scope of a SecretRef even with extra wire fields', async () => {
     const base = detail()
     const ref = { name: 'render-license', source: 'key-provider', scope: 'executor', value: 'fixture-secret-value-marker', env_var: 'fixture-extra-field-marker' }
     wire({ ...base, spec: { ...base.spec!, secret_refs: [ref] } })
@@ -427,7 +500,7 @@ describe('TaskInspectorDrawer: adversarial lifecycle and data isolation', () => 
     expect(wrapper.html()).not.toMatch(/fixture-secret-value-marker|fixture-extra-field-marker|env_var/i)
   })
 
-  it.skip('keeps distinct stage iterations and selects Logs with the clicked stage filter', async () => {
+  it('keeps distinct stage iterations and selects Logs with the clicked stage filter', async () => {
     wire()
     const wrapper = drawer({ node: timelineNode, authVersion: 7 })
     await flushPromises()

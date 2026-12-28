@@ -6,6 +6,7 @@ import type {
 } from '../api/types'
 import { connectEventStream } from '../api/ws'
 import RunDagCanvas from '../components/RunDagCanvas.vue'
+import TaskInspectorDrawer from '../components/TaskInspectorDrawer.vue'
 import { indexCatalog } from '../lib/schemaLookup'
 import { navigate, replaceQuery } from '../router'
 
@@ -58,6 +59,7 @@ const selectedNode = computed<TopologyNode | null>(() => {
   if (selected === undefined || selected === '') return null
   return (topology.value?.nodes ?? []).find((node) => node?.task_id === selected) ?? null
 })
+const inspectorTaskId = computed(() => props.selectedTaskId ?? '')
 const taskCountEntries = computed<Array<[string, number]>>(() => {
   const counts = topology.value?.run.task_counts
   if (counts === null || counts === undefined || typeof counts !== 'object') return []
@@ -269,9 +271,14 @@ function selectTask(taskId: string): void {
   replaceQuery({ task: next === '' ? undefined : next })
 }
 
-function closeInspector(): void {
+function handleCloseDrawer(): void {
   if (props.selectedTaskId === undefined || props.selectedTaskId === '') return
   replaceQuery({ task: undefined })
+}
+
+function handleTaskMutated(): void {
+  clearRefreshTimer()
+  void loadTopology(false)
 }
 
 onMounted(() => {
@@ -343,15 +350,17 @@ onUnmounted(() => {
           @select-task="selectTask"
         />
 
-        <aside v-if="selectedTaskId" class="task-inspector-placeholder" data-testid="task-inspector-placeholder">
-          <header class="placeholder-header">
-            <h2>{{ selectedNode ? 'Task inspector' : 'Unknown task' }}</h2>
-            <button type="button" aria-label="Close" @click="closeInspector">Close</button>
-          </header>
-          <p class="placeholder-task-id">task_id: {{ selectedTaskId }}</p>
-          <p class="placeholder-status">status: {{ selectedNode ? selectedNode.status : 'UNKNOWN' }}</p>
-          <p v-if="selectedNode" class="placeholder-planned">planned: {{ String(selectedNode.planned) }}</p>
-        </aside>
+        <TaskInspectorDrawer
+          v-if="inspectorTaskId !== ''"
+          :run-id="props.runId"
+          :task-id="inspectorTaskId"
+          :node="selectedNode ?? undefined"
+          :run-service="topology?.run.service"
+          :catalog-index="catalogIndex"
+          :auth-version="props.authVersion"
+          @close="handleCloseDrawer"
+          @mutated="handleTaskMutated"
+        />
       </div>
     </template>
   </section>
@@ -377,8 +386,7 @@ onUnmounted(() => {
 
 .run-badges,
 .summary-actions,
-.error-actions,
-.placeholder-header {
+.error-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -431,30 +439,6 @@ onUnmounted(() => {
   grid-template-columns: minmax(0, 1fr) minmax(14rem, 20rem);
   gap: 0.85rem;
   align-items: start;
-}
-
-.task-inspector-placeholder {
-  display: grid;
-  gap: 0.4rem;
-  padding: 0.8rem;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background-color: var(--surface);
-}
-
-.task-inspector-placeholder h2 {
-  margin: 0;
-  font-size: 1rem;
-}
-
-.task-inspector-placeholder p {
-  margin: 0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.82rem;
-}
-
-.placeholder-header {
-  justify-content: space-between;
 }
 
 .state-banner,

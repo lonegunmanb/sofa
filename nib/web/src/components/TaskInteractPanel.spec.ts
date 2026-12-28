@@ -76,7 +76,7 @@ const httpError = (status: number, code: string, message: string) => Response.js
 // Probe 4: Exercise HTTP/terminal failures and late completion across context changes.
 // Probe 5: Use real SSE bytes, request JSON, and ApiError parsing.
 describe('TaskInteractPanel: adversarial streaming form', () => {
-  it.skip('hides disabled capability and prevents non-RUNNING tasks from sending', async () => {
+  it('hides disabled capability and prevents non-RUNNING tasks from sending', async () => {
     const io = stream()
     const { wrapper } = panel({ status: 'PAUSED', enabled: false })
     expect(action(wrapper, /^Send$/i)).toBeUndefined()
@@ -90,7 +90,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
   })
 
   for (const raw of [false, true]) {
-    it.skip(`omits blank channel and ${raw ? 'Raw JSON' : 'Text'} payload from the request`, async () => {
+    it(`omits blank channel and ${raw ? 'Raw JSON' : 'Text'} payload from the request`, async () => {
       const io = stream()
       const { wrapper } = panel()
       if (raw) await rawMode(wrapper)
@@ -109,7 +109,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     })
   }
 
-  it.skip('locks rapid Send clicks and renders separate SSE frames before EOF', async () => {
+  it('locks rapid Send clicks and renders separate SSE frames before EOF', async () => {
     const io = stream()
     const { wrapper } = panel()
     await field(wrapper, /channel/i).setValue('console')
@@ -133,7 +133,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     expect(send(wrapper).element.disabled).toBe(false)
   })
 
-  it.skip('rejects a blank method and invalid Raw JSON, then sends valid JSON as a value', async () => {
+  it('rejects a blank method and invalid Raw JSON, then sends valid JSON as a value', async () => {
     const io = stream()
     const { wrapper } = panel()
     await field(wrapper, /method/i).setValue('  ')
@@ -155,7 +155,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     await flushPromises()
   })
 
-  it.skip('marks the active turn Aborted on AbortError without presenting a failure', async () => {
+  it('marks the active turn Aborted on AbortError without presenting a failure', async () => {
     const io = stream()
     const { wrapper } = panel()
     await send(wrapper).trigger('click')
@@ -169,11 +169,45 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     expect(wrapper.text()).toContain('Aborted')
     expect(wrapper.text()).toContain('partial-answer')
     expect(wrapper.text()).not.toMatch(/AbortError|operator canceled stream|failed/i)
+    expect(wrapper.text()).not.toMatch(/Completed|Interrupted/i)
     expect(wrapper.find('[role=alert]').exists()).toBe(false)
     expect(send(wrapper).element.disabled).toBe(false)
   })
 
-  it.skip('renders a synthetic terminal failure code and message after a successful SSE response', async () => {
+  it('marks a turn Interrupted when EOF follows nonterminal progress', async () => {
+    const io = stream()
+    const { wrapper } = panel()
+    await send(wrapper).trigger('click')
+    io.turns[0].emit({
+      interaction_id: 'turn-1', event_type: 'delta', terminal: false, payload: { message: 'partial output' },
+    })
+    io.turns[0].finish()
+    await flushPromises()
+    expect(wrapper.text()).toContain('partial output')
+    expect(wrapper.text()).toMatch(/interrupted|incomplete|terminal/i)
+    expect(wrapper.text()).not.toContain('Completed')
+    expect(send(wrapper).element.disabled).toBe(false)
+  })
+
+  it('reports Completed only for a terminal success or a valid empty response', async () => {
+    const io = stream()
+    const { wrapper } = panel()
+    await send(wrapper).trigger('click')
+    io.turns[0].emit(delta('terminal-success'))
+    complete(io.turns[0])
+    await flushPromises()
+    expect(wrapper.text()).toContain('terminal-success')
+    expect(wrapper.text().match(/Completed/g)).toHaveLength(1)
+    expect(wrapper.text()).not.toMatch(/Interrupted/i)
+    await send(wrapper).trigger('click')
+    io.turns[1].finish()
+    await flushPromises()
+    expect(wrapper.text().match(/Completed/g)).toHaveLength(2)
+    expect(wrapper.text()).not.toMatch(/Interrupted/i)
+    expect(send(wrapper).element.disabled).toBe(false)
+  })
+
+  it('renders a synthetic terminal failure code and message after a successful SSE response', async () => {
     const io = stream()
     const { wrapper } = panel()
     await send(wrapper).trigger('click')
@@ -185,6 +219,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     expect(wrapper.text()).toContain('partial-before-failure')
     expect(wrapper.text()).toContain('WORKER_UNAVAILABLE')
     expect(wrapper.text()).toContain('Worker disconnected during render')
+    expect(wrapper.text()).not.toMatch(/Completed|Interrupted/i)
     expect(send(wrapper).element.disabled).toBe(false)
   })
 
@@ -197,7 +232,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     [503, 'WORKER_UNAVAILABLE', /worker.unavailable|worker.*unavailable/i],
     [504, 'INTERACT_TIMEOUT', /504|timed out|timeout/i],
   ] as const) {
-    it.skip(`maps HTTP ${status} ${code} and releases Send for retry`, async () => {
+    it(`maps HTTP ${status} ${code} and releases Send for retry`, async () => {
       const io = stream()
       io.fetch.mockResolvedValueOnce(httpError(status, code, 'Transport rejected request'))
       const { wrapper } = panel()
@@ -213,7 +248,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
   }
 
   for (const [prop, change] of [['taskId', { taskId: 'task-b' }], ['authVersion', { authVersion: 2 }]] as const) {
-    it.skip(`clears an existing INTERACT_BUSY error when ${prop} changes without another Send`, async () => {
+    it(`clears an existing INTERACT_BUSY error when ${prop} changes without another Send`, async () => {
       const io = stream()
       io.fetch.mockResolvedValueOnce(httpError(409, 'INTERACT_BUSY', 'Previous turn rejected'))
       const { wrapper } = panel()
@@ -226,7 +261,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
       expect(io.fetch).toHaveBeenCalledTimes(1)
     })
 
-    it.skip(`aborts and clears the visible turn when ${prop} changes before any replacement Send`, async () => {
+    it(`aborts and clears the visible turn when ${prop} changes before any replacement Send`, async () => {
       const io = stream()
       const { wrapper } = panel()
       await send(wrapper).trigger('click')
@@ -256,7 +291,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     })
   }
 
-  it.skip('aborts the request when the component unmounts', async () => {
+  it('aborts the request when the component unmounts', async () => {
     const io = stream()
     const { wrapper, unmount } = panel()
     await send(wrapper).trigger('click')
@@ -267,7 +302,7 @@ describe('TaskInteractPanel: adversarial streaming form', () => {
     expect(signal?.aborted).toBe(true)
   })
 
-  it.skip('retains at most 500 events per turn and 50 turns', async () => {
+  it('retains at most 500 events per turn and 50 turns', async () => {
     const io = stream()
     const { wrapper } = panel()
     const frameMarker = (i: number) => `frame-${i}-marker`
