@@ -68,7 +68,7 @@ function button(wrapper: VueWrapper, text: RegExp) {
 }
 
 describe('CatalogView', () => {
-  it.skip('filters cached cards locally by executor, display name and every task kind search field', async () => {
+  it('filters cached cards locally by executor, display name and every task kind search field', async () => {
     const { wrapper, fetch } = sandbox()
     await flushPromises()
     expect(wrapper.findAll('[data-testid="catalog-card"]')).toHaveLength(2)
@@ -88,7 +88,7 @@ describe('CatalogView', () => {
     expect(location.search).toBe('')
   })
 
-  it.skip('renders card metadata, the built-in badge, capability pills and the schema viewer for the chosen kind', async () => {
+  it('renders card metadata, the built-in badge, capability pills and the schema viewer for the chosen kind', async () => {
     const { wrapper } = sandbox()
     await flushPromises()
     const [first, second] = ['Container executor', 'Custom renderer'].map((name) =>
@@ -125,7 +125,7 @@ describe('CatalogView', () => {
   // Probe 4: A forbidden filter and stale replies cannot leave old cards visible.
   // Probe 5: Real History events and serialized catalog responses.
   describe('Adversarial', () => {
-    it.skip('syncs filters with the real route in both directions without duplicate writes or requests', async () => {
+    it('syncs filters with the real route in both directions without duplicate writes or requests', async () => {
       const replace = vi.spyOn(history, 'replaceState')
       const { wrapper, fetch, query } = sandbox('/catalog?service=nib&executor=container')
       await flushPromises()
@@ -173,7 +173,7 @@ describe('CatalogView', () => {
       }
     })
 
-    it.skip('clears previously visible cards on forbidden namespace and recovers after Reset or Retry', async () => {
+    it('clears previously visible cards on forbidden namespace and recovers after Reset or Retry', async () => {
       const { wrapper, fetch, query } = sandbox()
       await flushPromises()
       expect(wrapper.text()).toContain('Custom renderer')
@@ -197,7 +197,7 @@ describe('CatalogView', () => {
       expect(wrapper.text()).toContain('Custom renderer')
     })
 
-    it.skip('ignores a late graphics success after a restricted popstate query fails with 403', async () => {
+    it('ignores a late graphics success after a restricted popstate query fails with 403', async () => {
       const old = deferred()
       const { wrapper, fetch, query } = sandbox('/catalog?service=graphics', [builtin, custom], old.promise)
       await flushPromises()
@@ -221,7 +221,7 @@ describe('CatalogView', () => {
       expect(wrapper.text()).not.toContain('Custom renderer')
     })
 
-    it.skip('keeps the current popstate cards when an older query returns 502', async () => {
+    it('keeps the current popstate cards when an older query returns 502', async () => {
       const old = deferred()
       const { wrapper, fetch, query } = sandbox('/catalog?service=graphics', [builtin], old.promise)
       await flushPromises()
@@ -239,7 +239,7 @@ describe('CatalogView', () => {
       expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     })
 
-    it.skip('refetches on auth change and ignores the earlier response for the same route', async () => {
+    it('refetches on auth change and ignores the earlier response for the same route', async () => {
       const { wrapper, fetch, query } = sandbox('/catalog?executor=container')
       await flushPromises()
       const old = deferred()
@@ -257,7 +257,57 @@ describe('CatalogView', () => {
       expect(wrapper.text()).not.toContain('Custom renderer')
     })
 
-    it.skip('applies only strict three or six digit hex colors and preserves stage order', async () => {
+    it('clears prior-token cards and expanded payloads while the replacement catalog request is pending', async () => {
+      const prior: ExecutorSchema = {
+        ...builtin,
+        service: 'team-a',
+        executor: 'prior-executor',
+        display_name: 'Prior Executor',
+        task_kinds: [{
+          ...builtin.task_kinds[0],
+          payload_schema: {
+            type: 'object',
+            properties: { secret: { type: 'string', description: 'Team A payload' } },
+          },
+        }],
+      }
+      const next: ExecutorSchema = {
+        ...builtin,
+        service: 'team-b',
+        executor: 'next-executor',
+        display_name: 'Next Executor',
+        task_kinds: [{
+          ...builtin.task_kinds[0],
+          payload_schema: {
+            type: 'object',
+            properties: { public: { type: 'integer', description: 'Team B payload' } },
+          },
+        }],
+      }
+      const { wrapper, fetch } = sandbox('/catalog', [prior])
+      await flushPromises()
+      const details = wrapper.get('details.payload-schema').element as HTMLDetailsElement
+      details.open = true
+      expect(wrapper.text()).toContain('Prior Executor')
+      expect(wrapper.text()).toContain('Team A payload')
+
+      const nextCatalog = deferred()
+      fetch.mockReturnValueOnce(nextCatalog.promise)
+      await wrapper.setProps({ authVersion: 1 })
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(wrapper.findAll('[data-testid="catalog-card"]')).toHaveLength(0)
+      expect(wrapper.text()).not.toContain('Prior Executor')
+      expect(wrapper.text()).not.toContain('Team A payload')
+
+      nextCatalog.resolve(Response.json({ schemas: [next] }))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Next Executor')
+      expect(wrapper.text()).toContain('Team B payload')
+      expect(wrapper.text()).not.toContain('Prior Executor')
+      expect(wrapper.text()).not.toContain('Team A payload')
+    })
+
+    it('applies only strict three or six digit hex colors and preserves stage order', async () => {
       const { wrapper } = sandbox('/catalog', [builtin])
       await flushPromises()
       const badges = wrapper.findAll('[data-testid="catalog-stage"]')

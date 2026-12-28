@@ -203,7 +203,7 @@ describe('App shell', () => {
 })
 
 describe('Stage 17 global routes', () => {
-  it.skip('mounts the real view for each route and keeps run detail as a separate placeholder', async () => {
+  it('mounts the real view for each route and keeps run detail as a separate placeholder', async () => {
     const wrapper = mountApp()
     expect(wrapper.findComponent(RunsView).exists()).toBe(true)
     for (const target of [routes[1], routes[2], routes[0]]) {
@@ -222,7 +222,7 @@ describe('Stage 17 global routes', () => {
   })
 
   for (const { label, path, endpoint, component } of routes) {
-    it.skip(`propagates save and clear to the mounted ${label} view and its next requests`, async () => {
+    it(`propagates save and clear to the mounted ${label} view and its next requests`, async () => {
       history.replaceState(null, '', path)
       window.dispatchEvent(new PopStateEvent('popstate'))
       const fetch = stubViewIO()

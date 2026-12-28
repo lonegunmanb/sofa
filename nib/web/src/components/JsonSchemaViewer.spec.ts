@@ -21,7 +21,7 @@ function branch(depth: number): unknown {
 }
 
 describe('JsonSchemaViewer', () => {
-  it.skip('renders recursive property metadata, required fields and a union type', () => {
+  it('renders recursive property metadata, required fields and a union type', () => {
     const wrapper = render({
       type: 'object',
       properties: {
@@ -48,7 +48,7 @@ describe('JsonSchemaViewer', () => {
     expect(optional.text()).not.toMatch(/required/i)
   })
 
-  it.skip('distinguishes true and false schemas and shows false array items', async () => {
+  it('distinguishes true and false schemas and shows false array items', async () => {
     const wrapper = render(true)
     expect(wrapper.text()).toMatch(/\btrue\b/i)
     await wrapper.setProps({ schema: false })
@@ -59,7 +59,21 @@ describe('JsonSchemaViewer', () => {
     expect(wrapper.text()).toContain('array')
   })
 
-  it.skip('safely presents a fallback for null, undefined, and non-schema scalars', async () => {
+  it('keeps the required badge on boolean property schemas', () => {
+    const wrapper = render({
+      type: 'object',
+      required: ['config'],
+      properties: { config: true, optional: false },
+    })
+    const config = wrapper.get('[data-property="config"]')
+    const optional = wrapper.get('[data-property="optional"]')
+    expect(config.text()).toContain('boolean schema: true')
+    expect(optional.text()).toContain('boolean schema: false')
+    expect(config.get('.schema-required').text()).toMatch(/required/i)
+    expect(optional.find('.schema-required').exists()).toBe(false)
+  })
+
+  it('safely presents a fallback for null, undefined, and non-schema scalars', async () => {
     const wrapper = render(null)
     for (const schema of [null, undefined, 42, 'not a schema']) {
       await wrapper.setProps({ schema })
@@ -67,7 +81,7 @@ describe('JsonSchemaViewer', () => {
     }
   })
 
-  it.skip('summarizes the composition keywords and named definitions separately', () => {
+  it('summarizes the composition keywords and named definitions separately', () => {
     const wrapper = render({
       oneOf: [{ type: 'string' }, { type: 'integer' }],
       anyOf: [{ const: 1 }],
@@ -90,7 +104,7 @@ describe('JsonSchemaViewer', () => {
   // Probe 4: Prop updates replace the previous render.
   // Probe 5: Real mount renders untrusted strings in both modes.
   describe('Adversarial', () => {
-    it.skip('defaults to depth 8 and clamps below 1 and above 16', async () => {
+    it('defaults to depth 8 and clamps below 1 and above 16', async () => {
       const wrapper = render(branch(1))
       for (const [maxDepth, last] of [[undefined, 8], [-4, 1], [3, 3], [99, 16]] as const) {
         await wrapper.setProps({ maxDepth })
@@ -100,7 +114,7 @@ describe('JsonSchemaViewer', () => {
       }
     })
 
-    it.skip('toggles to exact two-space JSON and treats markup as text in both modes', async () => {
+    it('toggles to exact two-space JSON and treats markup as text in both modes', async () => {
       const markup = '<em data-fixture="schema-text">example</em>'
       const schema = { properties: { [markup]: { type: 'string', description: markup, default: markup } } }
       const wrapper = render(schema)

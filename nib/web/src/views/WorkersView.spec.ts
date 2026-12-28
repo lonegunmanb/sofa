@@ -103,7 +103,7 @@ async function openEditor(wrapper: VueWrapper, id = worker.process_id) {
 const taintPills = (node: ReturnType<typeof card>) => node.findAll('[data-testid="worker-taint"]').map((pill) => pill.text())
 
 describe('WorkersView', () => {
-  it.skip('normalizes null workers and all nested nullable collections from JSON', async () => {
+  it('normalizes null workers and all nested nullable collections from JSON', async () => {
     const { wrapper, list } = sandbox({ workers: null, pending_queue_depth: 0, pending_claims: null })
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     await flushPromises()
@@ -125,7 +125,7 @@ describe('WorkersView', () => {
     expect(logged).not.toHaveBeenCalled()
   })
 
-  it.skip('shows 0% for zero and negative capacity and uses allocatable capacity for normal meters', async () => {
+  it('shows 0% for zero and negative capacity and uses allocatable capacity for normal meters', async () => {
     const { wrapper } = sandbox(inventory(worker, ...[0, -100].map((capacity) => ({
       ...worker, process_id: `capacity-${capacity}`, allocatable_milli_cpu: capacity, allocatable_memory_bytes: capacity,
     }))))
@@ -141,7 +141,7 @@ describe('WorkersView', () => {
     expect(wrapper.html()).not.toMatch(/NaN|Infinity/)
   })
 
-  it.skip('renders actual device health and normalizes runtime and nested virtualization attributes', async () => {
+  it('renders actual device health and normalizes runtime and nested virtualization attributes', async () => {
     const { wrapper } = sandbox(inventory(worker, {
       ...worker, process_id: 'without-virt', attributes: { 'cpu.nested_virt': ' false ' },
     }))
@@ -157,7 +157,7 @@ describe('WorkersView', () => {
     expect(node.text()).toMatch(/host sandbox/i)
   })
 
-  it.skip('projects cluster health counts and uses cores and binary memory units in its totals', async () => {
+  it('projects cluster health counts and uses cores and binary memory units in its totals', async () => {
     const { wrapper } = sandbox(inventory(
       worker,
       { ...worker, process_id: 'worker-suspect', status: 'SUSPECT' },
@@ -173,7 +173,7 @@ describe('WorkersView', () => {
     expect(summary.get('[data-testid="workers-memory-summary"]').text()).toMatch(/GiB/i)
   })
 
-  it.skip('combines executor, taint, and keyword filters locally and forwards Include Dead', async () => {
+  it('combines executor, taint, and keyword filters locally and forwards Include Dead', async () => {
     const extra = { ...worker, process_id: 'other-worker', app_id: 'other-app', supported_executors: ['batch'], taints: ['pool:batch'] }
     const { wrapper, list, queries } = sandbox(inventory(worker, extra))
     await flushPromises()
@@ -199,7 +199,7 @@ describe('WorkersView', () => {
     expect(list).toHaveBeenCalledTimes(before + 1)
   })
 
-  it.skip('disables or hides taint editing for a dead worker', async () => {
+  it('disables or hides taint editing for a dead worker', async () => {
     const { wrapper, mutate, list } = sandbox()
     await flushPromises()
     list.mockImplementationOnce(() => Response.json(inventory({ ...worker, status: 'DEAD' })))
@@ -222,7 +222,7 @@ describe('WorkersView', () => {
   // Probe 4: Failed writes leave committed taints intact; stale reads cannot undo success.
   // Probe 5: Real client serializes mutations and decodes null slices and WS frames.
   describe('Adversarial', () => {
-    it.skip('shows separate redaction notices only when aggregates exceed visible namespace details', async () => {
+    it('shows separate redaction notices only when aggregates exceed visible namespace details', async () => {
       const { wrapper, list } = sandbox(scopedInventory)
       await flushPromises()
       const queueNotice = '[data-testid="workers-queue-redaction"]'
@@ -263,7 +263,7 @@ describe('WorkersView', () => {
       ['set', 'pool:replace', 'PUT', { mode: 'set', taints: ['pool:replace'] }, ['pool:replace']],
       ['set', '', 'PUT', { mode: 'set', taints: [] }, null],
     ] as const) {
-      it.skip(`sends exact ${mode} ${verb} JSON for ${text || 'clearing all taints'}`, async () => {
+      it(`sends exact ${mode} ${verb} JSON for ${text || 'clearing all taints'}`, async () => {
         const { wrapper, list, mutate } = sandbox()
         await flushPromises()
         expect(taintPills(card(wrapper))).toEqual(['pool:original'])
@@ -289,7 +289,7 @@ describe('WorkersView', () => {
       })
     }
 
-    it.skip('rejects empty Add or Remove, malformed tokens, and 65 entries before a request; accepts 64', async () => {
+    it('rejects empty Add or Remove, malformed tokens, and 65 entries before a request; accepts 64', async () => {
       const { wrapper, mutate } = sandbox()
       await flushPromises()
       const editor = await openEditor(wrapper)
@@ -321,7 +321,7 @@ describe('WorkersView', () => {
       [409, 'WORKER_DEAD', /worker.*dead|dead worker/i],
       [404, 'WORKER_NOT_FOUND', /worker.*(?:not found|no longer exists)/i],
     ] as const) {
-      it.skip(`maps ${status} ${code} and preserves the committed taints`, async () => {
+      it(`maps ${status} ${code} and preserves the committed taints`, async () => {
         const { wrapper, list, mutate } = sandbox()
         await flushPromises()
         mutate.mockImplementationOnce(() => Response.json({ code, message: 'Request rejected' }, { status }))
@@ -350,7 +350,7 @@ describe('WorkersView', () => {
       })
     }
 
-    it.skip('locks duplicate writes for one process while another worker remains editable, then releases the lock', async () => {
+    it('locks duplicate writes for one process while another worker remains editable, then releases the lock', async () => {
       const sibling = { ...worker, process_id: 'sibling-worker' }
       const { wrapper, list, mutate } = sandbox(inventory(worker, sibling))
       await flushPromises()
@@ -390,7 +390,7 @@ describe('WorkersView', () => {
       expect(JSON.parse(String(request.body))).toEqual({ mode: 'add', add: ['pool:again'] })
     })
 
-    it.skip('uses the server taints immediately and rejects an older list while the follow-up is still pending', async () => {
+    it('uses the server taints immediately and rejects an older list while the follow-up is still pending', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { wrapper, list, mutate, sockets } = sandbox()
       await flushPromises()
@@ -420,7 +420,7 @@ describe('WorkersView', () => {
       expect(taintPills(card(wrapper)).sort()).toEqual(refreshed)
     })
 
-    it.skip('uses only the worker event topic and refreshes silently 300ms after the last frame', async () => {
+    it('uses only the worker event topic and refreshes silently 300ms after the last frame', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { wrapper, list, sockets } = sandbox()
       await flushPromises()
@@ -440,7 +440,7 @@ describe('WorkersView', () => {
       await flushPromises()
     })
 
-    it.skip('auth changes reconnect, refetch, clear pending timers and reject stale worker data', async () => {
+    it('auth changes reconnect, refetch, clear pending timers and reject stale worker data', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { wrapper, list, sockets } = sandbox()
       await flushPromises()
@@ -465,7 +465,154 @@ describe('WorkersView', () => {
       expect(taintPills(card(wrapper))).toEqual(['pool:current'])
     })
 
-    it.skip('clears workers, namespace leases and drain data after current 401 and 502 list failures', async () => {
+    it('clears prior-token leases, drains and aggregates while the scoped worker request is pending', async () => {
+      const teamALease = {
+        owner_namespace: 'team-a',
+        lease_key: 'team-a-lease',
+        milli_cpu: 500,
+        memory_bytes: gib,
+        device_ids: ['gpu-a'],
+      }
+      const teamADrain = {
+        ...drain,
+        owner_namespace: 'team-a',
+        lease_key: 'team-a-drain',
+        target_process_id: worker.process_id,
+      }
+      const wildcard = {
+        workers: [{
+          ...worker,
+          active_slots: 3,
+          active_leases: [teamALease],
+          reserved_for_drain: teamADrain,
+        }],
+        pending_queue_depth: 5,
+        pending_claims: [ownClaim, { ...ownClaim, owner_namespace: 'team-a', lease_key: 'team-a-claim' }],
+        active_drain: teamADrain,
+      } satisfies WorkersResponse
+      const { wrapper, list } = sandbox(wildcard)
+      await flushPromises()
+      expect(card(wrapper).get('[data-testid="worker-lease"]').text()).toContain('team-a-lease')
+      expect(wrapper.get('[data-testid="workers-active-drain"]').text()).toContain('team-a-drain')
+      expect(wrapper.get('[data-testid="workers-queue-depth"]').text()).toMatch(/(?<![0-9.])5(?![0-9.])/)
+
+      const scoped = deferred()
+      list.mockReturnValueOnce(scoped.promise)
+      await wrapper.setProps({ authVersion: 1 })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('team-a')
+      expect(wrapper.find('[data-testid="worker-card"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="worker-lease"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="workers-active-drain"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="workers-queue-depth"]').text()).toMatch(/(?<![0-9.])0(?![0-9.])/)
+
+      scoped.resolve(Response.json({
+        workers: [{ ...worker, active_slots: 2, active_leases: [ownLease], reserved_for_drain: drain }],
+        pending_queue_depth: 3,
+        pending_claims: [ownClaim],
+        active_drain: { ...drain, target_process_id: worker.process_id },
+      } satisfies WorkersResponse))
+      await flushPromises()
+      expect(card(wrapper).get('[data-testid="worker-lease"]').text()).toContain(ownLease.lease_key)
+      expect(wrapper.get('[data-testid="workers-active-drain"]').text()).toContain(drain.lease_key)
+      expect(wrapper.text()).not.toContain('team-a')
+      expect(wrapper.get('[data-testid="workers-queue-depth"]').text()).toMatch(/(?<![0-9.])3(?![0-9.])/)
+      expect(wrapper.get('[data-testid="workers-queue-redaction"]').text()).toMatch(/2 queued items/)
+      expect(card(wrapper).get('[data-testid="worker-slots-redaction"]').text()).toMatch(/1 active slots/)
+      expect(wrapper.get('[data-testid="workers-summary"]').text()).toContain('1 node')
+      expect(wrapper.get('[data-testid="workers-count-healthy"]').text()).toBe('1')
+    })
+
+    it('fences a pre-switch taint success and preserves a newer request lock for the same worker', async () => {
+      const { wrapper, list, mutate } = sandbox()
+      await flushPromises()
+      const priorWrite = deferred()
+      mutate.mockReturnValueOnce(priorWrite.promise)
+      const first = await openEditor(wrapper)
+      await first.input.setValue('pool:a')
+      await first.action('add').trigger('click')
+      expect(mutate).toHaveBeenCalledTimes(1)
+
+      list.mockReturnValueOnce(Response.json(inventory({ ...worker, taints: ['pool:b'] })))
+      await wrapper.setProps({ authVersion: 1 })
+      await flushPromises()
+      expect(taintPills(card(wrapper))).toEqual(['pool:b'])
+      expect(list).toHaveBeenCalledTimes(2)
+
+      const currentWrite = deferred()
+      mutate.mockReturnValueOnce(currentWrite.promise)
+      const second = await openEditor(wrapper)
+      await second.input.setValue('pool:new')
+      await second.action('add').trigger('click')
+      expect(mutate).toHaveBeenCalledTimes(2)
+
+      priorWrite.resolve(taintsReply(worker.process_id, ['pool:stale']))
+      await flushPromises()
+      expect(taintPills(card(wrapper))).toEqual(['pool:b'])
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      expect(list).toHaveBeenCalledTimes(2)
+      const duplicate = card(wrapper).get('[data-testid="worker-taint-add"]')
+      expect(duplicate.attributes('disabled')).toBeDefined()
+      await duplicate.trigger('click')
+      await flushPromises()
+      expect(mutate).toHaveBeenCalledTimes(2)
+
+      const finalTaints = ['pool:new', 'pool:b']
+      const followUp = deferred()
+      list.mockReturnValueOnce(followUp.promise)
+      currentWrite.resolve(taintsReply(worker.process_id, finalTaints))
+      await flushPromises()
+      expect(taintPills(card(wrapper)).sort()).toEqual([...finalTaints].sort())
+      expect(list).toHaveBeenCalledTimes(3)
+      followUp.resolve(Response.json(inventory({ ...worker, taints: finalTaints })))
+      await flushPromises()
+    })
+
+    it('drops a pre-switch taint 403 without changing current taints, errors or list requests', async () => {
+      const { wrapper, list, mutate } = sandbox()
+      await flushPromises()
+      const priorWrite = deferred()
+      mutate.mockReturnValueOnce(priorWrite.promise)
+      const first = await openEditor(wrapper)
+      await first.input.setValue('pool:a')
+      await first.action('add').trigger('click')
+
+      list.mockReturnValueOnce(Response.json(inventory({ ...worker, taints: ['pool:b'] })))
+      await wrapper.setProps({ authVersion: 1 })
+      await flushPromises()
+      expect(taintPills(card(wrapper))).toEqual(['pool:b'])
+      expect(list).toHaveBeenCalledTimes(2)
+
+      priorWrite.resolve(Response.json({ code: 'FORBIDDEN_ROLE', message: 'Only admin' }, { status: 403 }))
+      await flushPromises()
+      expect(taintPills(card(wrapper))).toEqual(['pool:b'])
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      expect(list).toHaveBeenCalledTimes(2)
+    })
+
+    it('treats constructor as a literal process ID with a closed editor and empty Clear draft', async () => {
+      const processId = 'constructor'
+      const constructorWorker = { ...worker, process_id: processId, app_id: 'worker-pool', taints: ['pool:old'] }
+      const { wrapper, list, mutate } = sandbox(inventory(constructorWorker))
+      await flushPromises()
+      expect(card(wrapper, processId).get('[data-testid="worker-process-id"]').text()).toBe(processId)
+      expect(wrapper.find('[data-testid="worker-taint-input"]').exists()).toBe(false)
+
+      const cleared = { ...constructorWorker, taints: null }
+      list.mockReturnValueOnce(Response.json(inventory(cleared)))
+      mutate.mockImplementationOnce(() => Response.json({ process_id: processId, taints: null, updated: true }))
+      const editor = await openEditor(wrapper, processId)
+      await editor.input.setValue('')
+      await editor.action('set').trigger('click')
+      await flushPromises()
+      expect(mutate).toHaveBeenCalledTimes(1)
+      const [url, request] = mutate.mock.calls[0]
+      expect(url.pathname).toBe('/api/v1/workers/constructor/taints')
+      expect(request.method).toBe('PUT')
+      expect(JSON.parse(String(request.body))).toEqual({ mode: 'set', taints: [] })
+    })
+
+    it('clears workers, namespace leases and drain data after current 401 and 502 list failures', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { wrapper, list, sockets } = sandbox(scopedInventory)
       function expectSnapshot() {
@@ -503,7 +650,7 @@ describe('WorkersView', () => {
       expectCleared()
     })
 
-    it.skip('unmount closes the live socket and cancels the pending refresh', async () => {
+    it('unmount closes the live socket and cancels the pending refresh', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { list, sockets, unmount } = sandbox()
       await flushPromises()

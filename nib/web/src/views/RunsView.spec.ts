@@ -120,7 +120,7 @@ describe('Runs service option test fixture', () => {
 })
 
 describe('RunsView', () => {
-  it.skip('sends all four filters and offers exactly seven derived statuses plus an empty option', async () => {
+  it('sends all four filters and offers exactly seven derived statuses plus an empty option', async () => {
     const { wrapper, queries, runs } = sandbox()
     await flushPromises()
     const status = filter(wrapper, 'status')
@@ -140,7 +140,7 @@ describe('RunsView', () => {
     if (query.has('limit')) expect(Number(query.get('limit'))).toBeGreaterThan(0)
   })
 
-  it.skip('shows each status, identity fallback, namespace, timestamp and counts in the correct rows', async () => {
+  it('shows each status, identity fallback, namespace, timestamp and counts in the correct rows', async () => {
     const { wrapper, runs } = sandbox()
     await flushPromises()
     runs.mockImplementation(() => Response.json({ runs: statuses.map((status) => ({
@@ -168,7 +168,7 @@ describe('RunsView', () => {
     }
   })
 
-  it.skip('includes a registered service even when no loaded run uses it', async () => {
+  it('includes a registered service even when no loaded run uses it', async () => {
     const { wrapper, queries } = sandbox()
     await flushPromises()
     expect(serviceOptions(wrapper)).toContain('imagery')
@@ -177,7 +177,7 @@ describe('RunsView', () => {
     expect(queries().at(-1)?.get('service')).toBe('imagery')
   })
 
-  it.skip('keeps the run list usable when the catalog request fails', async () => {
+  it('keeps the run list usable when the catalog request fails', async () => {
     const { wrapper, catalog } = sandbox(503)
     await flushPromises()
     expect(catalog).toHaveBeenCalledTimes(1)
@@ -185,7 +185,7 @@ describe('RunsView', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it.skip('routes the row or its run link with exactly one encoding pass', async () => {
+  it('routes the row or its run link with exactly one encoding pass', async () => {
     const { wrapper } = sandbox()
     await flushPromises()
     const row = wrapper.get('[data-testid="run-row"]')
@@ -201,7 +201,7 @@ describe('RunsView', () => {
   // Probe 4: Failed scopes clear rows; stale replies cannot restore them.
   // Probe 5: Real router, REST JSON, and decoded WS messages.
   describe('Adversarial', () => {
-    it.skip('drops an older success that resolves after the current namespace', async () => {
+    it('drops an older success that resolves after the current namespace', async () => {
       const { wrapper, runs, queries } = sandbox()
       await flushPromises()
       const old = deferred()
@@ -219,7 +219,7 @@ describe('RunsView', () => {
       expect(wrapper.text()).not.toContain('Visible run')
     })
 
-    it.skip('ignores a late 502 after the current namespace rows render', async () => {
+    it('ignores a late 502 after the current namespace rows render', async () => {
       const { wrapper, runs, queries } = sandbox()
       await flushPromises()
       const old = deferred()
@@ -242,7 +242,7 @@ describe('RunsView', () => {
       expect(wrapper.findAll('button').some((item) => /retry/i.test(item.text()))).toBe(false)
     })
 
-    it.skip('clears stale rows after a 403 and another failure, and offers recovery', async () => {
+    it('clears stale rows after a 403 and another failure, and offers recovery', async () => {
       const { wrapper, runs, queries } = sandbox()
       await flushPromises()
       expect(wrapper.text()).toContain('Visible run')
@@ -264,7 +264,7 @@ describe('RunsView', () => {
       expect(wrapper.text()).toContain('Visible run')
     })
 
-    it.skip('shows initial loading before the empty state', async () => {
+    it('shows initial loading before the empty state', async () => {
       const next = deferred()
       const { wrapper } = sandbox(200, next.promise)
       expect(wrapper.get('[data-testid="runs-loading"]').isVisible()).toBe(true)
@@ -274,7 +274,7 @@ describe('RunsView', () => {
       expect(wrapper.find('[data-testid="runs-loading"]').exists()).toBe(false)
     })
 
-    it.skip('subscribes only to task events and waits 300ms after the last frame', async () => {
+    it('subscribes only to task events and waits 300ms after the last frame', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { wrapper, runs, sockets } = sandbox()
       await flushPromises()
@@ -296,7 +296,7 @@ describe('RunsView', () => {
       await flushPromises()
     })
 
-    it.skip('auth changes refetch both sources, retire old replies and cancel old stream work', async () => {
+    it('auth changes refetch both sources, retire old replies and cancel old stream work', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const old = deferred()
       const oldCatalog = deferred()
@@ -328,7 +328,90 @@ describe('RunsView', () => {
       expect(serviceOptions(wrapper)).not.toContain('tenant-old')
     })
 
-    it.skip('unmount cancels a pending stream refresh and closes the socket', async () => {
+    it('clears prior-token rows and service suggestions while replacement auth replies are pending', async () => {
+      const priorList = deferred()
+      const priorCatalog = deferred()
+      const { wrapper, runs, catalog } = sandbox(200, priorList.promise, priorCatalog.promise)
+      priorList.resolve(Response.json({ runs: [visible] }))
+      priorCatalog.resolve(catalogReply('tenant-a'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Visible run')
+      expect(serviceOptions(wrapper)).toContain('tenant-a')
+
+      const nextList = deferred()
+      const nextCatalog = deferred()
+      runs.mockReturnValueOnce(nextList.promise)
+      catalog.mockReturnValueOnce(nextCatalog.promise)
+      await wrapper.setProps({ authVersion: 1 })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="run-row"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Visible run')
+      expect(serviceOptions(wrapper)).toEqual([])
+
+      nextList.resolve(Response.json({
+        runs: [{
+          ...visible,
+          run_id: 'run-tenant-b',
+          display_name: 'Tenant B run',
+          namespace: 'tenant-b',
+          service: 'tenant-b',
+        }],
+      }))
+      nextCatalog.resolve(catalogReply('tenant-b'))
+      await flushPromises()
+      expect(wrapper.text()).toContain('Tenant B run')
+      expect(wrapper.text()).not.toContain('Visible run')
+      expect(serviceOptions(wrapper)).toContain('tenant-b')
+      expect(serviceOptions(wrapper)).not.toContain('tenant-a')
+    })
+
+    it('keeps a pending catalog suggestion after a run-only refresh and drops prior-token catalog replies', async () => {
+      const catalogDeferred = deferred()
+      const { wrapper, runs, catalog } = sandbox(200, undefined, catalogDeferred.promise)
+      await flushPromises()
+      expect(catalog).toHaveBeenCalledTimes(1)
+      await filter(wrapper, 'status').setValue('RUNNING')
+      await flushPromises()
+      expect(runs).toHaveBeenCalledTimes(2)
+      catalogDeferred.resolve(catalogReply('catalog-only'))
+      await flushPromises()
+      expect(serviceOptions(wrapper)).toContain('catalog-only')
+
+      const priorCatalog = deferred()
+      const second = sandbox(200, undefined, priorCatalog.promise)
+      await flushPromises()
+      second.catalog.mockImplementationOnce(() => catalogReply('tenant-new'))
+      await second.wrapper.setProps({ authVersion: 1 })
+      await flushPromises()
+      expect(serviceOptions(second.wrapper)).toContain('tenant-new')
+      priorCatalog.resolve(catalogReply('tenant-old'))
+      await flushPromises()
+      expect(serviceOptions(second.wrapper)).toContain('tenant-new')
+      expect(serviceOptions(second.wrapper)).not.toContain('tenant-old')
+    })
+
+    it('labels an unambiguous catalog service with its display name while filtering by the service ID', async () => {
+      const catalogDeferred = deferred()
+      const { wrapper, queries } = sandbox(200, undefined, catalogDeferred.promise)
+      await flushPromises()
+      catalogDeferred.resolve(Response.json({
+        schemas: [{
+          service: 'catalog-team',
+          executor: 'renderer',
+          display_name: 'Canvas Rendering',
+          task_kinds: [],
+        }],
+      }))
+      await flushPromises()
+      const option = wrapper.get<HTMLOptionElement>('datalist#runs-service-options option[value="catalog-team"]')
+      expect(option.element.label).toBe('Canvas Rendering')
+      expect(option.text()).toContain('Canvas Rendering')
+      await filter(wrapper, 'service').setValue('catalog-team')
+      await flushPromises()
+      expect(queries().at(-1)?.get('service')).toBe('catalog-team')
+    })
+
+    it('unmount cancels a pending stream refresh and closes the socket', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const { runs, sockets, unmount } = sandbox()
       await flushPromises()
