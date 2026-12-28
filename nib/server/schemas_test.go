@@ -29,9 +29,6 @@ const (
 	schemaHTTPAdmin   = "schema-cluster-admin-fixture"
 )
 
-// PENDING_IMPL: the guard keeps pending assertions reachable for static analysis.
-var schemaHTTPImplementationPending = true
-
 type schemaHTTPStoreSpy struct {
 	SchemaStore
 	puts, gets, lists, closes testutil.Counter
@@ -169,10 +166,6 @@ func testSchemaHTTPWriteAuthorization(t *testing.T) {
 			}
 			// Invalid JSON verifies authorization precedes decoding.
 			rec := schemaHTTPRequest(t, srv, http.MethodPut, tc.path, tc.token, "{")
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: authorize before decoding or consulting the schema store.
-				t.Skip("pending implementation in next worker")
-			}
 			requireSchemaHTTPError(t, rec, tc.status, tc.code)
 			require.Zero(t, store.puts.Load())
 			require.Zero(t, store.gets.Load())
@@ -194,10 +187,6 @@ func testSchemaHTTPWriteThenRead(t *testing.T) {
 			schema.UpdatedAt = schemaHTTPClock().Add(time.Hour)
 			put := schemaHTTPRequest(t, srv, http.MethodPut, tc.path, tc.token, schemaHTTPBody(t, schema))
 			get := schemaHTTPRequest(t, srv, http.MethodGet, schemaCatalogPath, schemaHTTPReader, "")
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: fill the path keys and return the saved schema on both endpoints.
-				t.Skip("pending implementation in next worker")
-			}
 			want := schema
 			want.Service, want.Executor, want.UpdatedAt = tc.service, "runner", schemaHTTPClock()
 			require.Equal(t, http.StatusOK, put.Code, "%s", put.Body.String())
@@ -226,11 +215,6 @@ func testSchemaHTTPDefaultMemoryStore(t *testing.T) {
 	empty := schemaHTTPRequest(t, srv, http.MethodGet, schemaCatalogPath, schemaHTTPWriter, "")
 	put := schemaHTTPRequest(t, srv, http.MethodPut, schemaHomePath, schemaHTTPWriter, schemaHTTPBody(t, schema))
 	get := schemaHTTPRequest(t, srv, http.MethodGet, schemaCatalogPath, schemaHTTPWriter, "")
-	if schemaHTTPImplementationPending {
-		// PENDING_IMPL: construct the default memory store with Config.Clock.
-		t.Skip("pending implementation in next worker")
-	}
-
 	store := srv.Schemas()
 	require.IsType(t, (*MemorySchemaStore)(nil), store)
 	require.NotNil(t, store)
@@ -260,10 +244,6 @@ func testSchemaHTTPPathParameters(t *testing.T) {
 			store := &schemaHTTPPathStoreSpy{SchemaStore: NewMemorySchemaStore(SchemaStoreConfig{})}
 			srv := newSchemaHTTPServer(t, store)
 			rec := schemaHTTPRequest(t, srv, http.MethodPut, tc.path, tc.token, body)
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: trim both keys and reject blanks before calling Put.
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.blank {
 				requireSchemaHTTPError(t, rec, http.StatusBadRequest, "INVALID_SCHEMA")
 				require.Empty(t, store.writes)
@@ -290,10 +270,6 @@ func testSchemaHTTPWriteValidation(t *testing.T) {
 			store := newSchemaHTTPStore(t)
 			srv := newSchemaHTTPServer(t, store)
 			rec := schemaHTTPRequest(t, srv, http.MethodPut, tc.path, schemaHTTPWriter, tc.body)
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: reject invalid input before attempting any write.
-				t.Skip("pending implementation in next worker")
-			}
 			requireSchemaHTTPError(t, rec, http.StatusBadRequest, tc.code)
 			require.Zero(t, store.puts.Load())
 		})
@@ -317,10 +293,6 @@ func testSchemaHTTPBodyLimit(t *testing.T) {
 			body := valid + strings.Repeat(" ", tc.size-len(valid))
 			require.Len(t, body, tc.size)
 			rec := schemaHTTPRequest(t, srv, http.MethodPut, schemaHomePath, schemaHTTPWriter, body)
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: enforce the 2 MiB limit through the final EOF check.
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.status == http.StatusOK {
 				require.Equal(t, tc.status, rec.Code, "%s", rec.Body.String())
 			} else {
@@ -354,10 +326,6 @@ func testSchemaHTTPStoreErrors(t *testing.T) {
 			store.putErr, store.listErr = tc.storeErr, tc.storeErr
 			body := schemaHTTPBody(t, schemaFixture("team", "runner"))
 			rec := schemaHTTPRequest(t, srv, tc.method, tc.path, schemaHTTPWriter, body)
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: map store failures without publishing a schema.
-				t.Skip("pending implementation in next worker")
-			}
 			requireSchemaHTTPError(t, rec, tc.status, tc.code)
 			var puts, lists int64
 			if tc.storeErr != nil && tc.method == http.MethodPut {
@@ -404,10 +372,6 @@ func testSchemaHTTPCatalogVisibility(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := store.lists.Load()
 			rec := schemaHTTPRequest(t, srv, http.MethodGet, schemaCatalogPath+tc.query, tc.token, "")
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: apply principal visibility and both filters to the wire response.
-				t.Skip("pending implementation in next worker")
-			}
 			require.ElementsMatch(t, tc.want, requireSchemaHTTPCatalog(t, rec))
 			require.Equal(t, before+1, store.lists.Load())
 		})
@@ -428,10 +392,6 @@ func testSchemaHTTPCatalogDenials(t *testing.T) {
 			store.listErr = errors.New("catalog must reject this request before listing")
 			srv := newSchemaHTTPServer(t, store)
 			rec := schemaHTTPRequest(t, srv, http.MethodGet, schemaCatalogPath+tc.query, tc.token, "")
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: reject invalid or unauthorized queries before listing.
-				t.Skip("pending implementation in next worker")
-			}
 			requireSchemaHTTPError(t, rec, tc.status, tc.code)
 			require.Zero(t, store.lists.Load())
 			require.Zero(t, store.gets.Load())
@@ -463,10 +423,6 @@ func testSchemaHTTPShutdown(t *testing.T) {
 			firstStopErr := srv.Stop(t.Context())
 			fullCloseCount := store.closes.Load()
 			secondStopErr := srv.Stop(t.Context())
-			if schemaHTTPImplementationPending {
-				// PENDING_IMPL: full Stop owns exactly one close even if never started.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Same(t, store, srv.Schemas())
 			require.Zero(t, publicCloseCount)
 			require.NoError(t, listErr)

@@ -11,9 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// PENDING_IMPL: the guard keeps pending assertions reachable for static analysis.
-var schemaSDKImplementationPending = true
-
 func TestSchemaSDKPutRejectsBlankFields(t *testing.T) {
 	for _, tc := range []struct{ name, service, executor string }{
 		{"missing service", "", "runner"},
@@ -24,10 +21,6 @@ func TestSchemaSDKPutRejectsBlankFields(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sdk, exchange := batchSDK(t, http.StatusOK, client.ExecutorSchema{})
 			got, err := sdk.PutSchema(t.Context(), client.ExecutorSchema{Service: tc.service, Executor: tc.executor})
-			if schemaSDKImplementationPending {
-				// PENDING_IMPL: reject the invalid parameter locally without any request.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, err)
 			field := "executor"
 			if tc.service == "" || tc.name == "blank service" {
@@ -48,10 +41,6 @@ func TestSchemaSDKPutWire(t *testing.T) {
 	want.UpdatedAt = time.Date(2026, 9, 2, 3, 4, 5, 0, time.UTC)
 	sdk, exchange := batchSDK(t, http.StatusOK, want)
 	got, err := sdk.PutSchema(t.Context(), input)
-	if schemaSDKImplementationPending {
-		// PENDING_IMPL: escape both path segments and return the server-owned schema.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.Equal(t, &want, got)
 	req := requireRunsSDKRequest(t, exchange, http.MethodPut, escaped)
@@ -81,10 +70,6 @@ func TestSchemaSDKGetCatalogWire(t *testing.T) {
 			}
 			sdk, exchange := batchSDK(t, http.StatusOK, want)
 			got, err := sdk.GetCatalog(t.Context(), tc.service, tc.executor)
-			if schemaSDKImplementationPending {
-				// PENDING_IMPL: encode trimmed query values and decode the catalog array.
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			require.Equal(t, &want, got)
 			req := requireRunsSDKRequest(t, exchange, http.MethodGet, "/api/v1/catalog")
@@ -102,10 +87,6 @@ func TestSchemaSDKGetCatalogAPIError(t *testing.T) {
 		"code": "FORBIDDEN_NAMESPACE", "message": "service is outside your namespaces",
 	})
 	got, err := sdk.GetCatalog(t.Context(), "foreign", "")
-	if schemaSDKImplementationPending {
-		// PENDING_IMPL: restore the HTTP status and structured API error from the wire.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Nil(t, got)
 	var apiErr *client.APIError
 	require.ErrorAs(t, err, &apiErr)

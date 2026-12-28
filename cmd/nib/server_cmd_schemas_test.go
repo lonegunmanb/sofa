@@ -24,18 +24,11 @@ const (
 	schemaBundleStateKey = "nib:schemas:v1"
 )
 
-// PENDING_IMPL: the guard keeps pending assertions reachable for static analysis.
-var schemaCLIImplementationPending = true
-
 func TestServerSchemaStoreFlags(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		flags := newServerCommand().Flags()
 		backend, backendErr := flags.GetString(schemaBackendFlag)
 		capacity, capacityErr := flags.GetInt(schemaCapacityFlag)
-		if schemaCLIImplementationPending {
-			// PENDING_IMPL: Cobra exposes file storage and capacity 256 by default.
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, backendErr)
 		require.NoError(t, capacityErr)
 		require.Equal(t, "file", backend)
@@ -47,10 +40,6 @@ func TestServerSchemaStoreFlags(t *testing.T) {
 	} {
 		t.Run(tc.flag+"="+tc.value, func(t *testing.T) {
 			err, statErr := runSchemaFlagCase(t, "--"+tc.flag+"="+tc.value)
-			if schemaCLIImplementationPending {
-				// PENDING_IMPL: invalid parsed configuration fails before initialization.
-				t.Skip("pending implementation in next worker")
-			}
 			require.ErrorContains(t, err, tc.flag)
 			require.NotContains(t, err.Error(), "unknown flag")
 			require.ErrorIs(t, statErr, os.ErrNotExist)
@@ -59,10 +48,6 @@ func TestServerSchemaStoreFlags(t *testing.T) {
 	for _, backend := range []string{" FiLe ", " DaPr "} {
 		t.Run(backend, func(t *testing.T) {
 			err, statErr := runSchemaFlagCase(t, "--"+schemaBackendFlag+"="+backend, "--"+schemaCapacityFlag+"=1")
-			if schemaCLIImplementationPending {
-				// PENDING_IMPL: normalized backend and positive capacity reach the downstream sentinel.
-				t.Skip("pending implementation in next worker")
-			}
 			require.ErrorContains(t, err, "initialize BlobStore")
 			require.NoError(t, statErr)
 		})
@@ -104,10 +89,6 @@ func TestServerSchemaStoreBundleZeroValue(t *testing.T) {
 	dapr := &journalBundleDaprClient{}
 	srv, _, _, err := newServerBundle(cfg, base, func() daprclient.Client { return dapr }, nil, nil)
 	cleanupSchemaBundle(t, srv)
-	if schemaCLIImplementationPending {
-		// PENDING_IMPL: an unset backend, capacity and state dir use the default memory store.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	store := srv.Schemas()
@@ -132,10 +113,6 @@ func TestServerSchemaStoreBundleFile(t *testing.T) {
 	provider := func() daprclient.Client { return dapr }
 	srv, _, _, err := newServerBundle(cfg, base, provider, nil, nil)
 	cleanupSchemaBundle(t, srv)
-	if schemaCLIImplementationPending {
-		// PENDING_IMPL: the configured file backend enforces capacity and survives reopening.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	store := srv.Schemas()
@@ -202,10 +179,6 @@ func TestServerSchemaStoreBundleDapr(t *testing.T) {
 	dapr := &schemaBundleDaprClient{}
 	srv, _, _, err := newServerBundle(cfg, base, func() daprclient.Client { return dapr }, nil, nil)
 	cleanupSchemaBundle(t, srv)
-	if schemaCLIImplementationPending {
-		// PENDING_IMPL: the schema store is wired to the provider and uses the schema state key.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	store := srv.Schemas()
@@ -248,10 +221,6 @@ func TestServerSchemaStoreBundleFailure(t *testing.T) {
 			tc.invalidate(t, &cfg, snapshot)
 			srv, dispatcher, pins, err := newServerBundle(cfg, base, provider, nil, nil)
 			cleanupSchemaBundle(t, srv)
-			if schemaCLIImplementationPending {
-				// PENDING_IMPL: release storage already opened before a later startup failure.
-				t.Skip("pending implementation in next worker")
-			}
 			require.ErrorContains(t, err, tc.wantErr)
 			require.Nil(t, srv)
 			require.Nil(t, dispatcher)
