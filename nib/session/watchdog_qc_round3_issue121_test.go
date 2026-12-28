@@ -416,7 +416,7 @@ func testIssue121QC014CloseRejectsLateOpen(t *testing.T) {
 		t.Skip("host plugin Unix socket lifecycle applies to Unix hosts")
 	}
 	pluginBin := buildIssue121LoopbackPlugin(t)
-	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir()) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	opener, err := runtime.NewHostSubprocessOpener(
 		pluginBin,
 		t.TempDir(),

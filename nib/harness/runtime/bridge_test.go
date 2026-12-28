@@ -466,7 +466,7 @@ func TestContainerRunnerLinuxUDSAndWindowsTCPConfig(t *testing.T) {
 		"podman",
 	)
 	linuxCmd := exec.Command("ignored")
-	linuxCmd.Env = []string{
+	linuxCmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"NIB_HARNESS_PLUGIN=nib-harness-v2",
 		"PLUGIN_UNIX_SOCKET_DIR=" + tmpDir,
 		"PLUGIN_CLIENT_CERT=cert-pem",
@@ -659,7 +659,7 @@ func TestExecContainerOpenerLinuxUDS(t *testing.T) {
 	assert.NotNil(t, cfg.Logger)
 
 	cmd := exec.Command("ignored")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"PLUGIN_UNIX_SOCKET_DIR=" + socketDir,
 		"PLUGIN_CLIENT_CERT=cert-pem",
@@ -761,7 +761,7 @@ func TestExecContainerOpenerWindowsTCP(t *testing.T) {
 	assert.Equal(t, time.Minute, cfg.StartTimeout)
 
 	cmd := exec.Command("ignored")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"PLUGIN_UNIX_SOCKET_DIR=ignored",
 		"PLUGIN_MIN_PORT=1",
@@ -858,7 +858,7 @@ func TestExecContainerRunnerLinuxIsolatedKernelUsesTCP(t *testing.T) {
 	assert.True(t, cfg.AutoMTLS)
 
 	cmd := exec.Command("ignored")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"PLUGIN_UNIX_SOCKET_DIR=" + t.TempDir(),
 		"PLUGIN_CLIENT_CERT=cert-pem",

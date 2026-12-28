@@ -31,7 +31,7 @@ func TestHelperTokenKeepsSecretOutOfArgsAndEnv(t *testing.T) {
 	require.NoError(t, os.WriteFile(fakeGit, []byte(script), 0o700))
 	t.Setenv("CAPTURE_GIT_ARGS", argsFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("TMPDIR", tempRoot)
+	t.Setenv("TMPDIR", tempRoot) //nolint:tmgocheck // POSIX host-helper test redirects os.TempDir via TMPDIR
 
 	result, cleanup, err := New().Prepare(context.Background(), executor.HostHelperRequest{
 		Helper:      HelperName,
@@ -90,7 +90,7 @@ func TestHelperTokenApprovalIsolatesInheritedPersistentHelpers(t *testing.T) {
 	t.Setenv("GIT_CONFIG_KEY_0", "credential.helper")
 	t.Setenv("GIT_CONFIG_VALUE_0", "store --file="+paramStore)
 	t.Setenv("GIT_DIR", repoDir)
-	t.Setenv("TMPDIR", tempRoot)
+	t.Setenv("TMPDIR", tempRoot) //nolint:tmgocheck // POSIX host-helper test redirects os.TempDir via TMPDIR
 
 	result, cleanup, err := New().Prepare(context.Background(), executor.HostHelperRequest{
 		Helper:      HelperName,
@@ -131,7 +131,7 @@ func TestHelperTokenApprovalIsolatesInheritedPersistentHelpers(t *testing.T) {
 
 func TestHelperInlineSSHKeyStaysInMemoryInAgentSocket(t *testing.T) {
 	tempRoot := t.TempDir()
-	t.Setenv("TMPDIR", tempRoot)
+	t.Setenv("TMPDIR", tempRoot) //nolint:tmgocheck // POSIX host-helper test redirects os.TempDir via TMPDIR
 	privateKey, publicKey := testOpenSSHPrivateKey(t)
 
 	result, cleanup, err := New().Prepare(context.Background(), executor.HostHelperRequest{

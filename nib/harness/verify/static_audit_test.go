@@ -53,7 +53,7 @@ func startHelperProvider(detached bool) error {
 		return err
 	}
 	cmd := exec.Command(sleepPath, "30")
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")} //nolint:tmgocheck // detached helper only needs PATH; POSIX sleep process is used for audit fixture
 	if detached {
 		configureHelperDetached(cmd)
 	}
@@ -615,7 +615,7 @@ func TestRunStaticAudit_DeepTempDirSocketFallback(t *testing.T) {
 	if len(deep) <= 60 {
 		t.Fatalf("deep temp dir %q is not long enough (%d chars)", deep, len(deep))
 	}
-	t.Setenv("TMPDIR", deep)
+	t.Setenv("TMPDIR", deep) //nolint:tmgocheck // POSIX UDS path-length audit fixture redirects os.TempDir via TMPDIR
 	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	report, err := RunStaticAudit(runCtx, testPluginAuditOptions(t, "compliant"))

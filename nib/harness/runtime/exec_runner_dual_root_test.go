@@ -29,7 +29,7 @@ func TestExecRunnerContainerPluginDirDualRoot(t *testing.T) {
 	}
 	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
 	cmd := exec.Command("ignored")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"PLUGIN_UNIX_SOCKET_DIR=/host/plugin-dir",
 		"PLUGIN_PROTOCOL_VERSIONS=1",
@@ -82,7 +82,7 @@ func TestExecRunnerContainerPluginDirDefaultsToCanonical(t *testing.T) {
 	}
 	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
 	cmd := exec.Command("ignored")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // stubbed command inspects scrubbed child env without launching an OS process
 		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
 		"PLUGIN_PROTOCOL_VERSIONS=1",
 	}

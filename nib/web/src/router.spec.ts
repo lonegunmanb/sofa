@@ -8,7 +8,7 @@ beforeEach(() => {
 })
 
 describe('History router', () => {
-  it.skip.each<[string, string, Route]>([
+  it.each<[string, string, Route]>([
     ['/', '', { name: 'runs' }],
     ['/runs', '', { name: 'runs' }],
     ['/runs/r%2F%E9%9B%AA%2520', '?task=t%2F%2520%2B', { name: 'run-detail', runId: 'r/雪%20', taskId: 't/%20+' }],
@@ -23,7 +23,7 @@ describe('History router', () => {
     expect(parsePath(path, search)).toEqual(route)
   })
 
-  it.skip('builds an encoded path for each route', () => {
+  it('builds an encoded path for each route', () => {
     expect(buildPath({ name: 'runs' })).toBe('/runs')
     expect(buildPath({ name: 'workers' })).toBe('/workers')
     expect(buildPath({ name: 'run-detail', runId: 'r/雪%20' })).toBe('/runs/r%2F%E9%9B%AA%2520')
@@ -35,7 +35,7 @@ describe('History router', () => {
     expect(Object.fromEntries(catalog.searchParams)).toEqual({ service: 'svc&one', executor: 'e=雪' })
   })
 
-  it.skip('replaces query values in the same history entry and refreshes currentRoute', () => {
+  it('replaces query values in the same history entry and refreshes currentRoute', () => {
     navigate({ name: 'run-detail', runId: 'r/1', taskId: 'before' })
     const entryCount = history.length
     replaceQuery({ task: 't/%20+' })
@@ -48,7 +48,7 @@ describe('History router', () => {
     expect(history.length).toBe(entryCount)
   })
 
-  it.skip('shares route state across reloads and observes popstate without duplicate listeners', async () => {
+  it('shares route state across reloads and observes popstate without duplicate listeners', async () => {
     const add = vi.spyOn(window, 'addEventListener')
     vi.resetModules()
     const reloaded = await import('./router')

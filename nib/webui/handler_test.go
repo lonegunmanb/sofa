@@ -62,8 +62,6 @@ func TestHandlerUnbuiltFallback(t *testing.T) {
 			t.Parallel()
 			rec := webRequest(NewHandlerFromFS(dist), http.MethodGet, "/runs/r1", nil)
 			t.Logf("fixture status: %d", rec.Code)
-			// PENDING_IMPL: the unbuilt shell is HTML with no-cache and security headers.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Contains(t, rec.Header().Get("Content-Type"), "text/html")
 			require.Contains(t, rec.Body.String(), "Not Built")
@@ -95,8 +93,6 @@ func TestHandlerBuiltResponses(t *testing.T) {
 			require.Equal(t, indexHTML, string(dist["index.html"].Data))
 			rec := webRequest(NewHandlerFromFS(dist), http.MethodGet, tc.path, nil)
 			t.Logf("fixture status: %d", rec.Code)
-			// PENDING_IMPL: static bytes and history HTML carry the correct headers.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, tc.body, rec.Body.String())
 			require.Equal(t, tc.cache, rec.Header().Get("Cache-Control"))
@@ -125,8 +121,6 @@ func TestHandlerAdversarialPaths(t *testing.T) {
 					require.Equal(t, path, req.URL.Path)
 					rec := httptest.NewRecorder()
 					handler.ServeHTTP(rec, req)
-					// PENDING_IMPL: rejected requests never fall back to the SPA.
-					t.Skip("pending implementation in next worker")
 					require.Equal(t, http.StatusNotFound, rec.Code)
 					require.NotContains(t, rec.Body.String(), indexHTML)
 					require.NotContains(t, rec.Body.String(), "Not Built")
@@ -147,8 +141,6 @@ func TestHandlerMethods(t *testing.T) {
 			post := webRequest(h, http.MethodPost, "/runs/r1", nil)
 			options := webRequest(h, http.MethodOptions, "/runs/r1", nil)
 			t.Logf("fixture statuses: HEAD=%d POST=%d OPTIONS=%d", head.Code, post.Code, options.Code)
-			// PENDING_IMPL: HEAD is bodyless; non-GET/HEAD methods are rejected.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusOK, head.Code)
 			require.Empty(t, head.Body.String())
 			require.Equal(t, http.StatusMethodNotAllowed, post.Code)
@@ -176,8 +168,6 @@ func TestHandlerGzipAndConditionalRequests(t *testing.T) {
 		"Accept-Encoding": "gzip;q=0", "If-None-Match": gzipTag,
 	})
 	t.Logf("fixture conditional statuses: gzip=%d plain=%d different representation=%d", cachedGzip.Code, cachedPlain.Code, otherRepresentation.Code)
-	// PENDING_IMPL: encoding is negotiated, and validators are representation-specific.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusOK, compressed.Code)
 	require.Equal(t, "gzip", compressed.Header().Get("Content-Encoding"))
 	reader, err := gzip.NewReader(compressed.Body)
@@ -201,4 +191,86 @@ func TestHandlerGzipAndConditionalRequests(t *testing.T) {
 	}
 	require.Equal(t, http.StatusOK, otherRepresentation.Code)
 	require.Equal(t, appJS, otherRepresentation.Body.String())
+}
+
+func TestHandlerRunDetailRouteWithAssetSuffix(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		dist fs.FS
+		body string
+	}{
+		"built":   {dist: builtDist(), body: indexHTML},
+		"unbuilt": {dist: nil, body: "Not Built"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := NewHandlerFromFS(tc.dist)
+			rec := webRequest(h, http.MethodGet, "/runs/build.js?task=t1", nil)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Contains(t, rec.Body.String(), tc.body)
+			require.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+			requireWebSecurityHeaders(t, rec.Header(), true)
+			for _, path := range []string{"/missing.js", "/assets/missing.js"} {
+				missing := webRequest(h, http.MethodGet, path, nil)
+				require.Equal(t, http.StatusNotFound, missing.Code, path)
+			}
+		})
+	}
+}
+
+func TestHandlerGzipRepeatedAcceptEncodingFields(t *testing.T) {
+	t.Parallel()
+	h := NewHandlerFromFS(nil)
+	excluded := httptest.NewRequest(http.MethodGet, "/", nil)
+	excluded.Header.Add("Accept-Encoding", "*;q=0.5")
+	excluded.Header.Add("Accept-Encoding", "gzip;q=0")
+	excludedRec := httptest.NewRecorder()
+	h.ServeHTTP(excludedRec, excluded)
+	require.Equal(t, http.StatusOK, excludedRec.Code)
+	require.Empty(t, excludedRec.Header().Get("Content-Encoding"))
+	require.Contains(t, strings.Join(excludedRec.Header().Values("Vary"), ","), "Accept-Encoding")
+
+	accepted := httptest.NewRequest(http.MethodGet, "/", nil)
+	accepted.Header.Add("Accept-Encoding", "br")
+	accepted.Header.Add("Accept-Encoding", "gzip")
+	acceptedRec := httptest.NewRecorder()
+	h.ServeHTTP(acceptedRec, accepted)
+	require.Equal(t, http.StatusOK, acceptedRec.Code)
+	require.Equal(t, "gzip", acceptedRec.Header().Get("Content-Encoding"))
+	require.Contains(t, strings.Join(acceptedRec.Header().Values("Vary"), ","), "Accept-Encoding")
+}
+
+func TestHandlerHTMLDetectedFromContentGetsCSP(t *testing.T) {
+	t.Parallel()
+	dist := fstest.MapFS{
+		"index.html": {Data: []byte(indexHTML)},
+		"help":       {Data: []byte("<!doctype html><title>fixture help</title>")},
+		"notes.txt":  {Data: []byte("plain text fixture")},
+	}
+	h := NewHandlerFromFS(dist)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := webRequest(h, method, "/help", nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+		requireWebSecurityHeaders(t, rec.Header(), true)
+		if method == http.MethodHead {
+			require.Empty(t, rec.Body.String())
+		} else {
+			require.Contains(t, rec.Body.String(), "fixture help")
+		}
+	}
+	plain := webRequest(h, http.MethodGet, "/notes.txt", nil)
+	require.Equal(t, http.StatusOK, plain.Code)
+	require.Contains(t, plain.Header().Get("Content-Type"), "text/plain")
+	require.Empty(t, plain.Header().Get("Content-Security-Policy"))
+	requireWebSecurityHeaders(t, plain.Header(), false)
+}
+
+func TestHandlerUnbuiltFallbackExplainsEmbeddedSync(t *testing.T) {
+	t.Parallel()
+	rec := webRequest(NewHandlerFromFS(nil), http.MethodGet, "/", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "go run ./nib/scripts/build-webui.go")
+	require.Contains(t, rec.Body.String(), "npm --prefix nib/web run build")
+	require.Contains(t, rec.Body.String(), "not copied into")
 }

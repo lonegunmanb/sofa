@@ -53,8 +53,8 @@ export interface DeviceInstance {
 }
 
 export interface NodeDeviceGroup {
-  vendor: string; type: string; model: string; attributes: Record<string, string>
-  instances: DeviceInstance[]
+  vendor: string; type: string; model: string; attributes: Record<string, string> | null
+  instances: DeviceInstance[] | null
 }
 
 export interface PlannedNode {

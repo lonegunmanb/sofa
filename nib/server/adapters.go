@@ -520,7 +520,7 @@ func (i DaprWorkerInvoker) InteractTask(
 		return nil, fmt.Errorf("nib server: encode worker interact_task request: %w", err)
 	}
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1.0/invoke/%s/method/interact_task", port, url.PathEscape(appID))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body)) //nolint:gosec // G704: loopback Dapr sidecar with url.PathEscape'd appID
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("nib server: build worker interact_task request: %w", err)
 	}
@@ -531,7 +531,7 @@ func (i DaprWorkerInvoker) InteractTask(
 	if token := i.resolveAPIToken(); token != "" {
 		httpReq.Header.Set("dapr-api-token", token)
 	}
-	resp, err := i.streamingHTTPClient().Do(httpReq) //nolint:gosec // G704: request targets the local Dapr sidecar over loopback only
+	resp, err := i.streamingHTTPClient().Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("nib server: invoke worker interact_task %s: %w", appID, err)
 	}

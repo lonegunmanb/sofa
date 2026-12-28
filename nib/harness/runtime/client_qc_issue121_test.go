@@ -27,7 +27,7 @@ func TestGRPCClientOpenerCrashRelaunchRemovesOwnedSocket_Issue121(t *testing.T) 
 	}
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	tmpDir := t.TempDir()
-	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TMPDIR", tmpDir) //nolint:tmgocheck // POSIX UDS socket watchdog test redirects os.TempDir via TMPDIR
 	opener, err := NewHostSubprocessOpener(pluginBin, t.TempDir(), os.Environ(), OpenerOptions{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = opener.Close() })

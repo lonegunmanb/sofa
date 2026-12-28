@@ -30,7 +30,7 @@ function fetchRequest(input: RequestInfo | URL, init?: RequestInit) {
 }
 
 describe('fetch SSE', () => {
-  it.skip('throws ApiError for a non-2xx response before consuming frames', async () => {
+  it('throws ApiError for a non-2xx response before consuming frames', async () => {
     const payload = { code: 'EVENT_JOURNAL_ERROR', message: 'journal unavailable' }
     mockFetch(Response.json(payload, { status: 503 }))
     const onEvent = vi.fn()
@@ -40,7 +40,7 @@ describe('fetch SSE', () => {
     expect(onEvent).not.toHaveBeenCalled()
   })
 
-  it.skip('notifies unauthorized listeners for a 401 on the streaming request', async () => {
+  it('notifies unauthorized listeners for a 401 on the streaming request', async () => {
     mockFetch(Response.json({ code: 'UNAUTHORIZED', message: 'missing token' }, { status: 401 }))
     const listener = vi.fn()
     const off = onUnauthorized(listener)
@@ -52,14 +52,14 @@ describe('fetch SSE', () => {
     }
   })
 
-  it.skip('rejects a successful response when there is no body', async () => {
+  it('rejects a successful response when there is no body', async () => {
     mockFetch(new Response(null, { status: 200, headers: sseHeaders }))
     const onEvent = vi.fn()
     await expect(streamEvents({}, { onEvent })).rejects.toBeInstanceOf(Error)
     expect(onEvent).not.toHaveBeenCalled()
   })
 
-  it.skip('sends auth and cursor headers and decodes Chinese split across chunks and CRLF', async () => {
+  it('sends auth and cursor headers and decodes Chinese split across chunks and CRLF', async () => {
     const prefix = `: keepalive\r\nevent: ${journal.type}\r\ndata: `
     const bytes = encoder.encode(`${prefix}${JSON.stringify(journal)}\r\n\r\n`)
     const split = encoder.encode(`${prefix}${JSON.stringify(journal).split('完')[0]}`).length
@@ -82,7 +82,7 @@ describe('fetch SSE', () => {
     expect(body.locked).toBe(false)
   })
 
-  it.skip('joins data lines with LF and strips exactly one optional space before decoding', async () => {
+  it('joins data lines with LF and strips exactly one optional space before decoding', async () => {
     const json = JSON.stringify(journal)
     const first = json.slice(0, json.indexOf(',') + 1)
     const rest = json.slice(first.length)
@@ -96,7 +96,7 @@ describe('fetch SSE', () => {
     expect(onEvent).toHaveBeenCalledExactlyOnceWith(journal)
   })
 
-  it.skip('dispatches gap, error, dynamic names and a nameless frame at EOF in order', async () => {
+  it('dispatches gap, error, dynamic names and a nameless frame at EOF in order', async () => {
     const gap = { earliest_cursor: 41, requested_after_cursor: 1 }
     const error = { code: 'EVENT_JOURNAL_ERROR', message: 'journal fixture error' }
     const drained = { ...journal, cursor: 42, event_id: 'e-42', type: 'worker.drained' }
@@ -120,7 +120,7 @@ describe('fetch SSE', () => {
     expect(seen.slice(3)).toEqual([drained, trailing])
   })
 
-  it.skip('rejects an error frame when no error callback is registered', async () => {
+  it('rejects an error frame when no error callback is registered', async () => {
     const body = streamOf(`event: error\ndata: {"code":"EVENT_JOURNAL_ERROR","message":"fixture failed"}\n\n`)
     mockFetch(new Response(body, { headers: sseHeaders }))
     const onEvent = vi.fn()
@@ -129,7 +129,7 @@ describe('fetch SSE', () => {
     expect(body.locked).toBe(false)
   })
 
-  it.skip('POSTs an interaction and delivers its synthetic terminal failure frame', async () => {
+  it('POSTs an interaction and delivers its synthetic terminal failure frame', async () => {
     const update = { interaction_id: 'i-1', event_type: 'delta', payload: { text: 'starting' } }
     const failed = { interaction_id: 'i-1', event_type: 'failed', terminal: true, error_code: 'WORKER_UNAVAILABLE' }
     const body = streamOf(`event: interact\ndata: ${JSON.stringify(update)}\n\n`,
@@ -151,7 +151,7 @@ describe('fetch SSE', () => {
     expect(onEvent.mock.calls).toEqual([[update], [failed]])
   })
 
-  it.skip('releases the reader if the consumer callback throws', async () => {
+  it('releases the reader if the consumer callback throws', async () => {
     const cancel = vi.fn()
     const body = new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(encoder.encode(`data: ${JSON.stringify(journal)}\n\n`)) },
@@ -164,7 +164,7 @@ describe('fetch SSE', () => {
     expect(body.locked).toBe(false)
   })
 
-  it.skip('forwards AbortSignal to fetch and releases an in-flight reader', async () => {
+  it('forwards AbortSignal to fetch and releases an in-flight reader', async () => {
     const abort = new AbortController()
     let controller!: ReadableStreamDefaultController<Uint8Array>
     const body = new ReadableStream<Uint8Array>({
@@ -194,6 +194,20 @@ describe('fetch SSE', () => {
     }
     const result = await settled
     if (result !== undefined) expect(result).toMatchObject({ name: 'AbortError' })
+    expect(body.locked).toBe(false)
+  })
+
+  it('stops dispatching buffered frames immediately when a callback aborts the stream', async () => {
+    const abort = new AbortController()
+    const second = { ...journal, cursor: 42, event_id: 'e-42' }
+    const body = streamOf(
+      `event: ${journal.type}\ndata: ${JSON.stringify(journal)}\n\n` +
+        `event: ${second.type}\ndata: ${JSON.stringify(second)}\n\n`,
+    )
+    mockFetch(new Response(body, { headers: sseHeaders }))
+    const onEvent = vi.fn(() => abort.abort())
+    await streamEvents({}, { onEvent }, { signal: abort.signal })
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith(journal)
     expect(body.locked).toBe(false)
   })
 })

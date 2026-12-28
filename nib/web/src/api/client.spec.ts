@@ -30,6 +30,22 @@ const workerListWithNulls: WorkersResponse = {
   }],
   pending_queue_depth: 0, pending_claims: [],
 }
+const workerListWithDeviceGroups: WorkersResponse = {
+  workers: [{
+    process_id: id, app_id: 'worker-app', status: 'HEALTHY', active_slots: 0, max_concurrency: 1,
+    total_milli_cpu: 1000, allocatable_milli_cpu: 1000,
+    total_memory_bytes: 1048576, allocatable_memory_bytes: 1048576, allow_host_sandbox: false,
+    supported_executors: ['shell'], taints: [], used_milli_cpu: 0, used_memory_bytes: 0, active_leases: [],
+    devices: [
+      { vendor: 'nvidia', type: 'gpu', model: 'empty', attributes: null, instances: null },
+      {
+        vendor: 'nvidia', type: 'gpu', model: 'h100', attributes: { memory: '80g' },
+        instances: [{ id: 'GPU-1', healthy: true }],
+      },
+    ],
+  }],
+  pending_queue_depth: 0, pending_claims: [],
+}
 const lastTaintRemoved: WorkerTaintsResponse = { process_id: id, taints: null, tainted: false, updated: true }
 const answer = { answer: { choice: 'continue' } }
 
@@ -55,6 +71,8 @@ const contracts: Contract[] = [
     query: { include_dead: 'true' }, response: { workers: [], pending_queue_depth: 1, pending_claims: [] } },
   { name: 'listWorkers preserves null executor and taint fields on a worker', call: () => api.listWorkers(),
     path: '/api/v1/workers', response: workerListWithNulls },
+  { name: 'listWorkers accepts null device group collections', call: () => api.listWorkers(),
+    path: '/api/v1/workers', response: workerListWithDeviceGroups },
   { name: 'updateWorkerTaints defaults to PUT', call: () => api.updateWorkerTaints(id, { taints: ['maintenance'] }),
     path: `/api/v1/workers/${encoded}/taints`, method: 'PUT', body: { taints: ['maintenance'] }, response: taints },
   { name: 'updateWorkerTaints can PATCH', call: () => api.updateWorkerTaints(id, { mode: 'add', add: ['maintenance'] }, 'PATCH'),
@@ -86,7 +104,7 @@ const contracts: Contract[] = [
 ]
 
 describe('REST client', () => {
-  it.skip.each(contracts)('sends the $name wire contract', async ({ call, path, method, query, body, response }) => {
+  it.each(contracts)('sends the $name wire contract', async ({ call, path, method, query, body, response }) => {
     const fetcher = mockFetch(Response.json(response))
     sessionStorage.setItem('nib_api_token', 'rest-fixture')
     await expect(call()).resolves.toEqual(response)
@@ -106,7 +124,7 @@ describe('REST client', () => {
     }
   })
 
-  it.skip('throws ApiError with HTTP status and decoded error payload', async () => {
+  it('throws ApiError with HTTP status and decoded error payload', async () => {
     const payload = { code: 'NOT_FOUND', message: 'missing run' }
     mockFetch(Response.json(payload, { status: 404 }))
     const listener = vi.fn()
@@ -121,7 +139,7 @@ describe('REST client', () => {
     }
   })
 
-  it.skip('notifies on each 401, including non-JSON bodies, and supports unsubscribe', async () => {
+  it('notifies on each 401, including non-JSON bodies, and supports unsubscribe', async () => {
     const first = { code: 'UNAUTHORIZED', message: 'sign in' }
     const fetcher = mockFetch(Response.json(first, { status: 401 }))
     fetcher.mockResolvedValueOnce(Response.json(first, { status: 401 }))
@@ -141,7 +159,21 @@ describe('REST client', () => {
     }
   })
 
-  it.skip('omits unset filters and never puts the token in the URL', async () => {
+  it('narrows nullable device group collections before use', () => {
+    const worker = workerListWithDeviceGroups.workers[0]
+    const devices = worker.devices ?? []
+    const projected = devices.map((group) => ({
+      model: group.model,
+      attributes: group.attributes === null ? {} : group.attributes,
+      instances: group.instances === null ? [] : group.instances,
+    }))
+    expect(projected).toEqual([
+      { model: 'empty', attributes: {}, instances: [] },
+      { model: 'h100', attributes: { memory: '80g' }, instances: [{ id: 'GPU-1', healthy: true }] },
+    ])
+  })
+
+  it('omits unset filters and never puts the token in the URL', async () => {
     api.setApiToken('first-fixture')
     const fetcher = mockFetch(Response.json({ runs: [] }))
     await api.listRuns({ service: undefined })
@@ -193,7 +225,7 @@ class SocketFixture extends EventTarget {
 }
 
 describe('WebSocket client', () => {
-  it.skip('encodes UTF-8 with the unpadded URL-safe alphabet and uses the bearer subprotocol', () => {
+  it('encodes UTF-8 with the unpadded URL-safe alphabet and uses the bearer subprotocol', () => {
     expect(base64UrlEncode('࠾࠿!')).toBe('4KC-4KC_IQ')
     expect(buildWSProtocols('')).toEqual(['nib.v1'])
     expect(buildWSProtocols('✓?')).toEqual(['nib.v1', 'nib.bearer.4pyTPw'])
@@ -204,7 +236,7 @@ describe('WebSocket client', () => {
     expect([...url.searchParams]).toEqual([['topics', 'topic.one,topic.two']])
   })
 
-  it.skip('reads the latest stored token on each reconnect and stops after close', async () => {
+  it('reads the latest stored token on each reconnect and stops after close', async () => {
     vi.useFakeTimers()
     SocketFixture.opened = []
     vi.stubGlobal('WebSocket', SocketFixture)
@@ -230,5 +262,30 @@ describe('WebSocket client', () => {
     }
     await vi.runOnlyPendingTimersAsync()
     expect(SocketFixture.opened).toHaveLength(2)
+  })
+
+  it('does not construct a replacement socket when closed from the connecting callback', async () => {
+    vi.useFakeTimers()
+    SocketFixture.opened = []
+    vi.stubGlobal('WebSocket', SocketFixture)
+    let connection: ReturnType<typeof connectEventStream> | undefined
+    connection = connectEventStream({
+      topics: ['task.events'],
+      onEvent: vi.fn(),
+      autoReconnect: true,
+      onStatusChange(status) {
+        if (status === 'connecting') connection?.close()
+      },
+    })
+    try {
+      expect(SocketFixture.opened).toHaveLength(1)
+      SocketFixture.opened[0].disconnect(1006)
+      expect(vi.getTimerCount()).toBe(1)
+      await vi.advanceTimersToNextTimerAsync()
+      expect(SocketFixture.opened).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      connection.close()
+    }
   })
 })

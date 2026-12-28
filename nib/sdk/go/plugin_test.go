@@ -79,7 +79,7 @@ func (p *testGRPCPlugin) GRPCClient(_ context.Context, _ *plugin.GRPCBroker, con
 func helperCommand(t *testing.T) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSDKHelperProcess$")
-	cmd.Env = []string{
+	cmd.Env = []string{ //nolint:tmgocheck // helper process inspects scrubbed SDK env; POSIX socket handshake
 		testHelperEnv + "=1",
 		"NIB_SDK_TEST_KEEP=stay",
 	}
@@ -242,7 +242,7 @@ func TestHarnessSDK_UnixSocketLongTMPDIRRegression(t *testing.T) {
 		t.Skip("Unix socket path limit regression is Linux/macOS specific")
 	}
 	longTmp := tempDirAtLength(t, 76)
-	t.Setenv("TMPDIR", longTmp)
+	t.Setenv("TMPDIR", longTmp) //nolint:tmgocheck // POSIX Unix socket path-limit regression redirects os.TempDir via TMPDIR
 	t.Setenv("PLUGIN_UNIX_SOCKET_DIR", "")
 	client, rpcClient, harness := newHarnessClient(t, clientOptions{})
 	addr := requireNegotiatedUnixAddr(t, client, longTmp)

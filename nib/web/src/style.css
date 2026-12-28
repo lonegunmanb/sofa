@@ -2,17 +2,35 @@
   color-scheme: light;
   --background: #f7f8fa;
   --foreground: #20252c;
+  --surface: #ffffff;
+  --button-bg: #ffffff;
+  --button-fg: #20252c;
+  --button-hover-bg: #e8edf4;
+  --border: #cbd5e1;
+  --accent: #1d4ed8;
+  --input-bg: #ffffff;
+  --input-fg: #20252c;
+  --input-border: #94a3b8;
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
   --background: #181b20;
   --foreground: #e9edf3;
+  --surface: #232831;
+  --button-bg: #2c333f;
+  --button-fg: #f1f5f9;
+  --button-hover-bg: #374151;
+  --border: #465162;
+  --accent: #93c5fd;
+  --input-bg: #1b2028;
+  --input-fg: #e9edf3;
+  --input-border: #586579;
 }
 
 body {
   margin: 0;
-  background: var(--background);
+  background-color: var(--background);
   color: var(--foreground);
   font-family: system-ui, sans-serif;
 }

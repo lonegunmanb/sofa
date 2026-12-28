@@ -8,6 +8,7 @@ export default defineConfig({
   server: { proxy: { '/api': { target, ws: true }, '/healthz': { target } } },
   build: { outDir: 'dist', emptyOutDir: true },
   test: {
+    css: true,
     environment: 'jsdom',
     environmentOptions: { jsdom: { url: `${target}/` } },
     setupFiles: ['./src/__tests__/setup.ts'],

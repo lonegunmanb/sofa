@@ -33,8 +33,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"go/build"
 	"go/format"
 	"io"
 	"io/fs"
@@ -340,6 +342,22 @@ func hasGoFiles(dir string) (bool, error) {
 	return found, err
 }
 
+// isBuildExcludedDir reports whether dir contains Go files that are all
+// excluded by the current build constraints, such as a standalone
+// //go:build ignore helper. Explicitly naming such a directory in go or
+// golangci-lint invocations fails with "build constraints exclude all Go
+// files", so incremental gate selection must skip it.
+func isBuildExcludedDir(dir string) bool {
+	ctx := build.Default
+	ctx.CgoEnabled = false
+	pkg, err := ctx.ImportDir(filepath.FromSlash(dir), 0)
+	if err == nil {
+		return len(pkg.GoFiles)+len(pkg.CgoFiles)+len(pkg.TestGoFiles)+len(pkg.XTestGoFiles) == 0
+	}
+	var noGo *build.NoGoError
+	return errors.As(err, &noGo)
+}
+
 func isTruthyEnv(key string) bool {
 	v := strings.TrimSpace(os.Getenv(key))
 	return v == "1" || strings.EqualFold(v, "true")
@@ -557,6 +575,9 @@ func computeScope(env []string) qualityScope {
 
 	for d := range directSet {
 		scope.directDirs = append(scope.directDirs, d)
+		if isBuildExcludedDir(d) {
+			continue
+		}
 		if isLintedRootDir(d) {
 			scope.lintRootPkgs = append(scope.lintRootPkgs, "./"+d)
 		} else if d == "examples" || strings.HasPrefix(d, "examples/") || d == "tests" || strings.HasPrefix(d, "tests/") {
