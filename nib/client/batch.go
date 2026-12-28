@@ -12,10 +12,10 @@ import (
 
 // SubmitTasksRequest is the POST /api/v1/tasks:batch payload.
 type SubmitTasksRequest struct {
-	Tasks          []model.TaskSpec `json:"tasks"`
-	IssuedAt       time.Time        `json:"issued_at,omitzero"`
-	SubmitDeadline time.Time        `json:"submit_deadline,omitzero"`
-	Run            json.RawMessage  `json:"run,omitempty"`
+	Tasks          []model.TaskSpec  `json:"tasks"`
+	IssuedAt       time.Time         `json:"issued_at,omitzero"`
+	SubmitDeadline time.Time         `json:"submit_deadline,omitzero"`
+	Run            *UpsertRunRequest `json:"run,omitempty"`
 }
 
 // SubmitTasksResponse contains one result per submitted task, in input order.
@@ -27,7 +27,7 @@ type submitTasksWire struct {
 	Tasks          []submitTaskWire `json:"tasks"`
 	IssuedAt       time.Time        `json:"issued_at,omitzero"`
 	SubmitDeadline time.Time        `json:"submit_deadline,omitzero"`
-	Run            json.RawMessage  `json:"run,omitempty"`
+	Run            *upsertRunWire   `json:"run,omitempty"`
 }
 
 type submitTaskWire struct {
@@ -43,13 +43,27 @@ func (c *Client) SubmitTasks(
 	specs []model.TaskSpec,
 	opts SubmitTaskOptions,
 ) (*SubmitTasksResponse, error) {
-	req := SubmitTasksRequest{Tasks: specs, IssuedAt: opts.IssuedAt, SubmitDeadline: opts.SubmitDeadline}
+	return c.SubmitTasksWithRun(ctx, specs, nil, opts)
+}
+
+// SubmitTasksWithRun submits a batch with optional run metadata.
+func (c *Client) SubmitTasksWithRun(
+	ctx context.Context,
+	specs []model.TaskSpec,
+	run *UpsertRunRequest,
+	opts SubmitTaskOptions,
+) (*SubmitTasksResponse, error) {
+	req := SubmitTasksRequest{Tasks: specs, IssuedAt: opts.IssuedAt, SubmitDeadline: opts.SubmitDeadline, Run: run}
 	defaultSubmitTasksWindow(&req)
+	wireRun, err := encodeSubmitRun(run)
+	if err != nil {
+		return nil, err
+	}
 	wire := submitTasksWire{
 		Tasks:          make([]submitTaskWire, len(req.Tasks)),
 		IssuedAt:       req.IssuedAt,
 		SubmitDeadline: req.SubmitDeadline,
-		Run:            req.Run,
+		Run:            wireRun,
 	}
 	for i, spec := range req.Tasks {
 		wire.Tasks[i] = submitTaskWire{TaskSpec: spec, Payload: spec.Payload}
@@ -59,6 +73,17 @@ func (c *Client) SubmitTasks(
 		return nil, err
 	}
 	return &resp, nil
+}
+
+func encodeSubmitRun(run *UpsertRunRequest) (*upsertRunWire, error) {
+	if run == nil {
+		return nil, nil
+	}
+	wire, err := newUpsertRunWire(*run)
+	if err != nil {
+		return nil, err
+	}
+	return &wire, nil
 }
 
 func defaultSubmitTasksWindow(req *SubmitTasksRequest) {

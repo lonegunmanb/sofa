@@ -58,6 +58,9 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	if !s.requireTaskClient(w) {
 		return
 	}
+	if !s.preflightTaskRun(w, r, &req.Spec) {
+		return
+	}
 	if len(req.Spec.DependsOn) > 0 {
 		s.submitDependentTask(w, r, &req)
 		return
@@ -79,17 +82,35 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "TASK_REJECTED", reasonOrDefault(resp.Reason, "task submission rejected"))
 		return
 	}
+	s.finishRootTaskSubmission(w, r, &req, resp)
+}
+
+func (s *Server) finishRootTaskSubmission(
+	w http.ResponseWriter,
+	r *http.Request,
+	req *task.SubmitTaskReq,
+	resp *task.SubmitTaskResp,
+) {
+	runErr := s.attachAcceptedTaskRun(r.Context(), &req.Spec, resp.TaskID)
+	var dispatchErr error
 	if s.cfg.Dispatcher != nil {
-		if err := s.cfg.Dispatcher.EnsureQueuedDurable(r.Context(), resp.TaskID, resp.Generation); err != nil {
-			writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
-			return
-		}
+		dispatchErr = s.cfg.Dispatcher.EnsureQueuedDurable(r.Context(), resp.TaskID, resp.Generation)
 	}
-	s.publishTaskEvent(req.Spec.Owner.Namespace, "task_submitted", map[string]any{
-		"task_id":    resp.TaskID,
-		"generation": resp.Generation,
-		"status":     resp.Status,
-	})
+	if dispatchErr == nil {
+		s.publishTaskEvent(req.Spec.Owner.Namespace, "task_submitted", map[string]any{
+			"task_id":    resp.TaskID,
+			"generation": resp.Generation,
+			"status":     resp.Status,
+		})
+	}
+	if runErr != nil {
+		s.writeRunStoreError(w, principalFromContext(r.Context()), runErr)
+		return
+	}
+	if dispatchErr != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", dispatchErr.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

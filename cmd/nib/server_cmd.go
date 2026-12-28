@@ -56,6 +56,8 @@ type serverConfig struct {
 	eventJournalBackend     string
 	eventJournalMaxEvents   int
 	eventJournalMaxAge      time.Duration
+	runStoreBackend         string
+	runStoreMaxRuns         int
 }
 
 type serverBase struct {
@@ -104,6 +106,8 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.eventJournalBackend, "event-journal-backend", "file", "event journal storage backend (file or dapr)")
 	cmd.Flags().IntVar(&cfg.eventJournalMaxEvents, "event-journal-max-events", server.DefaultEventJournalMaxEvents, "maximum retained event journal entries")
 	cmd.Flags().DurationVar(&cfg.eventJournalMaxAge, "event-journal-max-age", server.DefaultEventJournalMaxAge, "maximum retained event journal age")
+	cmd.Flags().StringVar(&cfg.runStoreBackend, "run-store-backend", "file", "run store storage backend (file or dapr)")
+	cmd.Flags().IntVar(&cfg.runStoreMaxRuns, "run-store-max-runs", 1000, "maximum run records retained by the Dapr run store (other backends do not evict)")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -134,6 +138,9 @@ func startServerBlobGC(
 
 func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig) error {
 	if err := validateEventJournalConfig(cfg); err != nil {
+		return err
+	}
+	if err := validateRunStoreConfig(cfg); err != nil {
 		return err
 	}
 	if path := strings.TrimSpace(cfg.authPrincipalsFile); path != "" {
@@ -185,6 +192,17 @@ func validateEventJournalConfig(cfg serverConfig) error {
 	}
 	if cfg.eventJournalMaxAge <= 0 {
 		return fmt.Errorf("event-journal-max-age must be > 0, got %s", cfg.eventJournalMaxAge)
+	}
+	return nil
+}
+
+func validateRunStoreConfig(cfg serverConfig) error {
+	backend := strings.TrimSpace(cfg.runStoreBackend)
+	if backend != "file" && backend != "dapr" {
+		return fmt.Errorf("run-store-backend must be \"file\" or \"dapr\", got %q", cfg.runStoreBackend)
+	}
+	if cfg.runStoreMaxRuns <= 0 {
+		return fmt.Errorf("run-store-max-runs must be > 0, got %d", cfg.runStoreMaxRuns)
 	}
 	return nil
 }
@@ -422,6 +440,11 @@ func newServerBundle(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("initialize event journal: %w", err)
 	}
+	runStore, err := newRunStoreForBundle(cfg, base, provider)
+	if err != nil {
+		_ = eventJournal.Close()
+		return nil, nil, nil, fmt.Errorf("initialize run store: %w", err)
+	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
 		PublicAddr:     cfg.listen,
@@ -445,6 +468,7 @@ func newServerBundle(
 		BlobPresignTTL:         cfg.blobPresignTTL,
 		Decisions:              decisionStore,
 		EventJournal:           eventJournal,
+		Runs:                   runStore,
 		Clock:                  base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,
@@ -454,9 +478,37 @@ func newServerBundle(
 	})
 	if err != nil {
 		_ = eventJournal.Close()
+		_ = runStore.Close()
 		return nil, nil, nil, fmt.Errorf("create nib server: %w", err)
 	}
 	return srv, dispatcher, pinStore, nil
+}
+
+func newRunStoreForBundle(
+	cfg serverConfig,
+	base serverBase,
+	provider server.DaprClientProvider,
+) (server.RunStore, error) {
+	backend := strings.TrimSpace(cfg.runStoreBackend)
+	if backend == "" {
+		backend = "file"
+	}
+	maxRuns := cfg.runStoreMaxRuns
+	if maxRuns <= 0 {
+		maxRuns = 1000
+	}
+	storeCfg := server.RunStoreConfig{MaxRuns: maxRuns, Clock: base.clock}
+	switch backend {
+	case "file":
+		if strings.TrimSpace(base.stateDir) == "" {
+			return server.NewMemoryRunStore(storeCfg), nil
+		}
+		return server.NewFileRunStore(filepath.Join(base.stateDir, "nib-runs.json"), storeCfg)
+	case "dapr":
+		return server.NewDaprRunStore(server.DaprStateClientAdapter{ClientProvider: provider}, storeCfg), nil
+	default:
+		return nil, fmt.Errorf("unknown run store backend %q", cfg.runStoreBackend)
+	}
 }
 
 func newEventJournalStore(

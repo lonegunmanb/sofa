@@ -53,6 +53,8 @@ type Config struct {
 	BlobPresignTTL         time.Duration
 	Decisions              DecisionStore
 	EventJournal           EventJournalStore
+	Runs                   RunStore
+	StageSnapshotProvider  func(taskID string, generation uint64) json.RawMessage
 	SSEKeepaliveInterval   time.Duration
 	SSEPollInterval        time.Duration
 	Clock                  func() time.Time
@@ -255,6 +257,9 @@ func applyServerDefaults(cfg *Config) {
 	if cfg.EventJournal == nil {
 		cfg.EventJournal = NewMemoryEventJournalStore(EventJournalConfig{Clock: cfg.Clock})
 	}
+	if cfg.Runs == nil {
+		cfg.Runs = NewMemoryRunStore(RunStoreConfig{Clock: cfg.Clock})
+	}
 	if cfg.SSEKeepaliveInterval <= 0 {
 		cfg.SSEKeepaliveInterval = 15 * time.Second
 	}
@@ -330,6 +335,10 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Use(bearerAuthMiddleware(s.auth))
 		authed.Post("/tasks", s.handleSubmitTask)
 		authed.Post("/tasks:batch", s.handleSubmitTasks)
+		authed.Post("/runs", s.handleUpsertRun)
+		authed.Get("/runs", s.handleListRuns)
+		authed.Get("/runs/{run_id}", s.handleGetRun)
+		authed.Get("/runs/{run_id}/topology", s.handleGetRunTopology)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
 		authed.Get("/tasks/{task_id}/events", s.handleListTaskEvents)
 		authed.Get("/events", s.handleEvents)
@@ -589,6 +598,9 @@ func (s *Server) BlobGrantSigner() *blob.GrantSigner {
 
 // PublicHandler returns the public HTTP/WebSocket router.
 func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
+
+// Runs returns the configured run store.
+func (s *Server) Runs() RunStore { return s.cfg.Runs }
 
 // InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
 func (s *Server) InternalHandler() http.Handler { return s.internalMux }
@@ -850,6 +862,11 @@ func (s *Server) stopOwned(ctx context.Context) error {
 	if journal := s.EventJournal(); journal != nil {
 		if err := journal.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close event journal: %w", err))
+		}
+	}
+	if runs := s.Runs(); runs != nil {
+		if err := runs.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close run store: %w", err))
 		}
 	}
 	return errors.Join(errs...)
