@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -518,6 +519,9 @@ func (t TaskSpec) Validate() error {
 	if strings.TrimSpace(t.Executor) == "" {
 		return fmt.Errorf("executor is required")
 	}
+	if err := t.ValidatePluginRefs(); err != nil {
+		return err
+	}
 	if len(t.Payload) > 0 && !json.Valid(t.Payload) {
 		return fmt.Errorf("task payload must be valid JSON")
 	}
@@ -541,6 +545,52 @@ func (t TaskSpec) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// ValidatePluginRefs checks the optional dynamic executor and host-helper
+// plugin references. An empty pair preserves the static executor path.
+func (t TaskSpec) ValidatePluginRefs() error {
+	if t.ExecutorRef != nil {
+		if err := t.ExecutorRef.Validate(); err != nil {
+			return fmt.Errorf("task executor_ref: %w", err)
+		}
+	}
+	if len(t.HostHelperRefs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(t.HostHelperRefs))
+	for name := range t.HostHelperRefs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if !validHostHelperName(name) {
+			return fmt.Errorf("task host_helper_refs[%q]: helper name must match ^[a-z0-9][a-z0-9-]{0,63}$", name)
+		}
+		if err := t.HostHelperRefs[name].Validate(); err != nil {
+			return fmt.Errorf("task host_helper_refs[%q]: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func validHostHelperName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	for index := 0; index < len(name); index++ {
+		value := name[index]
+		if index == 0 {
+			if !isPluginLowerAlphaNumeric(value) {
+				return false
+			}
+			continue
+		}
+		if !isPluginLowerAlphaNumeric(value) && value != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func (t TaskSpec) validateRunMetadata() error {

@@ -448,17 +448,3 @@ nib/blob/namespace.go NamespaceKey # Stage 17 292a namespace blob key constructo
 nib/server/auth_principal.go wildcardAdminPrincipal # Stage 17 291b compatibility principal used by buildWorkersResponse and in-package tests
 nib/server/workers_filter.go buildWorkersResponse # Stage 17 291b compatibility wrapper retained for workers/auth tests; production calls buildWorkersResponseForPrincipal
 nib/server/ws.go WSHub.subscribe # Stage 17 291b compatibility wrapper retained for in-package WS tests; production calls subscribeForPrincipal
-nib/model/plugin_ref.go PluginRef.Validate # Stage-18 303a nib substrate API for versioned plugins retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go PluginRef.AssetForPlatform # Stage-18 303a nib substrate API for versioned plugins retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go NormalizePluginSource # Stage-18 303a nib substrate API for versioned plugins retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go MatchAllowedSource # Stage-18 303a nib substrate API for versioned plugins retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go canonicalPluginSource # Stage-18 303a helper for PluginRef source validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go validatePluginHost # Stage-18 303a helper for PluginRef source validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go isPluginHostByte # Stage-18 303a helper for PluginRef source validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go validatePluginPathSegment # Stage-18 303a helper for PluginRef source validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go isPluginPathByte # Stage-18 303a helper for PluginRef source validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go validatePluginVersion # Stage-18 303a helper for PluginRef version validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go validatePluginAsset # Stage-18 303a helper for PluginRef asset validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go validatePluginBinaryName # Stage-18 303a helper for PluginRef asset validation retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go isPluginPlatformPart # Stage-18 303a helper for PluginRef platform lookup retained for the generic installer and 303b/303c consumers
-nib/model/plugin_ref.go isPluginLowerAlphaNumeric # Stage-18 303a helper for PluginRef platform lookup retained for the generic installer and 303b/303c consumers

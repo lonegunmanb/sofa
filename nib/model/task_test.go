@@ -428,8 +428,6 @@ func TestTaskSpecValidateExecutorRefAdversarial(t *testing.T) {
 			spec.ExecutorRef = &ref
 			err := spec.Validate()
 			t.Logf("TaskSpec.Validate returned %v", err)
-			// PENDING_IMPL: TaskSpec rejects invalid executor refs with a valid static executor.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 		})
 	}
@@ -459,8 +457,6 @@ func TestTaskSpecValidateHostHelperRefsAdversarial(t *testing.T) {
 			spec.HostHelperRefs = map[string]model.PluginRef{name: helper}
 			err := spec.Validate()
 			t.Logf("TaskSpec.Validate returned %v", err)
-			// PENDING_IMPL: Every helper key must satisfy the entire name pattern.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 		})
 	}
@@ -492,8 +488,6 @@ func TestTaskSpecValidateHostHelperRefsAdversarial(t *testing.T) {
 			spec.HostHelperRefs = map[string]model.PluginRef{"git-credential": helper}
 			require.NoError(t, spec.Validate(), "correcting only the helper must make the task valid")
 			t.Logf("TaskSpec.Validate returned %v for the invalid helper", err)
-			// PENDING_IMPL: Helper name and version validation both apply independently of ExecutorRef.
-			t.Skip("pending implementation in next worker")
 			require.Error(t, err)
 		})
 	}
@@ -507,8 +501,6 @@ func TestTaskSpecValidateHostHelperRefsAdversarial(t *testing.T) {
 		spec.HostHelperRefs = map[string]model.PluginRef{"git-credential": helper, "other-helper": invalid}
 		err := spec.Validate()
 		t.Logf("TaskSpec.Validate returned %v", err)
-		// PENDING_IMPL: TaskSpec validates every helper value independently of the executor ref.
-		t.Skip("pending implementation in next worker")
 		require.Error(t, err)
 	})
 }

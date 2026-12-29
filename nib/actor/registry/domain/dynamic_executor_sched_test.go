@@ -36,8 +36,6 @@ func TestRegisterNormalizesAllowedExecutorSources(t *testing.T) {
 	req := slice303bRegisterRequest("w1", "legacy.exec",
 		"plugins.example.org/zeta", "PLUGINS.example.org/team", slice303bSource, "plugins.example.org/zeta")
 	registerSlice303bWorker(t, &st, testClock(), req)
-	// PENDING_IMPL: Registration stores an ordered, canonical, deduplicated allowlist.
-	t.Skip("pending implementation in next worker")
 	want := []string{slice303bSource, "plugins.example.org/zeta"}
 	require.Equal(t, want, st.Processes[req.ProcessID].AllowedExecutorSources)
 	req.AllowedExecutorSources[0] = "plugins.example.org/replacement"
@@ -79,8 +77,6 @@ func TestRegisterRefreshReplacesAllowedExecutorSources(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, newResp)
 	t.Logf("Claim verdicts after refresh: old=%s, new=%s; leases after old claim=%d", oldVerdict, newVerdict, len(afterOld.Leases))
-	// PENDING_IMPL: Refresh replaces the normalized allowlist and changes placement eligibility.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, []string{"plugins.example.org/New", "plugins.example.org/zeta"}, refreshed.AllowedExecutorSources)
 	require.Equal(t, ClaimNoFit, oldVerdict)
 	require.False(t, oldResp.Granted)
@@ -124,10 +120,6 @@ func testSlice303bPlacement(t *testing.T) {
 			verdict, resp, err := Claim(&st, Policy{}, req, now)
 			require.NoError(t, err)
 			require.NotNil(t, resp)
-			if tc.source != "" {
-				// PENDING_IMPL: Dynamic claims must select by source even when another worker matches the static name.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, ClaimGranted, verdict)
 			require.True(t, resp.Granted)
 			require.Equal(t, tc.wantWorker, resp.ProcessID)
@@ -150,8 +142,6 @@ func testSlice303bSourceRejections(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			t.Logf("Claim returned %s", verdict)
-			// PENDING_IMPL: Source mismatch rejects both workers and counts each as UnsupportedExecutor.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, ClaimNoFit, verdict)
 			require.False(t, resp.Granted)
 			require.False(t, resp.Pending)
@@ -184,8 +174,6 @@ func testSlice303bPendingDrain(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, queued)
 	t.Logf("Claim returned %s for the queued request", verdict)
-	// PENDING_IMPL: Queue the source and reserve the eligible busy worker instead of the idle static worker.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, ClaimQueued, verdict)
 	require.True(t, queued.Pending)
 	require.False(t, queued.Granted)
@@ -239,8 +227,6 @@ func testSlice303bUnmatchedDrain(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, granted)
 	t.Logf("Claim verdicts: unmatched=%s, static=%s; leases after unmatched claim=%d", verdict, staticVerdict, len(afterUnmatched.Leases))
-	// PENDING_IMPL: An incompatible queued claim cannot reserve the only static worker or starve another owner.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, ClaimQueued, verdict)
 	require.True(t, queued.Pending)
 	require.False(t, queued.Granted)

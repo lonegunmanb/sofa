@@ -58,6 +58,10 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	if !s.requireTaskClient(w) {
 		return
 	}
+	if err := req.Spec.ValidatePluginRefs(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return
+	}
 	if !s.preflightTaskRun(w, r, &req.Spec) {
 		return
 	}

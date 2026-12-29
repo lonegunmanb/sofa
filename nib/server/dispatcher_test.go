@@ -564,10 +564,6 @@ func TestDispatcherForwardsExecutorSourceOnClaimAndRetry(t *testing.T) {
 			require.Equal(t, first.LeaseKey, retry.LeaseKey)
 			require.Equal(t, "demo.exec", first.Executor)
 			require.Equal(t, first.Executor, retry.Executor)
-			if tc.source != "" {
-				// PENDING_IMPL: Claims and retries forward the source from the task's executor ref.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, tc.source, first.ExecutorSource)
 			require.Equal(t, tc.source, retry.ExecutorSource)
 		})
@@ -623,10 +619,6 @@ func TestLegacyRegistryDynamicExecutorPlacement(t *testing.T) {
 			a.SetStateManager(sm.SimulateDeactivate())
 			after, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
 			require.NoError(t, err)
-			if tc.source != "" {
-				// PENDING_IMPL: The legacy actor uses source matching with the same precedence as the pure domain.
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.wantWorker == "" {
 				require.False(t, resp.Granted)
 				require.Equal(t, registry.PlacementRejections{UnsupportedExecutor: 2}, resp.Rejections)
@@ -641,4 +633,96 @@ func TestLegacyRegistryDynamicExecutorPlacement(t *testing.T) {
 			require.Equal(t, tc.wantWorker, after.Leases[0].ProcessID)
 		})
 	}
+}
+
+func TestSlice303bNoQueueProbeAfterSourceRefreshKeepsDrainParity(t *testing.T) {
+	r := newStage15Rig(t, stage15RigConfig{})
+	ctx := t.Context()
+	worker := &registry.RegisterProcessReq{
+		ProcessID: "dynamic-worker", AppID: "dynamic-app", MaxConcurrency: 1,
+		TotalMilliCPU: 8000, AllocatableMilliCPU: 8000,
+		TotalMemoryBytes: 8 << 30, AllocatableMemoryBytes: 8 << 30,
+		SupportedExecutors:     []string{"legacy.exec"},
+		AllowedExecutorSources: []string{"plugins.example.org/team"},
+	}
+	_, err := r.regActor.RegisterProcess(ctx, worker)
+	require.NoError(t, err)
+	claim := func(key string) *registry.ClaimSlotReq {
+		return &registry.ClaimSlotReq{
+			LeaseKey: key, OwnerActorType: "TaskActor", OwnerActorID: key,
+			RunID: key, IssuedAt: r.now(), Executor: "legacy.exec",
+		}
+	}
+	filled, err := r.regActor.ClaimSlot(ctx, claim("fill"))
+	require.NoError(t, err)
+	require.True(t, filled.Granted)
+	waiting := claim("dynamic-waiter")
+	waiting.ExecutorSource = "plugins.example.org/team/executor"
+	queued, err := r.regActor.ClaimSlot(ctx, waiting)
+	require.NoError(t, err)
+	require.True(t, queued.Pending)
+	require.Equal(t, worker.ProcessID, r.listProcesses().ActiveDrain.TargetProcessID)
+	worker.AllowedExecutorSources = []string{"plugins.example.org/other"}
+	_, err = r.regActor.RegisterProcess(ctx, worker)
+	require.NoError(t, err)
+	probe := claim("poll")
+	probe.NoQueue = true
+	probe.TaskKind = "poll_trap"
+	result, err := r.regActor.ClaimSlot(ctx, probe)
+	require.NoError(t, err, "a busy worker should return ordinary no fit after the refresh")
+	require.False(t, result.Granted)
+	require.False(t, result.Pending)
+	require.Len(t, r.listProcesses().PendingQueue, 1)
+}
+
+func TestSlice303bPendingDynamicDrainRetargetsAfterRefresh(t *testing.T) {
+	r := newStage15Rig(t, stage15RigConfig{})
+	ctx := t.Context()
+	prefix := "plugins.example.org/team"
+	register := func(id string, allow []string) {
+		t.Helper()
+		_, err := r.regActor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID: id, AppID: "app-" + id, MaxConcurrency: 1,
+			TotalMilliCPU: 8000, AllocatableMilliCPU: 8000,
+			TotalMemoryBytes: 8 << 30, AllocatableMemoryBytes: 8 << 30,
+			SupportedExecutors: []string{"exec." + id}, AllowedExecutorSources: allow,
+		})
+		require.NoError(t, err)
+	}
+	request := func(key, exec string) *registry.ClaimSlotReq {
+		return &registry.ClaimSlotReq{LeaseKey: key, OwnerActorType: "TaskActor",
+			OwnerActorID: key, RunID: key, IssuedAt: r.now(), Executor: exec}
+	}
+	register("A", []string{prefix})
+	register("B", []string{prefix})
+	for _, id := range []string{"A", "B"} {
+		got, err := r.regActor.ClaimSlot(ctx, request("fill-"+id, "exec."+id))
+		require.NoError(t, err)
+		require.True(t, got.Granted)
+		require.Equal(t, id, got.ProcessID)
+	}
+	job := request("waiting", "logical.exec")
+	job.ExecutorSource = prefix + "/executor"
+	got, err := r.regActor.ClaimSlot(ctx, job)
+	require.NoError(t, err)
+	require.True(t, got.Pending)
+	before := r.listProcesses().ActiveDrain
+	require.NotNil(t, before)
+	remain := "A"
+	if before.TargetProcessID == remain {
+		remain = "B"
+	}
+	register(before.TargetProcessID, []string{"plugins.example.org/other"})
+	got, err = r.regActor.ClaimSlot(ctx, job)
+	require.NoError(t, err, "retry should keep waiting without a domain/control parity failure")
+	require.True(t, got.Pending)
+	after := r.listProcesses().ActiveDrain
+	if after == nil {
+		got, err = r.regActor.ClaimSlot(ctx, job)
+		require.NoError(t, err)
+		require.True(t, got.Pending)
+		after = r.listProcesses().ActiveDrain
+	}
+	require.NotNil(t, after)
+	require.Equal(t, remain, after.TargetProcessID)
 }

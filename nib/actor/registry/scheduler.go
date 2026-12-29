@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
@@ -181,7 +182,7 @@ func rejectRankedCandidate(outcome *placementOutcome, proc ProcessRecord, req *C
 	case req.RequireHostSandbox && !proc.AllowHostSandbox:
 		outcome.rejections.HostDisabled++
 		return true
-	case !supportsExecutorCapability(proc, req.Executor):
+	case !supportsExecutorCapability(proc, req.Executor, req.ExecutorSource):
 		outcome.rejections.UnsupportedExecutor++
 		return true
 	}
@@ -303,7 +304,7 @@ func (a *ProcessRegistryActor) hostsClaimOnEmpty(proc ProcessRecord, claim *Pend
 	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
 		return false
 	}
-	if !supportsExecutorCapability(proc, claim.Executor) {
+	if !supportsExecutorCapability(proc, claim.Executor, claim.ExecutorSource) {
 		return false
 	}
 	if claim.RequiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), claim.RequiredArch) {
@@ -404,6 +405,7 @@ func upsertPendingClaim(state *persistedRegistryState, req *ClaimSlotReq, milliC
 	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
 	claim.RequireHostSandbox = req.RequireHostSandbox
 	claim.Executor = strings.TrimSpace(req.Executor)
+	claim.ExecutorSource = strings.TrimSpace(req.ExecutorSource)
 	claim.LastAttemptAt = now
 	claim.Attempts++
 	claim.LastRejections = rejections
@@ -655,9 +657,14 @@ func cloneDrainReservation(in *DrainReservation) *DrainReservation {
 }
 
 // supportsExecutorCapability is the legacy-actor twin of the domain capability
-// helper: an empty requirement matches every worker, otherwise the worker must
-// have advertised the executor.
-func supportsExecutorCapability(proc ProcessRecord, executor string) bool {
+// helper: a dynamic executor source is matched against the worker's normalized
+// source allowlist; otherwise an empty requirement matches every worker and a
+// non-empty one is matched against the static supported-executor set.
+func supportsExecutorCapability(proc ProcessRecord, executor, executorSource string) bool {
+	if strings.TrimSpace(executorSource) != "" {
+		return model.MatchAllowedSource(strings.TrimSpace(executorSource), proc.AllowedExecutorSources)
+	}
+	executor = strings.TrimSpace(executor)
 	if executor == "" {
 		return true
 	}

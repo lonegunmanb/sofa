@@ -49,8 +49,6 @@ func TestSubmitTaskRejectsInvalidPluginRefsBeforeTaskActor(t *testing.T) {
 			rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/tasks", testAPIToken,
 				task.SubmitTaskReq{Spec: spec}, nil)
 			t.Logf("task submit returned HTTP %d", rec.Code)
-			// PENDING_IMPL: Invalid plugin refs return HTTP 400 before task submission.
-			t.Skip("pending implementation in next worker")
 			require.Equal(t, http.StatusBadRequest, rec.Code, "%s", rec.Body.String())
 			require.Empty(t, tasks.submits)
 		})

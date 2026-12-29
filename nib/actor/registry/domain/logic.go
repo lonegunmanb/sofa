@@ -88,7 +88,10 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 	if err != nil {
 		return RegisterDeadRejected, nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
-	executors := normalizeExecutors(req.SupportedExecutors)
+	executors, allowedSources, err := normalizeRegisterCapabilities(req)
+	if err != nil {
+		return RegisterDeadRejected, nil, err
+	}
 
 	ensureMaps(st)
 	pruneDeadRecords(st, now)
@@ -112,6 +115,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		existing.Devices = devicehealth.Clone(req.Devices)
 		existing.AllowHostSandbox = req.AllowHostSandbox
 		existing.SupportedExecutors = executors
+		existing.AllowedExecutorSources = allowedSources
 		existing.Status = regtypes.StatusHealthy
 		existing.LastHeartbeatAt = now
 		existing.ConsecutiveFailures = 0
@@ -137,6 +141,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 			Devices:                devicehealth.Clone(req.Devices),
 			AllowHostSandbox:       req.AllowHostSandbox,
 			SupportedExecutors:     executors,
+			AllowedExecutorSources: allowedSources,
 			Taints:                 taints,
 			Status:                 regtypes.StatusHealthy,
 			RegisteredAt:           now,
@@ -150,6 +155,15 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		}
 	}
 	return verdict, &regtypes.RegisterProcessResp{Registered: true, Status: regtypes.StatusHealthy}, nil
+}
+
+func normalizeRegisterCapabilities(req *regtypes.RegisterProcessReq) ([]string, []string, error) {
+	executors := normalizeExecutors(req.SupportedExecutors)
+	allowedSources, err := normalizeAllowedExecutorSources(req.AllowedExecutorSources)
+	if err != nil {
+		return nil, nil, fmt.Errorf("registry: invalid allowed executor sources: %w", err)
+	}
+	return executors, allowedSources, nil
 }
 
 // Heartbeat records one liveness ping and advances the probe generation fence.
@@ -296,12 +310,43 @@ func normalizeExecutors(in []string) []string {
 }
 
 // supportsExecutor reports whether a worker advertised the executor a claim needs.
-// An empty requirement matches every worker.
-func supportsExecutor(proc regtypes.ProcessRecord, executor string) bool {
-	if executor == "" {
+// A dynamic executor source is matched against the worker's normalized source allowlist;
+// otherwise an empty requirement matches every worker and a non-empty one is matched
+// against the static supported-executor set.
+func supportsExecutor(proc regtypes.ProcessRecord, executor, executorSource string) bool {
+	if executorSource = strings.TrimSpace(executorSource); executorSource != "" {
+		return model.MatchAllowedSource(executorSource, proc.AllowedExecutorSources)
+	}
+	if executor = strings.TrimSpace(executor); executor == "" {
 		return true
 	}
 	return slices.Contains(proc.SupportedExecutors, executor)
+}
+
+// normalizeAllowedExecutorSources canonicalizes, deduplicates and sorts the
+// dynamic executor source allowlist reported by a worker.
+func normalizeAllowedExecutorSources(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(in))
+	for _, token := range in {
+		trimmed := strings.TrimSpace(token)
+		if trimmed == "" {
+			continue
+		}
+		normalized, err := model.NormalizePluginSource(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, normalized)
+	}
+	if len(cleaned) == 0 {
+		return nil, nil
+	}
+	sort.Strings(cleaned)
+	cleaned = slices.Compact(cleaned)
+	return cleaned, nil
 }
 
 // pruneClosedClaims collects tombstones older than the safety TTL. The TTL is
@@ -577,6 +622,23 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	if err != nil {
 		return ClaimRejected, nil, err
 	}
+	if req.NoQueue {
+		// A short out-of-turn probe must not mutate persisted state when it
+		// misses. Run the whole evaluation on a speculative copy and discard it
+		// on ClaimNoFit so drain reconciliation triggered by an allowlist refresh
+		// never leaves control and domain drain state out of sync.
+		speculative := st.Clone()
+		verdict, resp, err := claimCore(&speculative, pol, req, leaseKey, ownerType, ownerID, requiredArch, now)
+		if err != nil || verdict == ClaimNoFit {
+			return verdict, resp, err
+		}
+		*st = speculative
+		return verdict, resp, nil
+	}
+	return claimCore(st, pol, req, leaseKey, ownerType, ownerID, requiredArch, now)
+}
+
+func claimCore(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey, ownerType, ownerID, requiredArch string, now time.Time) (Verdict, *regtypes.ClaimSlotResp, error) {
 
 	ensureMaps(st)
 	// The durable E-Stop latch fences every new claim at the authoritative boundary, including
@@ -604,7 +666,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	pruneDeadRecords(st, now)
-	prunePendingClaims(st, pol, now)
+	deferDrainReservation := prunePendingClaims(st, pol, now)
 	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 	if supersedePendingClaims(st, pol, req, leaseKey, now) {
 		resp := &regtypes.ClaimSlotResp{
@@ -639,7 +701,7 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	if !rememberClaimIssuance(st, leaseKey, req.OwnerNamespace, req.OwnerKind, req.RunID, req.NodeAddr, issuedAt, deadline, legacy, now) {
 		return ClaimRejected, claimEvidenceSaturatedResponse(leaseKey), nil
 	}
-	_, reason = queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, issuedAt, deadline, now, outcome)
+	_, reason = queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, issuedAt, deadline, now, outcome, deferDrainReservation)
 	return ClaimQueued, &regtypes.ClaimSlotResp{
 		Granted:         false,
 		LeaseKey:        leaseKey,
@@ -897,7 +959,7 @@ func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq, no
 		// task, so releasing or transferring the slot here would risk double execution.
 		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: ErrHostSandboxDenied.Error()}, true
 	}
-	if !supportsExecutor(proc, strings.TrimSpace(req.Executor)) {
+	if !supportsExecutor(proc, strings.TrimSpace(req.Executor), strings.TrimSpace(req.ExecutorSource)) {
 		// Same fail-closed rule for a withdrawn executor capability: the existing lease
 		// keeps running, but a replay that now demands a different executor is refused.
 		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: "worker no longer advertises the requested executor"}, true
@@ -961,13 +1023,13 @@ func domainNoQueueResponse(req *regtypes.ClaimSlotReq, leaseKey string, milliCPU
 	}
 }
 
-func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, outcome placementOutcome) (*regtypes.PendingClaim, string) {
+func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, outcome placementOutcome, deferDrainReservation bool) (*regtypes.PendingClaim, string) {
 	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, issuedAt, deadline, now, outcome.rejections)
 	eligible := drainEligibleClaim(st, pol.SchedulerAlg)
 	// Only a claim that is itself the queue head may create or renew the drain
 	// reservation. A blocked newcomer must never revive an expired reservation
 	// for an abandoned head or extend that head's TTL.
-	if eligible != nil && eligible.LeaseKey == claim.LeaseKey {
+	if !deferDrainReservation && eligible != nil && eligible.LeaseKey == claim.LeaseKey {
 		ensureDrainReservation(st, eligible, now, pol.SchedulerAlg)
 		if st.ActiveDrain != nil && st.ActiveDrain.LeaseKey == claim.LeaseKey {
 			st.ActiveDrain.ReservedAt = now

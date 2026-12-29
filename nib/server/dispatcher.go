@@ -1005,6 +1005,9 @@ func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.Claim
 		Tolerations:        append([]string(nil), spec.Resources.Tolerations...),
 		TaskKind:           "task",
 	}
+	if spec.ExecutorRef != nil {
+		req.ExecutorSource = spec.ExecutorRef.Source
+	}
 	if spec.Resources.GPUCount > 0 {
 		req.RequestedDevices = []sched.RequestedDevice{{Name: "gpu", Count: spec.Resources.GPUCount}}
 	}

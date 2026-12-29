@@ -277,6 +277,20 @@ func (a *ProcessRegistryActor) upsertRegisteredProcess(
 	maxConc int,
 	arch string,
 ) error {
+	var allowedSources []string
+	for _, token := range req.AllowedExecutorSources {
+		trimmed := strings.TrimSpace(token)
+		if trimmed == "" {
+			continue
+		}
+		normalized, err := model.NormalizePluginSource(trimmed)
+		if err != nil {
+			return fmt.Errorf("registry: invalid allowed executor sources: %w", err)
+		}
+		allowedSources = append(allowedSources, normalized)
+	}
+	sort.Strings(allowedSources)
+	allowedSources = slices.Compact(allowedSources)
 	if existing, ok := state.Processes[processID]; ok {
 		if existing.Status == StatusDead {
 			return fmt.Errorf("registry: process_id %q is DEAD and cannot be re-registered; rotate process_id", processID)
@@ -294,6 +308,7 @@ func (a *ProcessRegistryActor) upsertRegisteredProcess(
 		existing.Devices = devicehealth.Clone(req.Devices)
 		existing.AllowHostSandbox = req.AllowHostSandbox
 		existing.SupportedExecutors = normalizeSupportedExecutors(req.SupportedExecutors)
+		existing.AllowedExecutorSources = allowedSources
 		existing.Status = StatusHealthy
 		existing.LastHeartbeatAt = a.clock()
 		existing.ConsecutiveFailures = 0
@@ -315,6 +330,7 @@ func (a *ProcessRegistryActor) upsertRegisteredProcess(
 		Devices:                devicehealth.Clone(req.Devices),
 		AllowHostSandbox:       req.AllowHostSandbox,
 		SupportedExecutors:     normalizeSupportedExecutors(req.SupportedExecutors),
+		AllowedExecutorSources: allowedSources,
 		Status:                 StatusHealthy,
 		RegisteredAt:           now,
 		LastHeartbeatAt:        now,
@@ -760,7 +776,7 @@ func (a *ProcessRegistryActor) reuseExistingLeaseLocked(
 			Reason:  hostSandboxClaimDeniedReason,
 		}, true, nil
 	}
-	if !supportsExecutorCapability(proc, req.Executor) {
+	if !supportsExecutorCapability(proc, strings.TrimSpace(req.Executor), strings.TrimSpace(req.ExecutorSource)) {
 		// Fail closed for the same reason: a worker that withdrew the requested executor must not
 		// silently keep serving a lease granted before the capability was withdrawn.
 		return &ClaimSlotResp{

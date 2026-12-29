@@ -177,8 +177,8 @@ type ProcessRecord struct {
 	// actually completed registration or sub-process handshake for. It is a first-class placement
 	// dimension: a claim naming an executor this set does not contain is rejected before resource
 	// accounting.
-	SupportedExecutors     []string      `json:"supported_executors,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	AllowedExecutorSources []string      `json:"allowed_executor_sources,omitempty"`
+	SupportedExecutors     []string      `json:"supported_executors,omitempty"`      //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	AllowedExecutorSources []string      `json:"allowed_executor_sources,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Status                 ProcessStatus `json:"status"`
 	RegisteredAt           time.Time     `json:"registered_at"`
 	LastHeartbeatAt        time.Time     `json:"last_heartbeat_at"`
