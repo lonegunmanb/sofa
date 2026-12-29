@@ -1,6 +1,7 @@
 package registry_test
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9,25 +10,16 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-func repoRootForCompileTest(t *testing.T) string {
-	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller failed")
-	}
-	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
-}
-
 func loadRegistryWithOverlay(t *testing.T, source string) []packages.Error {
 	t.Helper()
-	root := repoRootForCompileTest(t)
-	probePath := filepath.Join(root, "nib", "actor", "registry", "zz_claim_projection_probe.go")
+	pkgDir := registryPackageDir(t)
+	probePath := filepath.Join(pkgDir, "zz_claim_projection_probe.go")
 	cfg := &packages.Config{
 		Mode:    packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
-		Dir:     root,
+		Dir:     pkgDir,
 		Overlay: map[string][]byte{probePath: []byte(source)},
 	}
-	pkgs, err := packages.Load(cfg, "./nib/actor/registry")
+	pkgs, err := packages.Load(cfg, ".")
 	if err != nil {
 		t.Fatalf("packages.Load: %v", err)
 	}
@@ -35,6 +27,40 @@ func loadRegistryWithOverlay(t *testing.T, source string) []packages.Error {
 		t.Fatalf("expected one package, got %d", len(pkgs))
 	}
 	return pkgs[0].Errors
+}
+
+func registryPackageDir(t *testing.T) string {
+	t.Helper()
+	if _, file, _, ok := runtime.Caller(0); ok && filepath.IsAbs(file) {
+		if _, err := os.Stat(file); err == nil {
+			return filepath.Dir(file)
+		}
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve registry package directory: %v", err)
+	}
+	return dir
+}
+
+func TestRegistryPackageDirFallsBackWhenCallerPathIsTrimmed(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	if filepath.IsAbs(file) {
+		if got := registryPackageDir(t); got != filepath.Dir(file) {
+			t.Fatalf("registryPackageDir() = %q, want %q", got, filepath.Dir(file))
+		}
+		return
+	}
+	if got := registryPackageDir(t); got != wd {
+		t.Fatalf("registryPackageDir() = %q, want fallback working directory %q", got, wd)
+	}
 }
 
 func TestClaimProjection_RequiredGrantMappingCompileChecked(t *testing.T) {

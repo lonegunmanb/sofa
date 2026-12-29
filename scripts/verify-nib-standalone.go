@@ -3,33 +3,41 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
-	standaloneModule    = "github.com/lonegunmanb/nib"
-	standaloneSDKModule = "github.com/lonegunmanb/nib/sdk/go"
-	relayPackagePath    = standaloneModule + "/actor/relay"
-	monorepoModule      = "github.com/lonegunmanb/sofa"
-	monorepoNibPrefix   = "github.com/lonegunmanb/sofa/nib"
-	standaloneNibPrefix = "github.com/lonegunmanb/nib"
-	sdkReplaceLine      = "replace " + standaloneSDKModule + " => ./sdk/go"
+	standaloneModule         = "github.com/lonegunmanb/nib"
+	standaloneSDKModule      = "github.com/lonegunmanb/nib/sdk/go"
+	relayPackagePath         = standaloneModule + "/actor/relay"
+	monorepoModule           = "github.com/lonegunmanb/sofa"
+	monorepoNibPrefix        = "github.com/lonegunmanb/sofa/nib"
+	standaloneNibPrefix      = "github.com/lonegunmanb/nib"
+	sdkReplaceLine           = "replace " + standaloneSDKModule + " => ./sdk/go"
+	typeScriptNodeModulesEnv = "NIB_TYPESCRIPT_NODE_MODULES"
 )
 
 var sofaOnlyModules = []string{
@@ -110,7 +118,7 @@ func run(keepTemp, skipWeb bool) (retErr error) {
 	if err := verifyStandaloneIsolation(repoRoot, tmpDir); err != nil {
 		return err
 	}
-	if err := verifyStandaloneGo(repoRoot, tmpDir); err != nil {
+	if err := verifyStandaloneGo(tmpDir); err != nil {
 		return err
 	}
 	if skipWeb {
@@ -465,45 +473,20 @@ func rewriteStandaloneReplace(line string) (rewritten string, keep, isSDK bool) 
 	return line, true, false
 }
 
-// monorepoOnlyTests lists the exact pre-existing integration tests that need the
-// parent sofa checkout (its module root, plugins tree, or TLA proofs).
-// The standalone run skips only these exact names and executes every other test
-// in the same packages, so a new implicit parent dependency still fails.
-var monorepoOnlyTests = map[string][]string{
-	standaloneModule + "/actor/registry": {
-		"TestClaimProjection_RequiredGrantMappingCompileChecked",
-	},
-	standaloneModule + "/harness/verify": {
-		"TestAllPluginsVerify",
-	},
-	standaloneModule + "/server": {
-		"TestNibServerCLIRejectsLegacyBlobPrefixFlags",
-	},
-	standaloneModule + "/specgen": {
-		"TestGenerateGo_MemorySingleFlightWakeBehavior",
-		"TestGenerateGo_MemoryCrossActionEmptyRequestWake",
-		"TestGenerateGo_MemoryCrossActionEmptyPointerRequestWake",
-		"TestGenerateGo_MemoryMapDeleteInRange",
-		"TestGenerateGo_MemoryMapReset",
-		"TestGenerateGo_ImplicitQueryReadsCommittedControl",
-		"TestGenerateGo_DomainCloneErrorFailsClosed",
-		"TestGenerateGo_ReadOnlyQueryResponseDetached",
-		"TestGenerateGo_MemoryWakeAliasAndInvalidTarget",
-		"TestGenerateGo_MemoryWakeReasonLocalCompiles",
-		"TestGenerateTLA_TypedEffectProjectionBindsDistinctOutputs",
-		"TestParser_RuntimeDirective",
-		"TestGenerateTLA_SingleFlightPinArgumentLimitCovers64And65Boundary",
-	},
-}
-
-func verifyStandaloneGo(repoRoot, tmpDir string) error {
+func verifyStandaloneGo(tmpDir string) error {
 	env := offlineEnv()
+	if err := prepareStandaloneTypeScriptDeps(tmpDir, env); err != nil {
+		return err
+	}
 	if err := checkStandaloneDependencies(tmpDir, env); err != nil {
 		return err
 	}
 	packages, err := listStandalonePackages(tmpDir, env)
 	if err != nil {
 		return err
+	}
+	if !slices.Contains(packages, standaloneModule+"/cmd/nib") {
+		return fmt.Errorf("standalone package list missing %s", standaloneModule+"/cmd/nib")
 	}
 	if err := runStandalonePackages(tmpDir, env, packages); err != nil {
 		return err
@@ -512,7 +495,7 @@ func verifyStandaloneGo(repoRoot, tmpDir string) error {
 	if err := runCommand(sdkDir, env, "go", standaloneGoTestArgs("./...")...); err != nil {
 		return err
 	}
-	return runMonorepoOnlyChecks(repoRoot, env)
+	return nil
 }
 
 // standaloneGoTestArgs keeps standalone test execution deterministic: one P per
@@ -552,13 +535,6 @@ func runStandalonePackages(dir string, env []string, packages []string) error {
 			return err
 		}
 	}
-	for _, pkg := range plan.skippedPackages {
-		skip := standaloneSkipPattern(pkg)
-		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running %s standalone with exact monorepo-only skips: %s\n", pkg, skip)
-		if err := runCapturedGoTest(dir, env, standaloneSkippedTestArgs(skip, pkg)...); err != nil {
-			return fmt.Errorf("standalone package %s: %w", pkg, err)
-		}
-	}
 	if plan.relay != "" {
 		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running scheduled relay package %s with isolated scheduling\n", plan.relay)
 		return runStandaloneRelayPackage(dir, env, plan.relay)
@@ -567,70 +543,20 @@ func runStandalonePackages(dir string, env []string, packages []string) error {
 }
 
 type standaloneTestPlan struct {
-	bulk            []string
-	skippedPackages []string
-	relay           string
+	bulk  []string
+	relay string
 }
 
 func planStandalonePackages(packages []string) standaloneTestPlan {
 	plan := standaloneTestPlan{}
 	for _, pkg := range packages {
-		switch {
-		case pkg == relayPackagePath:
+		if pkg == relayPackagePath {
 			plan.relay = pkg
-		case len(monorepoOnlyTests[pkg]) > 0:
-			plan.skippedPackages = append(plan.skippedPackages, pkg)
-		default:
-			plan.bulk = append(plan.bulk, pkg)
+			continue
 		}
+		plan.bulk = append(plan.bulk, pkg)
 	}
-	sort.Strings(plan.skippedPackages)
 	return plan
-}
-
-func standaloneSkipPattern(pkg string) string {
-	names := monorepoOnlyTests[pkg]
-	if len(names) == 0 {
-		return ""
-	}
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = regexp.QuoteMeta(name)
-	}
-	return "^(" + strings.Join(quoted, "|") + ")$"
-}
-
-func standaloneSkippedTestArgs(skip string, patterns ...string) []string {
-	args := standaloneGoTestArgs()
-	args = append(args, "-skip", skip)
-	return append(args, patterns...)
-}
-
-func runMonorepoOnlyChecks(repoRoot string, env []string) error {
-	return runMonorepoOnlyChecksWith(repoRoot, env, runCommand)
-}
-
-func runMonorepoOnlyChecksWith(repoRoot string, env []string, run commandFunc) error {
-	packages := make([]string, 0, len(monorepoOnlyTests))
-	for pkg := range monorepoOnlyTests {
-		packages = append(packages, pkg)
-	}
-	sort.Strings(packages)
-	for _, pkg := range packages {
-		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running monorepo-only integration checks %s: %s\n", pkg, strings.Join(monorepoOnlyTests[pkg], ", "))
-		if err := run(repoRoot, env, "go", monorepoOnlyTestArgs(pkg)...); err != nil {
-			return fmt.Errorf("monorepo-only integration checks %s: %w", pkg, err)
-		}
-	}
-	return nil
-}
-
-func monorepoOnlyTestArgs(pkg string) []string {
-	pattern := "./nib/" + strings.TrimPrefix(pkg, standaloneModule+"/")
-	return []string{
-		"test", "-race", "-cpu=1", "-parallel=1", "-p", "1", "-count=1",
-		"-run", standaloneSkipPattern(pkg), pattern,
-	}
 }
 
 func runStandaloneBulkTests(dir string, env []string, packages []string) error {
@@ -688,15 +614,18 @@ func offlineEnv() []string {
 	env := withEnv(os.Environ(), "GOPROXY", "off")
 	env = withEnv(env, "GOWORK", "off")
 	env = withEnv(env, "GOTOOLCHAIN", "local")
+	env = withEnv(env, "GOFLAGS", "")
+	env = withEnv(env, "GOENV", "off")
 	return withoutEnv(env, "SOFA_TLC_MAX_HEAP", "SOFA_TLC_WORKERS")
 }
 
 func withoutEnv(base []string, keys ...string) []string {
 	result := make([]string, 0, len(base))
 	for _, entry := range base {
+		entryKey, _, ok := strings.Cut(entry, "=")
 		drop := false
 		for _, key := range keys {
-			if strings.HasPrefix(entry, key+"=") {
+			if ok && strings.EqualFold(entryKey, key) {
 				drop = true
 				break
 			}
@@ -710,14 +639,14 @@ func withoutEnv(base []string, keys ...string) []string {
 
 func withEnv(base []string, key, value string) []string {
 	result := make([]string, 0, len(base)+1)
-	prefix := key + "="
 	for _, entry := range base {
-		if strings.HasPrefix(entry, prefix) {
+		entryKey, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(entryKey, key) {
 			continue
 		}
 		result = append(result, entry)
 	}
-	return append(result, prefix+value)
+	return append(result, key+"="+value)
 }
 
 func checkStandaloneDependencies(tmpDir string, env []string) error {
@@ -743,6 +672,106 @@ func checkStandaloneDependencies(tmpDir string, env []string) error {
 		return fmt.Errorf("standalone nib module has forbidden transitive dependencies:\n%s", strings.Join(forbidden, "\n"))
 	}
 	return nil
+}
+
+func prepareStandaloneTypeScriptDeps(tmpDir string, env []string) error {
+	sdkDir := filepath.Join(tmpDir, "sdk", "typescript")
+	modulesDir := filepath.Join(sdkDir, "node_modules")
+	if info, err := os.Stat(modulesDir); err == nil && info.IsDir() {
+		return nil
+	}
+	if preprovisioned := strings.TrimSpace(envValue(env, typeScriptNodeModulesEnv)); preprovisioned != "" {
+		info, err := os.Stat(preprovisioned)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("echo-harness prerequisite unavailable: %s=%s is not a directory: %v", typeScriptNodeModulesEnv, preprovisioned, err)
+		}
+		if err := copyDirectory(preprovisioned, modulesDir); err != nil {
+			_ = os.RemoveAll(modulesDir)
+			return fmt.Errorf("echo-harness prerequisite unavailable: copy %s=%s: %w", typeScriptNodeModulesEnv, preprovisioned, err)
+		}
+		return nil
+	}
+	if info, err := os.Stat(sdkDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("echo-harness prerequisite missing: TypeScript SDK directory %s not found", sdkDir)
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		return fmt.Errorf("echo-harness prerequisite unavailable: node is not installed: %w", err)
+	}
+	npm := npmExecutableFor(runtime.GOOS)
+	if _, err := exec.LookPath(npm); err != nil {
+		return fmt.Errorf("echo-harness prerequisite unavailable: npm is not installed (set %s to a preprovisioned node_modules directory): %w", typeScriptNodeModulesEnv, err)
+	}
+	offlineErr := runStandaloneTypeScriptNPMCI(sdkDir, modulesDir, env, true)
+	if offlineErr == nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(envValue(env, "NIB_TYPESCRIPT_NPM_ONLINE")), "true") {
+		return fmt.Errorf("echo-harness prerequisite unavailable: offline npm ci for TypeScript SDK runtime deps failed (populate the npm cache, set %s to a preprovisioned node_modules directory, or set NIB_TYPESCRIPT_NPM_ONLINE=true to allow network access): %w", typeScriptNodeModulesEnv, offlineErr)
+	}
+	if onlineErr := runStandaloneTypeScriptNPMCI(sdkDir, modulesDir, env, false); onlineErr != nil {
+		return fmt.Errorf("echo-harness prerequisite unavailable: npm ci for TypeScript SDK runtime deps failed (populate the npm cache, set %s to a preprovisioned node_modules directory, or disable NIB_TYPESCRIPT_NPM_ONLINE): offline: %v; online: %w", typeScriptNodeModulesEnv, offlineErr, onlineErr)
+	}
+	return nil
+}
+
+func runStandaloneTypeScriptNPMCI(sdkDir, modulesDir string, env []string, offline bool) error {
+	args := []string{"ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"}
+	if offline {
+		args = append(args, "--offline")
+	} else {
+		args = append(args, "--prefer-offline")
+	}
+	name, fullArgs := npmInvocation(runtime.GOOS, npmExecutableFor(runtime.GOOS), args...)
+	cmdEnv := withEnv(env, "npm_config_audit", "false")
+	cmdEnv = withEnv(cmdEnv, "npm_config_fund", "false")
+	cmdEnv = withEnv(cmdEnv, "npm_config_ignore_scripts", "true")
+	if offline {
+		cmdEnv = withEnv(cmdEnv, "npm_config_offline", "true")
+	} else {
+		cmdEnv = withoutEnv(cmdEnv, "npm_config_offline", "NPM_CONFIG_OFFLINE")
+	}
+	cmd := newExecCommand(name, fullArgs...)
+	cmd.Dir = sdkDir
+	cmd.Env = cmdEnv
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(modulesDir)
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func copyDirectory(source, target string) error {
+	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		destination := target
+		if rel != "." {
+			destination = filepath.Join(target, rel)
+		}
+		if entry.IsDir() {
+			return os.MkdirAll(destination, 0o755)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		return copyFile(path, destination, info.Mode().Perm())
+	})
+}
+
+func envValue(base []string, key string) string {
+	for _, entry := range base {
+		entryKey, value, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(entryKey, key) {
+			return value
+		}
+	}
+	return ""
 }
 
 func forbiddenDependencyReason(line string) string {
@@ -838,25 +867,7 @@ func verifyStandaloneWebWith(repoRoot, tmpDir string, workspace *standaloneWorks
 }
 
 func standaloneWebTestArgs() []string {
-	args := standaloneGoTestArgs()
-	skips := make(map[string]struct{})
-	for pkg, names := range monorepoOnlyTests {
-		rel := strings.TrimPrefix(pkg, standaloneModule+"/")
-		if rel == "server" || strings.HasPrefix(rel, "server/") || rel == "webui" || strings.HasPrefix(rel, "webui/") {
-			for _, name := range names {
-				skips[regexp.QuoteMeta(name)] = struct{}{}
-			}
-		}
-	}
-	if len(skips) > 0 {
-		ordered := make([]string, 0, len(skips))
-		for name := range skips {
-			ordered = append(ordered, name)
-		}
-		sort.Strings(ordered)
-		args = append(args, "-skip", "^("+strings.Join(ordered, "|")+")$")
-	}
-	return append(args, "./webui/...", "./server/...")
+	return append(standaloneGoTestArgs(), "./webui/...", "./server/...")
 }
 
 type sourceTreeEntry struct {
@@ -1015,7 +1026,10 @@ func runSelfTests() error {
 		{"copy excludes linked dependencies", selfTestCopyExcludesDependencies},
 		{"web step keeps source node_modules intact", selfTestWebStepSourceIntact},
 		{"npm invocation", selfTestNPMInvocation},
-		{"monorepo-only classification", selfTestMonorepoOnlyClassification},
+		{"zero-skip full-package execution", selfTestStandaloneZeroSkipExecution},
+		{"TypeScript SDK offline deps", selfTestTypeScriptDepsOffline},
+		{"TypeScript SDK deps stay offline by default", selfTestTypeScriptDepsOfflineDefault},
+		{"offline env ignores ambient test filters", selfTestOfflineEnvNoTestFilters},
 		{"standalone parent isolation", selfTestStandaloneParentIsolation},
 		{"offline env ignores ambient workspace", selfTestOfflineEnvGOWORK},
 	}
@@ -1662,83 +1676,398 @@ func selfTestCheckNPMLog(logPath, workDir string, args []string) error {
 	return nil
 }
 
-func selfTestMonorepoOnlyClassification() error {
-	want := map[string][]string{
-		standaloneModule + "/actor/registry": {"TestClaimProjection_RequiredGrantMappingCompileChecked"},
-		standaloneModule + "/harness/verify": {"TestAllPluginsVerify"},
-		standaloneModule + "/server":         {"TestNibServerCLIRejectsLegacyBlobPrefixFlags"},
-		standaloneModule + "/specgen": {
-			"TestGenerateGo_MemorySingleFlightWakeBehavior",
-			"TestGenerateGo_MemoryCrossActionEmptyRequestWake",
-			"TestGenerateGo_MemoryCrossActionEmptyPointerRequestWake",
-			"TestGenerateGo_MemoryMapDeleteInRange",
-			"TestGenerateGo_MemoryMapReset",
-			"TestGenerateGo_ImplicitQueryReadsCommittedControl",
-			"TestGenerateGo_DomainCloneErrorFailsClosed",
-			"TestGenerateGo_ReadOnlyQueryResponseDetached",
-			"TestGenerateGo_MemoryWakeAliasAndInvalidTarget",
-			"TestGenerateGo_MemoryWakeReasonLocalCompiles",
-			"TestGenerateTLA_TypedEffectProjectionBindsDistinctOutputs",
-			"TestParser_RuntimeDirective",
-			"TestGenerateTLA_SingleFlightPinArgumentLimitCovers64And65Boundary",
-		},
-	}
-	if len(monorepoOnlyTests) != len(want) {
-		return fmt.Errorf("monorepo-only package count = %d, want %d", len(monorepoOnlyTests), len(want))
-	}
-	for pkg, names := range want {
-		if !slices.Equal(monorepoOnlyTests[pkg], names) {
-			return fmt.Errorf("monorepo-only %s = %v, want %v", pkg, monorepoOnlyTests[pkg], names)
+func selfTestStandaloneZeroSkipExecution() error {
+	for _, args := range [][]string{standaloneGoTestArgs(), standaloneWebTestArgs()} {
+		if !hasArg(args, "-race") {
+			return fmt.Errorf("standalone test args %v missing -race", args)
+		}
+		if hasArg(args, "-skip") || hasArgPrefix(args, "-skip=") {
+			return fmt.Errorf("standalone test args %v must not skip tests", args)
 		}
 	}
-	serverSkip := regexp.MustCompile(standaloneSkipPattern(standaloneModule + "/server"))
-	if !serverSkip.MatchString("TestNibServerCLIRejectsLegacyBlobPrefixFlags") {
-		return errors.New("server skip pattern does not match the named monorepo-only test")
-	}
-	if serverSkip.MatchString("TestNewImplicitParentDependency") {
-		return errors.New("a new implicit parent dependency would be silently skipped")
-	}
-	if got := standaloneSkipPattern(standaloneModule + "/other"); got != "" {
-		return fmt.Errorf("unclassified package skip pattern = %q, want empty", got)
+	if got := envValue(offlineEnv(), "GOFLAGS"); got != "" {
+		return fmt.Errorf("offline env GOFLAGS = %q, want empty", got)
 	}
 	webArgs := standaloneWebTestArgs()
-	if !hasArg(webArgs, "./webui/...") || !hasArg(webArgs, "./server/...") ||
-		!hasArg(webArgs, standaloneSkipPattern(standaloneModule+"/server")) {
-		return fmt.Errorf("web test args = %v, want webui/server patterns and exact server skip", webArgs)
+	if !hasArg(webArgs, "./webui/...") || !hasArg(webArgs, "./server/...") {
+		return fmt.Errorf("web test args = %v, want webui/server patterns", webArgs)
 	}
-	plan := planStandalonePackages([]string{
+	packages := []string{
 		standaloneModule + "/actor/registry",
-		standaloneModule + "/actor/relay",
-		standaloneModule + "/other",
-	})
-	if !slices.Equal(plan.bulk, []string{standaloneModule + "/other"}) ||
-		!slices.Equal(plan.skippedPackages, []string{standaloneModule + "/actor/registry"}) ||
-		plan.relay != relayPackagePath {
-		return fmt.Errorf("standalone package plan = %+v", plan)
+		relayPackagePath,
+		standaloneModule + "/cmd/nib",
+		standaloneModule + "/server",
 	}
-	return selfTestMonorepoOnlyExecution()
-}
-
-func selfTestMonorepoOnlyExecution() error {
-	root := filepath.Join(os.TempDir(), "nib-monorepo-only-self-test")
-	var calls []webRunCall
-	run := func(dir string, env []string, name string, args ...string) error {
-		calls = append(calls, webRunCall{dir: dir, name: name, args: append([]string(nil), args...)})
-		return nil
+	plan := planStandalonePackages(packages)
+	wantBulk := []string{
+		standaloneModule + "/actor/registry",
+		standaloneModule + "/cmd/nib",
+		standaloneModule + "/server",
 	}
-	if err := runMonorepoOnlyChecksWith(root, offlineEnv(), run); err != nil {
+	if plan.relay != relayPackagePath {
+		return fmt.Errorf("relay package = %q, want %q", plan.relay, relayPackagePath)
+	}
+	if !slices.Equal(plan.bulk, wantBulk) {
+		return fmt.Errorf("bulk packages = %v, want %v", plan.bulk, wantBulk)
+	}
+	if len(plan.bulk)+1 != len(packages) {
+		return fmt.Errorf("planned %d packages, want all %d executed without skips", len(plan.bulk)+1, len(packages))
+	}
+	var calls [][]string
+	oldCommand := newExecCommand
+	newExecCommand = func(name string, args ...string) *exec.Cmd {
+		calls = append(calls, append([]string{name}, args...))
+		return exec.Command(os.Args[0])
+	}
+	defer func() { newExecCommand = oldCommand }()
+	oldStdout, oldStderr := capturedStdout, capturedStderr
+	capturedStdout, capturedStderr = io.Discard, io.Discard
+	defer func() { capturedStdout, capturedStderr = oldStdout, oldStderr }()
+	env := withEnv(offlineEnv(), "VERIFY_STANDALONE_HELPER", "ok")
+	if err := runStandalonePackages(".", env, packages); err != nil {
 		return err
 	}
-	if len(calls) != len(monorepoOnlyTests) {
-		return fmt.Errorf("monorepo-only commands = %d, want %d", len(calls), len(monorepoOnlyTests))
+	if len(calls) != 2 {
+		return fmt.Errorf("standalone go test invocations = %d, want 2 (bulk + relay)", len(calls))
 	}
 	for _, call := range calls {
-		if call.dir != root || call.name != "go" {
-			return fmt.Errorf("monorepo-only command = %s in %s, want go in %s", call.name, call.dir, root)
+		if call[0] != "go" {
+			return fmt.Errorf("standalone command = %q, want go", call[0])
 		}
-		if !hasArg(call.args, "-run") || !hasArgPrefix(call.args, "./nib/") {
-			return fmt.Errorf("monorepo-only args = %v, want -run and ./nib/...", call.args)
+		args := call[1:]
+		if len(args) < 2 || args[0] != "test" || !hasArg(args, "-race") || !hasArg(args, "-count=1") {
+			return fmt.Errorf("standalone go args = %v, want test -race -count=1", args)
 		}
+		if hasArg(args, "-skip") || hasArgPrefix(args, "-skip=") {
+			return fmt.Errorf("standalone go args = %v must not skip tests", args)
+		}
+	}
+	for _, pkg := range wantBulk {
+		if !hasArg(calls[0][1:], pkg) {
+			return fmt.Errorf("bulk go args = %v missing package %s", calls[0][1:], pkg)
+		}
+	}
+	if !hasArg(calls[1][1:], relayPackagePath) {
+		return fmt.Errorf("relay go args = %v missing package %s", calls[1][1:], relayPackagePath)
+	}
+	return nil
+}
+
+func selfTestTypeScriptDepsOffline() error {
+	preprovisioned, err := os.MkdirTemp("", "nib-selftest-ts-deps-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(preprovisioned) }()
+	if err := writeSelfTestFiles(preprovisioned, map[string]string{
+		"@grpc/grpc-js/package.json": `{"name":"@grpc/grpc-js"}`,
+	}); err != nil {
+		return err
+	}
+	workBase, err := os.MkdirTemp("", "nib-selftest-ts-work-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(workBase) }()
+	tmpDir := filepath.Join(workBase, "repo")
+	sdkDir := filepath.Join(tmpDir, "sdk", "typescript")
+	if err := writeSelfTestFiles(sdkDir, map[string]string{
+		"package.json":      `{"name":"@nib/harness-sdk"}`,
+		"package-lock.json": `{"name":"@nib/harness-sdk","lockfileVersion":3,"packages":{"":{"name":"@nib/harness-sdk"}}}`,
+	}); err != nil {
+		return err
+	}
+	env := withEnv(offlineEnv(), typeScriptNodeModulesEnv, preprovisioned)
+	if err := prepareStandaloneTypeScriptDeps(tmpDir, env); err != nil {
+		return fmt.Errorf("preprovisioned offline deps rejected: %w", err)
+	}
+	got, err := os.ReadFile(filepath.Join(sdkDir, "node_modules", "@grpc", "grpc-js", "package.json"))
+	if err != nil {
+		return fmt.Errorf("preprovisioned deps not installed: %w", err)
+	}
+	if string(got) != `{"name":"@grpc/grpc-js"}` {
+		return fmt.Errorf("installed dependency marker = %q", got)
+	}
+	missingBase, err := os.MkdirTemp("", "nib-selftest-ts-missing-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(missingBase) }()
+	missingTmp := filepath.Join(missingBase, "repo")
+	missingSDK := filepath.Join(missingTmp, "sdk", "typescript")
+	if err := writeSelfTestFiles(missingSDK, map[string]string{
+		"package.json":      `{"name":"@nib/harness-sdk","dependencies":{"@grpc/grpc-js":"^1.12.6"}}`,
+		"package-lock.json": `{"name":"@nib/harness-sdk","lockfileVersion":3,"requires":true,"packages":{"":{"name":"@nib/harness-sdk","dependencies":{"@grpc/grpc-js":"^1.12.6"}},"node_modules/@grpc/grpc-js":{"version":"1.12.6","resolved":"https://registry.npmjs.org/@grpc/grpc-js/-/grpc-js-1.12.6.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}}`,
+	}); err != nil {
+		return err
+	}
+	emptyCache := filepath.Join(missingBase, "npm-cache")
+	if err := os.MkdirAll(emptyCache, 0o755); err != nil {
+		return err
+	}
+	userConfig := filepath.Join(missingBase, "empty.npmrc")
+	globalConfig := filepath.Join(missingBase, "empty-global.npmrc")
+	for _, path := range []string{userConfig, globalConfig} {
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			return err
+		}
+	}
+	missingEnv := isolatedNPMEnv(offlineEnv(), emptyCache, userConfig, globalConfig)
+	err = prepareStandaloneTypeScriptDeps(missingTmp, missingEnv)
+	if err == nil {
+		return errors.New("missing offline TypeScript deps were accepted")
+	}
+	lower := strings.ToLower(err.Error())
+	for _, want := range []string{"echo-harness", "unavailable"} {
+		if !strings.Contains(lower, want) {
+			return fmt.Errorf("missing deps error %q missing %q", err, want)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(missingSDK, "node_modules")); !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("missing deps left node_modules behind: %v", statErr)
+	}
+	return nil
+}
+
+func selfTestTypeScriptDepsOfflineDefault() error {
+	base, err := os.MkdirTemp("", "nib-selftest-ts-offline-default-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(base) }()
+
+	tarball, integrity, err := makeSelfTestNPMTarball("qc-dep", "1.0.0")
+	if err != nil {
+		return err
+	}
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(tarball)
+	}))
+	defer server.Close()
+
+	manifest := map[string]any{
+		"name":         "qc-sdk",
+		"version":      "1.0.0",
+		"dependencies": map[string]string{"qc-dep": "1.0.0"},
+	}
+	lock := map[string]any{
+		"name":            "qc-sdk",
+		"version":         "1.0.0",
+		"lockfileVersion": 3,
+		"requires":        true,
+		"packages": map[string]any{
+			"": map[string]any{
+				"name":         "qc-sdk",
+				"version":      "1.0.0",
+				"dependencies": map[string]string{"qc-dep": "1.0.0"},
+			},
+			"node_modules/qc-dep": map[string]any{
+				"version":   "1.0.0",
+				"resolved":  server.URL + "/qc-dep-1.0.0.tgz",
+				"integrity": integrity,
+			},
+		},
+	}
+	manifestRaw, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	lockRaw, err := json.Marshal(lock)
+	if err != nil {
+		return err
+	}
+	tmpDir := filepath.Join(base, "repo")
+	sdkDir := filepath.Join(tmpDir, "sdk", "typescript")
+	if err := writeSelfTestFiles(sdkDir, map[string]string{
+		"package.json":      string(manifestRaw),
+		"package-lock.json": string(lockRaw),
+	}); err != nil {
+		return err
+	}
+	userConfig := filepath.Join(base, "empty.npmrc")
+	globalConfig := filepath.Join(base, "empty-global.npmrc")
+	for _, path := range []string{userConfig, globalConfig} {
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			return err
+		}
+	}
+	emptyCache := filepath.Join(base, "empty-cache")
+	if err := os.MkdirAll(emptyCache, 0o755); err != nil {
+		return err
+	}
+	err = prepareStandaloneTypeScriptDeps(tmpDir, isolatedNPMEnv(offlineEnv(), emptyCache, userConfig, globalConfig))
+	if err == nil {
+		return errors.New("offline preparation succeeded with an empty cache")
+	}
+	lower := strings.ToLower(err.Error())
+	for _, want := range []string{"echo-harness", "unavailable"} {
+		if !strings.Contains(lower, want) {
+			return fmt.Errorf("offline preparation error %q missing %q", err, want)
+		}
+	}
+	if hits.Load() != 0 {
+		return fmt.Errorf("offline preparation made %d HTTP request(s)", hits.Load())
+	}
+	if _, statErr := os.Stat(filepath.Join(sdkDir, "node_modules")); !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("failed offline preparation left node_modules behind: %v", statErr)
+	}
+	if _, nodeErr := exec.LookPath("node"); nodeErr != nil {
+		return nil
+	}
+	if !strings.Contains(err.Error(), typeScriptNodeModulesEnv) {
+		return fmt.Errorf("offline preparation error %q missing actionable %s guidance", err, typeScriptNodeModulesEnv)
+	}
+	npm := npmExecutableFor(runtime.GOOS)
+	if _, npmErr := exec.LookPath(npm); npmErr != nil {
+		return nil
+	}
+	if !strings.Contains(lower, "offline") || !strings.Contains(err.Error(), "NIB_TYPESCRIPT_NPM_ONLINE") {
+		return fmt.Errorf("offline preparation error %q missing offline/online opt-in guidance", err)
+	}
+	cacheDir := filepath.Join(base, "populated-cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return err
+	}
+	populateDir := filepath.Join(base, "populate")
+	if err := writeSelfTestFiles(populateDir, map[string]string{
+		"package.json":      string(manifestRaw),
+		"package-lock.json": string(lockRaw),
+	}); err != nil {
+		return err
+	}
+	populateEnv := withEnv(isolatedNPMEnv(offlineEnv(), cacheDir, userConfig, globalConfig), "npm_config_offline", "false")
+	name, fullArgs := npmInvocation(runtime.GOOS, npm, "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline")
+	populateCmd := newExecCommand(name, fullArgs...)
+	populateCmd.Dir = populateDir
+	populateCmd.Env = populateEnv
+	if out, populateErr := populateCmd.CombinedOutput(); populateErr != nil {
+		return fmt.Errorf("populate npm cache from local registry: %w\n%s", populateErr, out)
+	}
+	hitsBefore := hits.Load()
+	if hitsBefore == 0 {
+		return errors.New("cache population did not contact the local registry")
+	}
+	if err := prepareStandaloneTypeScriptDeps(tmpDir, isolatedNPMEnv(offlineEnv(), cacheDir, userConfig, globalConfig)); err != nil {
+		return fmt.Errorf("cached offline TypeScript deps rejected: %w", err)
+	}
+	if hits.Load() != hitsBefore {
+		return fmt.Errorf("cached offline preparation made %d HTTP request(s)", hits.Load()-hitsBefore)
+	}
+	if _, err := os.Stat(filepath.Join(sdkDir, "node_modules", "qc-dep", "package.json")); err != nil {
+		return fmt.Errorf("cached offline preparation did not install qc-dep: %w", err)
+	}
+	return nil
+}
+
+func isolatedNPMEnv(base []string, cacheDir, userConfig, globalConfig string) []string {
+	env := make([]string, 0, len(base)+6)
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		lowerKey := strings.ToLower(key)
+		if ok && (strings.HasPrefix(lowerKey, "npm_config_") || strings.HasPrefix(lowerKey, "nib_typescript_")) {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = withEnv(env, "npm_config_cache", cacheDir)
+	env = withEnv(env, "npm_config_userconfig", userConfig)
+	env = withEnv(env, "npm_config_globalconfig", globalConfig)
+	env = withEnv(env, "npm_config_fetch_retries", "0")
+	env = withEnv(env, "npm_config_update_notifier", "false")
+	env = withEnv(env, "NO_PROXY", "127.0.0.1,localhost")
+	return env
+}
+
+func makeSelfTestNPMTarball(name, version string) ([]byte, string, error) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	files := []struct {
+		path    string
+		content string
+	}{
+		{"package/package.json", fmt.Sprintf(`{"name":%q,"version":%q,"main":"index.js"}`, name, version)},
+		{"package/index.js", "module.exports = {};\n"},
+	}
+	for _, file := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: file.path, Mode: 0o644, Size: int64(len(file.content))}); err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return nil, "", err
+		}
+		if _, err := tw.Write([]byte(file.content)); err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return nil, "", err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return nil, "", err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, "", err
+	}
+	sum := sha512.Sum512(buf.Bytes())
+	return buf.Bytes(), "sha512-" + base64.StdEncoding.EncodeToString(sum[:]), nil
+}
+
+func selfTestOfflineEnvNoTestFilters() error {
+	base, err := os.MkdirTemp("", "nib-selftest-goflags-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(base) }()
+	moduleDir := filepath.Join(base, "module")
+	if err := writeSelfTestFiles(moduleDir, map[string]string{
+		"go.mod": "module example.com/goflags\n\ngo 1.27.3\n",
+		"coverage_test.go": `package goflags
+import "testing"
+func TestRequiredCoverage(t *testing.T) { t.Log("QC_REQUIRED_TEST_EXECUTED") }
+`,
+	}); err != nil {
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		filter string
+	}{
+		{"inherited skip", "-skip=^TestRequiredCoverage$"},
+		{"inherited run no match", "-run=^NoSuchTest$"},
+	} {
+		if err := withProcessEnv("GOFLAGS", tc.filter, func() error {
+			return runFilteredGoSentinel(moduleDir, offlineEnv(), tc.name)
+		}); err != nil {
+			return err
+		}
+	}
+	goEnvFile := filepath.Join(base, "go.env")
+	if err := withProcessEnv("GOENV", goEnvFile, func() error {
+		writeCmd := newExecCommand("go", "env", "-w", "GOFLAGS=-skip=^TestRequiredCoverage$")
+		writeCmd.Env = withEnv(offlineEnv(), "GOENV", goEnvFile)
+		if out, err := writeCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("go env -w GOFLAGS: %w\n%s", err, out)
+		}
+		return runFilteredGoSentinel(moduleDir, offlineEnv(), "go env -w skip")
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runFilteredGoSentinel(moduleDir string, env []string, name string) error {
+	cmd := newExecCommand("go", "test", "-v", "-count=1", ".")
+	cmd.Dir = moduleDir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s: go test failed: %w\n%s", name, err, out)
+	}
+	if !strings.Contains(string(out), "QC_REQUIRED_TEST_EXECUTED") || strings.Contains(string(out), "no tests to run") {
+		return fmt.Errorf("%s: sentinel test did not execute:\n%s", name, out)
 	}
 	return nil
 }
