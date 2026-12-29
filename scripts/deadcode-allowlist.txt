@@ -1,4 +1,4 @@
-# Explicit deadcode allowlist for `deadcode ./cmd/sofa ./cmd/nib`.
+# Explicit deadcode allowlist for `deadcode ./cmd/sofa ./nib/cmd/nib`.
 #
 # The quality gate (scripts/check-go-quality.go) fails when:
 #   * an unreachable function is observed that is not listed below, or

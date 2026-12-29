@@ -241,9 +241,6 @@ func sofaParentMarkers(dir string) []string {
 	if raw, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil && goModHasModule(string(raw), monorepoModule) {
 		markers = append(markers, "sofa go.mod")
 	}
-	if pathExists(filepath.Join(dir, "cmd", "nib")) {
-		markers = append(markers, "cmd/nib")
-	}
 	if matches, _ := filepath.Glob(filepath.Join(dir, "plugins", "sofa-harness-*")); len(matches) > 0 {
 		markers = append(markers, "plugins/sofa-harness-*")
 	}
@@ -469,7 +466,7 @@ func rewriteStandaloneReplace(line string) (rewritten string, keep, isSDK bool) 
 }
 
 // monorepoOnlyTests lists the exact pre-existing integration tests that need the
-// parent sofa checkout (its module root, plugins tree, cmd/nib, or TLA proofs).
+// parent sofa checkout (its module root, plugins tree, or TLA proofs).
 // The standalone run skips only these exact names and executes every other test
 // in the same packages, so a new implicit parent dependency still fails.
 var monorepoOnlyTests = map[string][]string{
@@ -1770,7 +1767,6 @@ func selfTestStandaloneParentIsolation() error {
 	for _, tc := range []struct{ name, marker string }{
 		{"sofa go.mod", "gomod"},
 		{"plugins tree", "plugins"},
-		{"cmd/nib tree", "cmd"},
 	} {
 		if err := selfTestRejectParentMarker(base, tc.name, tc.marker); err != nil {
 			return err
@@ -1799,10 +1795,6 @@ func selfTestRejectParentMarker(base, name, marker string) error {
 		}
 	case "plugins":
 		if err := writeSelfTestFiles(filepath.Join(parent, "plugins", "sofa-harness-codex"), map[string]string{"go.mod": "module example.com/plugin\n"}); err != nil {
-			return err
-		}
-	case "cmd":
-		if err := writeSelfTestFiles(filepath.Join(parent, "cmd", "nib"), map[string]string{"main.go": "package main\n"}); err != nil {
 			return err
 		}
 	}

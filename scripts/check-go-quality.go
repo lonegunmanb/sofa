@@ -68,12 +68,12 @@ const (
 // version is resolved through `go run`.
 func deadcodeArgs() (string, []string) {
 	if bin, err := exec.LookPath("deadcode"); err == nil {
-		return bin, []string{"./cmd/sofa", "./cmd/nib"}
+		return bin, []string{"./cmd/sofa", "./nib/cmd/nib"}
 	}
-	return "go", []string{"run", deadcodeFallbackTool, "./cmd/sofa", "./cmd/nib"}
+	return "go", []string{"run", deadcodeFallbackTool, "./cmd/sofa", "./nib/cmd/nib"}
 }
 
-// runDeadcodeCheck runs `deadcode ./cmd/sofa ./cmd/nib` and fails when an
+// runDeadcodeCheck runs `deadcode ./cmd/sofa ./nib/cmd/nib` and fails when an
 // unlisted unreachable function appears or an allowlist entry is stale.
 func runDeadcodeCheck(env []string) error {
 	bin, args := deadcodeArgs()

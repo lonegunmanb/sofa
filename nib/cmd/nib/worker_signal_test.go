@@ -333,7 +333,9 @@ func signalTestWorkerCommand(t *testing.T, opts signalWorkerOptions, exe, addr, 
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Env = append(cmd.Environ(), signalTestRole+"="+role, signalTestRPC+"="+rpcAddr, signalTestPID+"="+pidPath,
-		envWorkerExecutorPlugins+"=", envWorkerTaints+"=", "DAPR_API_TOKEN=", "NIB_REDIS_HOST=")
+		envWorkerExecutorPlugins+"=", envWorkerExecutorPluginsCompat+"=",
+		envWorkerTaints+"=", envWorkerTaintsCompat+"=",
+		envWorkerHostHelperPlugins+"=", "DAPR_API_TOKEN=", "NIB_REDIS_HOST=")
 	return cmd
 }
 

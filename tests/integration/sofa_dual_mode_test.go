@@ -593,7 +593,7 @@ func TestSofaDualModeExternalNibEndpointRealRun(t *testing.T) {
 	defer cancel()
 
 	sofaBin := buildBinary(t, "./cmd/sofa", "sofa")
-	nibBin := buildBinary(t, "./cmd/nib", "nib")
+	nibBin := buildBinary(t, "./nib/cmd/nib", "nib")
 	executorBin := buildBinary(t, "./cmd/sofa-executor", "sofa-executor")
 	repoDir := initBareRepo(t)
 	hclDir := writeDualModeWorkflow(t, repoDir)
@@ -647,6 +647,8 @@ func TestSofaDualModeExternalNibEndpointRealRun(t *testing.T) {
 		"--arch", platformKey(),
 		"--allow-host-sandbox",
 		"--executor-plugin", executorBin,
+		"--host-helper-plugin", "git-credential=" + executorBin,
+		"--host-helper-legacy-git-scope",
 		"--blob-dir", sharedBlobDir,
 	}, workerEnv)
 	worker := waitWorkerRegistered(t, nibURL, nibToken, nibProc)

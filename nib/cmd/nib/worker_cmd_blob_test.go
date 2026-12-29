@@ -48,7 +48,13 @@ const (
 
 func clearWorkerBlobEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"NIB_SERVER_URL", "NIB_SERVER_TOKEN", "NIB_BLOB_SIGNING_KEY", envWorkerExecutorPlugins, envWorkerTaints, envWorkerSecretAllowedNamespaces, envWorkerSecretSharedSources} {
+	for _, name := range []string{
+		"NIB_SERVER_URL", "NIB_SERVER_TOKEN", "NIB_BLOB_SIGNING_KEY",
+		envWorkerExecutorPlugins, envWorkerExecutorPluginsCompat,
+		envWorkerTaints, envWorkerTaintsCompat,
+		envWorkerHostHelperPlugins,
+		envWorkerSecretAllowedNamespaces, envWorkerSecretSharedSources,
+	} {
 		t.Setenv(name, "")
 	}
 }
