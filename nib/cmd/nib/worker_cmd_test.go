@@ -21,7 +21,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
-	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 )
 
 func TestWorkerMaxConcurrencyFlagDefaultsToResourceDriven(t *testing.T) {
@@ -286,13 +285,94 @@ func TestNewWorkerSecretResolverAppliesNamespacePolicy(t *testing.T) {
 	require.ErrorIs(t, err, secrets.ErrOwnerUnauthorized)
 }
 
-func TestWorkerHostHelpersIncludeHostHelperScope(t *testing.T) {
-	helpers := workerHostHelpers()
-	registration, ok := helpers[githosthelper.HelperName]
+func TestWorkerHostHelpersDefaultToEmpty(t *testing.T) {
+	t.Setenv(envWorkerHostHelperPlugins, "")
+	helpers, err := resolveWorkerHostHelpers(nil, false, false)
+	require.NoError(t, err)
+	assert.Empty(t, helpers)
+}
+
+func TestWorkerHostHelperPluginFlagWiresExternalBinaryAndScopes(t *testing.T) {
+	t.Setenv(envWorkerHostHelperPlugins, "env-helper=/env/bin")
+	helpers, err := resolveWorkerHostHelpers(
+		[]string{"git-credential=/opt/sofa/sofa-executor"},
+		true,
+		false,
+	)
+	require.NoError(t, err)
+	require.Len(t, helpers, 1)
+	registration, ok := helpers["git-credential"]
 	require.True(t, ok)
-	require.NotNil(t, registration.Helper)
-	assert.Contains(t, registration.Scopes, model.SecretScopeGitCredHelper)
-	assert.Contains(t, registration.Scopes, model.SecretScopeHostHelper)
+	assert.Nil(t, registration.Helper)
+	assert.Equal(t, "/opt/sofa/sofa-executor", registration.ExternalBinary)
+	assert.Equal(t, []string{model.SecretScopeHostHelper}, registration.Scopes)
+
+	legacy, err := resolveWorkerHostHelpers(
+		[]string{"git-credential=/opt/sofa/sofa-executor"},
+		true,
+		true,
+	)
+	require.NoError(t, err)
+	legacyRegistration, ok := legacy["git-credential"]
+	require.True(t, ok)
+	assert.ElementsMatch(t, []string{model.SecretScopeHostHelper, model.SecretScopeGitCredHelper}, legacyRegistration.Scopes)
+}
+
+func TestWorkerHostHelperPluginsEnvAndParsing(t *testing.T) {
+	t.Setenv(envWorkerHostHelperPlugins, "git-credential=/env/bin, helper-two=/env/two")
+	helpers, err := resolveWorkerHostHelpers(nil, false, false)
+	require.NoError(t, err)
+	require.Len(t, helpers, 2)
+	assert.Equal(t, "/env/bin", helpers["git-credential"].ExternalBinary)
+	assert.Equal(t, "/env/two", helpers["helper-two"].ExternalBinary)
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"missing separator", "git-credential"},
+		{"empty name", "=/bin/helper"},
+		{"empty binary", "git-credential="},
+		{"invalid name", "Git_Credential=/bin/helper"},
+		{"empty entry", "git-credential=/bin/helper,"},
+		{"conflicting duplicate", "git-credential=/bin/a,git-credential=/bin/b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseHostHelperPlugins([]string{tc.value}, "test")
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestWorkerEnvCompatibilityFallback(t *testing.T) {
+	t.Run("taints prefer NIB_WORKER_TAINTS", func(t *testing.T) {
+		t.Setenv(envWorkerTaints, "gpu")
+		t.Setenv(envWorkerTaintsCompat, "legacy")
+		got, err := resolveWorkerTaints(nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"gpu"}, got)
+	})
+	t.Run("taints fall back to SOFA_WORKER_TAINTS", func(t *testing.T) {
+		unsetEnvForTest(t, envWorkerTaints)
+		t.Setenv(envWorkerTaintsCompat, "legacy")
+		got, err := resolveWorkerTaints(nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"legacy"}, got)
+	})
+	t.Run("executor plugins prefer NIB_WORKER_EXECUTOR_PLUGINS", func(t *testing.T) {
+		t.Setenv(envWorkerExecutorPlugins, "/nib/plugin")
+		t.Setenv(envWorkerExecutorPluginsCompat, "/legacy/plugin")
+		got, err := resolveWorkerExecutorPlugins(nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/nib/plugin"}, got)
+	})
+	t.Run("executor plugins fall back to SOFA_WORKER_EXECUTOR_PLUGINS", func(t *testing.T) {
+		unsetEnvForTest(t, envWorkerExecutorPlugins)
+		t.Setenv(envWorkerExecutorPluginsCompat, "/legacy/plugin")
+		got, err := resolveWorkerExecutorPlugins(nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/legacy/plugin"}, got)
+	})
 }
 
 func postWorkerJSON(t *testing.T, h http.Handler, path string, body any) *httptest.ResponseRecorder {

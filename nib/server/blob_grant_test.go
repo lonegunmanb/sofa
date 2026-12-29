@@ -565,6 +565,7 @@ func TestBlobLegacyReadPrefixConfigDeepCopies(t *testing.T) {
 
 func TestNibServerCLIRejectsLegacyBlobPrefixFlags(t *testing.T) {
 	binary := buildNibCLIForGrantTest(t)
+	root, _ := nibCLIRootAndPackage(t)
 	for _, flag := range []string{"*=runs/", "team=ns/"} {
 		t.Run(flag, func(t *testing.T) {
 			state := t.TempDir()
@@ -577,7 +578,7 @@ func TestNibServerCLIRejectsLegacyBlobPrefixFlags(t *testing.T) {
 			// The CLI is a main package and cannot be imported across the nib boundary.
 			cmd := exec.CommandContext(ctx, binary, "server", "--dev", "--auth-principals-file=",
 				"--state-dir", state, "--blob-dir", blockedStore, "--blob-legacy-read-prefix", "other=runs/", "--blob-legacy-read-prefix", flag)
-			cmd.Dir = filepath.Join("..", "..")
+			cmd.Dir = root
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, ctx.Err())
 			require.Error(t, err)
@@ -590,18 +591,38 @@ func TestNibServerCLIRejectsLegacyBlobPrefixFlags(t *testing.T) {
 
 func buildNibCLIForGrantTest(t *testing.T) string {
 	t.Helper()
+	root, pkg := nibCLIRootAndPackage(t)
 	binary := filepath.Join(t.TempDir(), "nib-server-test-bin")
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", binary, "./cmd/nib")
-	cmd.Dir = filepath.Join("..", "..")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", binary, pkg)
+	cmd.Dir = root
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, ctx.Err())
 	require.NoError(t, err, string(output))
 	return binary
+}
+
+func nibCLIRootAndPackage(t *testing.T) (string, string) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	for _, root := range []string{
+		filepath.Clean(filepath.Join(cwd, "..", "..")),
+		filepath.Clean(filepath.Join(cwd, "..")),
+	} {
+		if info, statErr := os.Stat(filepath.Join(root, "nib", "cmd", "nib")); statErr == nil && info.IsDir() {
+			return root, "./nib/cmd/nib"
+		}
+		if info, statErr := os.Stat(filepath.Join(root, "cmd", "nib")); statErr == nil && info.IsDir() {
+			return root, "./cmd/nib"
+		}
+	}
+	t.Fatalf("could not locate nib CLI package above %s", cwd)
+	return "", ""
 }
 
 type delayedAWSCredentials struct {

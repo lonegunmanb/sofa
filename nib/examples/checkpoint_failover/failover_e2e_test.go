@@ -840,7 +840,7 @@ func newFailoverEnv(t *testing.T) *failoverEnv {
 			dumpFailureLogs(t, filepath.Join(root, "logs"))
 		}
 	})
-	env.nibBin = env.buildBinary("nib", "./cmd/nib")
+	env.nibBin = env.buildBinary("nib", nibCLIPackage(env.repoRoot))
 	env.clientBin = env.buildBinary("checkpoint-client", "./nib/examples/checkpoint_failover/cmd/client")
 	env.schedulerAddr = env.startScheduler()
 	return env
@@ -860,6 +860,21 @@ func (e *failoverEnv) buildBinary(name, pkg string) string {
 		e.t.Fatalf("go build %s failed: %v\n%s", pkg, err, combined)
 	}
 	return output
+}
+
+func nibCLIPackage(root string) string {
+	for _, candidate := range []struct {
+		dir string
+		pkg string
+	}{
+		{filepath.Join(root, "nib", "cmd", "nib"), "./nib/cmd/nib"},
+		{filepath.Join(root, "cmd", "nib"), "./cmd/nib"},
+	} {
+		if info, err := os.Stat(candidate.dir); err == nil && info.IsDir() {
+			return candidate.pkg
+		}
+	}
+	return "./nib/cmd/nib"
 }
 
 func (e *failoverEnv) startScheduler() string {

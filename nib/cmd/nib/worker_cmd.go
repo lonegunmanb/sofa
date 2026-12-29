@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -36,12 +37,14 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/executor/container"
 	processexecutor "github.com/lonegunmanb/sofa/nib/worker/executor/process"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
-	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 )
 
 const (
-	envWorkerTaints                  = "SOFA_WORKER_TAINTS"
-	envWorkerExecutorPlugins         = "SOFA_WORKER_EXECUTOR_PLUGINS"
+	envWorkerTaints                  = "NIB_WORKER_TAINTS"
+	envWorkerTaintsCompat            = "SOFA" + "_WORKER_TAINTS" // compat: legacy sofa env fallback
+	envWorkerExecutorPlugins         = "NIB_WORKER_EXECUTOR_PLUGINS"
+	envWorkerExecutorPluginsCompat   = "SOFA" + "_WORKER_EXECUTOR_PLUGINS" // compat: legacy sofa env fallback
+	envWorkerHostHelperPlugins       = "NIB_WORKER_HOST_HELPER_PLUGINS"
 	envWorkerSecretAllowedNamespaces = "NIB_SECRET_ALLOWED_NAMESPACES"
 	envWorkerSecretSharedSources     = "NIB_SECRET_SHARED_SOURCES"
 	envWorkerServerURL               = "NIB_SERVER_URL"
@@ -52,38 +55,40 @@ const (
 )
 
 type workerConfig struct {
-	id                 string
-	appID              string
-	listen             string
-	stateDir           string
-	appAPIToken        string
-	daprAPIToken       string
-	daprGRPCPort       string
-	schedulerBin       string
-	daprdBin           string
-	externalScheduler  string
-	nameResolutionDB   string
-	taintFlags         []string
-	maxConcurrency     int
-	heartbeatInterval  time.Duration
-	arch               string
-	allowHostSandbox   bool
-	memoryReserve      string
-	cpuReserve         string
-	metaFlags          []string
-	executorPlugins    []string
-	executorSocketDir  string
-	executorHandshake  time.Duration
-	redisHost          string
-	redisPassword      string
-	redisTLS           bool
-	secretAllowed      []string
-	secretShared       []string
-	serverURL          string
-	serverToken        string
-	blobSigningKey     string
-	blobLegacyPrefixes []string
-	blob               blobFlags
+	id                       string
+	appID                    string
+	listen                   string
+	stateDir                 string
+	appAPIToken              string
+	daprAPIToken             string
+	daprGRPCPort             string
+	schedulerBin             string
+	daprdBin                 string
+	externalScheduler        string
+	nameResolutionDB         string
+	taintFlags               []string
+	maxConcurrency           int
+	heartbeatInterval        time.Duration
+	arch                     string
+	allowHostSandbox         bool
+	memoryReserve            string
+	cpuReserve               string
+	metaFlags                []string
+	executorPlugins          []string
+	executorSocketDir        string
+	executorHandshake        time.Duration
+	hostHelperPlugins        []string
+	hostHelperLegacyGitScope bool
+	redisHost                string
+	redisPassword            string
+	redisTLS                 bool
+	secretAllowed            []string
+	secretShared             []string
+	serverURL                string
+	serverToken              string
+	blobSigningKey           string
+	blobLegacyPrefixes       []string
+	blob                     blobFlags
 }
 
 type workerPrepared struct {
@@ -122,7 +127,7 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.daprdBin, "daprd-bin", "", "explicit path to the daprd binary")
 	cmd.Flags().StringVar(&cfg.externalScheduler, "external-scheduler", envDefault("DAPR_SCHEDULER_ADDR"), "external Dapr scheduler host:port (env: DAPR_SCHEDULER_ADDR)")
 	cmd.Flags().StringVar(&cfg.nameResolutionDB, "name-resolution-db", "", "name resolution SQLite DB path (default <state-dir>/nameresolution.db)")
-	cmd.Flags().StringSliceVar(&cfg.taintFlags, "taint", nil, "startup taint (repeatable or comma-separated; env: SOFA_WORKER_TAINTS)")
+	cmd.Flags().StringSliceVar(&cfg.taintFlags, "taint", nil, "startup taint (repeatable or comma-separated; env: NIB_WORKER_TAINTS)")
 	cmd.Flags().IntVar(&cfg.maxConcurrency, "max-concurrency", 0, "maximum concurrent task slots (0 = resource-driven with 256 safety guard)")
 	cmd.Flags().DurationVar(&cfg.heartbeatInterval, "heartbeat-interval", 0, "heartbeat interval override (default registry value)")
 	cmd.Flags().StringVar(&cfg.arch, "arch", runtime.GOARCH, "advertised CPU architecture")
@@ -131,11 +136,15 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host")
 	cmd.Flags().StringArrayVar(&cfg.metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&cfg.executorPlugins, "executor-plugin", nil,
-		"executor plugin binary path (repeatable or comma-separated; env: SOFA_WORKER_EXECUTOR_PLUGINS)")
+		"executor plugin binary path (repeatable or comma-separated; env: NIB_WORKER_EXECUTOR_PLUGINS)")
 	cmd.Flags().StringVar(&cfg.executorSocketDir, "executor-socket-dir", "",
 		"directory for host-local executor UDS endpoints (default short temp dir)")
 	cmd.Flags().DurationVar(&cfg.executorHandshake, "executor-handshake-timeout", defaultExecutorHandshake,
 		"timeout for external executor plugin handshakes")
+	cmd.Flags().StringArrayVar(&cfg.hostHelperPlugins, "host-helper-plugin", nil,
+		"host helper plugin (<name>=<binary>, repeatable or comma-separated; env: NIB_WORKER_HOST_HELPER_PLUGINS)")
+	cmd.Flags().BoolVar(&cfg.hostHelperLegacyGitScope, "host-helper-legacy-git-scope", false,
+		"also grant the legacy git_cred_helper secret scope to registered host helpers")
 	cmd.Flags().StringVar(&cfg.redisHost, "redis-host", envDefault("NIB_REDIS_HOST"), "Redis host:port for cluster pubsub.redis (env: NIB_REDIS_HOST; empty keeps pubsub.in-memory)")
 	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
 	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
@@ -371,11 +380,11 @@ func resolveWorkerTaints(flagValues []string, flagChanged bool) ([]string, error
 		}
 		return parseWorkerTaints(flagValues, "--taint")
 	}
-	raw, ok := lookupWorkerTaintEnv()
+	raw, source, ok := lookupWorkerTaintEnv()
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	return parseWorkerTaints([]string{raw}, envWorkerTaints)
+	return parseWorkerTaints([]string{raw}, source)
 }
 
 func parseWorkerTaints(values []string, source string) ([]string, error) {
@@ -621,6 +630,14 @@ func newTaskWorker(
 	if err != nil {
 		return nil, err
 	}
+	hostHelpers, err := resolveWorkerHostHelpers(
+		cfg.hostHelperPlugins,
+		cmd != nil && cmd.Flags().Changed("host-helper-plugin"),
+		cfg.hostHelperLegacyGitScope,
+	)
+	if err != nil {
+		return nil, err
+	}
 	executors, err := buildWorkerExecutors(ctx, cmd, cfg, prep)
 	if err != nil {
 		return nil, err
@@ -651,7 +668,7 @@ func newTaskWorker(
 		BlobLegacyReadPrefixes:   prep.blobLegacyPrefixes,
 		EnforceNamespaceBlobKeys: prep.enforceNamespaceBlobKeys,
 		SecretResolver:           newWorkerSecretResolver(prep),
-		HostHelpers:              workerHostHelpers(),
+		HostHelpers:              hostHelpers,
 		SandboxEngine:            sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
 		SandboxPolicy:            sandboxPolicy,
 		Warnf:                    func(format string, args ...any) { warnWorkerWriter(warnWriter, format, args...) },
@@ -830,13 +847,71 @@ func newWorkerSecretResolver(prep *workerPrepared) secrets.SecretResolver {
 	})
 }
 
-func workerHostHelpers() map[string]worker.HostHelperRegistration {
-	return map[string]worker.HostHelperRegistration{
-		githosthelper.HelperName: {
-			Scopes: []string{model.SecretScopeGitCredHelper, model.SecretScopeHostHelper},
-			Helper: githosthelper.New(),
-		},
+var hostHelperPluginNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}\z`)
+
+func resolveWorkerHostHelpers(
+	flagValues []string,
+	flagChanged bool,
+	legacyGitScope bool,
+) (map[string]worker.HostHelperRegistration, error) {
+	raw := flagValues
+	source := "--host-helper-plugin"
+	if !flagChanged {
+		value, ok := os.LookupEnv(envWorkerHostHelperPlugins)
+		if !ok || strings.TrimSpace(value) == "" {
+			return nil, nil
+		}
+		raw = []string{value}
+		source = envWorkerHostHelperPlugins
 	}
+	plugins, err := parseHostHelperPlugins(raw, source)
+	if err != nil {
+		return nil, err
+	}
+	if len(plugins) == 0 {
+		return nil, nil
+	}
+	scopes := []string{model.SecretScopeHostHelper}
+	if legacyGitScope {
+		scopes = append(scopes, model.SecretScopeGitCredHelper)
+	}
+	helpers := make(map[string]worker.HostHelperRegistration, len(plugins))
+	for name, binary := range plugins {
+		helpers[name] = worker.HostHelperRegistration{
+			Scopes:         append([]string(nil), scopes...),
+			ExternalBinary: binary,
+		}
+	}
+	return helpers, nil
+}
+
+func parseHostHelperPlugins(values []string, source string) (map[string]string, error) {
+	plugins := make(map[string]string, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			entry := strings.TrimSpace(part)
+			if entry == "" {
+				return nil, fmt.Errorf("%s contains an empty host helper plugin entry", source)
+			}
+			name, binary, ok := strings.Cut(entry, "=")
+			name = strings.TrimSpace(name)
+			binary = strings.TrimSpace(binary)
+			if !ok || name == "" || binary == "" {
+				return nil, fmt.Errorf("%s entry %q must be <name>=<binary>", source, entry)
+			}
+			if !hostHelperPluginNamePattern.MatchString(name) {
+				return nil, fmt.Errorf("%s contains invalid host helper name %q", source, name)
+			}
+			if existing, duplicate := plugins[name]; duplicate {
+				if existing == binary {
+					continue
+				}
+				return nil, fmt.Errorf("%s defines host helper %q more than once", source, name)
+			}
+			plugins[name] = binary
+		}
+	}
+	return plugins, nil
 }
 
 func buildWorkerExecutors(
@@ -879,11 +954,11 @@ func resolveWorkerExecutorPlugins(flagValues []string, flagChanged bool) ([]stri
 	if flagChanged {
 		return parseExecutorPlugins(flagValues, "--executor-plugin")
 	}
-	raw, ok := os.LookupEnv(envWorkerExecutorPlugins)
+	raw, source, ok := lookupWorkerExecutorPluginsEnv()
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	return parseExecutorPlugins([]string{raw}, envWorkerExecutorPlugins)
+	return parseExecutorPlugins([]string{raw}, source)
 }
 
 func parseExecutorPlugins(values []string, source string) ([]string, error) {
@@ -973,6 +1048,18 @@ func warnWorkerWriter(writer io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(writer, "nib worker: warning: "+format+"\n", args...)
 }
 
-func lookupWorkerTaintEnv() (string, bool) {
-	return os.LookupEnv(envWorkerTaints)
+func lookupWorkerTaintEnv() (string, string, bool) {
+	if value, ok := os.LookupEnv(envWorkerTaints); ok {
+		return value, envWorkerTaints, true
+	}
+	value, ok := os.LookupEnv(envWorkerTaintsCompat)
+	return value, envWorkerTaintsCompat, ok
+}
+
+func lookupWorkerExecutorPluginsEnv() (string, string, bool) {
+	if value, ok := os.LookupEnv(envWorkerExecutorPlugins); ok {
+		return value, envWorkerExecutorPlugins, true
+	}
+	value, ok := os.LookupEnv(envWorkerExecutorPluginsCompat)
+	return value, envWorkerExecutorPluginsCompat, ok
 }
