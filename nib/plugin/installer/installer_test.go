@@ -34,9 +34,6 @@ const (
 	fixtureTimeout  = 10 * time.Second
 )
 
-// Keep the switch nonconstant so linters can check the pending assertions.
-var installerPending = true
-
 func lockedRef(ext string) model.PluginRef {
 	return model.PluginRef{Source: source, Version: "1.2.3", Assets: map[string]model.PluginAsset{
 		"linux_amd64": {SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(binaryContents))), URL: "https://" + source + "/releases/download/v1.2.3/" + binaryName + ext},
@@ -202,10 +199,6 @@ func testPlatformAndPolicy(t *testing.T) {
 			tc.mutate(&ref)
 			cache := cacheFor(t, installer.HTTPFileFetcher{Client: client})
 			got, err := cache.Ensure(t.Context(), ref, tc.goos, tc.arch)
-			if installerPending {
-				// PENDING_IMPL: reject disallowed sources and missing platforms before fetching.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Error(t, err)
 			require.Empty(t, got)
 			require.Zero(t, calls.Load())
@@ -219,10 +212,6 @@ func testAdmission(t *testing.T) {
 		online, fetcher, requests := cacheWithFetchCounts(t)
 		ref := lockedRef("")
 		installed, err := ensureLinux(t, online, ref)
-		if installerPending {
-			// PENDING_IMPL: seed a cache entry and recheck admission under a new allowlist.
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, err)
 		assertInstalled(t, online, ref, installed)
 		require.EqualValues(t, 1, fetcher.calls.Load())
@@ -240,10 +229,6 @@ func testAdmission(t *testing.T) {
 		ref := lockedRef("")
 		ref.Version = ""
 		got, err := ensureLinux(t, cache, ref)
-		if installerPending {
-			// PENDING_IMPL: Ensure validates the lock before fetching or publishing anything.
-			t.Skip("pending implementation in next worker")
-		}
 		require.Error(t, err)
 		require.Empty(t, got)
 		require.Zero(t, fetcher.calls.Load())
@@ -264,10 +249,6 @@ func testDownloadTampering(t *testing.T) {
 	cache := cacheFor(t, localFetcher{client: client})
 	ref := lockedRef("")
 	got, err := ensureLinux(t, cache, ref)
-	if installerPending {
-		// PENDING_IMPL: reject altered bytes, publish nothing, and permit a valid retry.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Error(t, err)
 	require.Empty(t, got)
 	require.EqualValues(t, 1, requests.Load())
@@ -287,10 +268,6 @@ func testCacheHitTampering(t *testing.T) {
 	cache := cacheFor(t, localFetcher{client: client})
 	ref := lockedRef("")
 	installed, err := ensureLinux(t, cache, ref)
-	if installerPending {
-		// PENDING_IMPL: populate the cache through Ensure before testing cache hits.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	assertInstalled(t, cache, ref, installed)
 	hit, err := ensureLinux(t, cache, ref)
@@ -336,10 +313,6 @@ func testPlatformCacheKeys(t *testing.T) {
 	ref.Assets["linux_arm64"] = model.PluginAsset{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(armContents))), URL: ref.Assets["linux_amd64"].URL + "/arm64"}
 	amdPath, amdErr := ensureLinux(t, cache, ref)
 	armPath, armErr := cache.Ensure(t.Context(), ref, "linux", "arm64")
-	if installerPending {
-		// PENDING_IMPL: two platforms for one release publish distinct verified binaries.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, amdErr)
 	require.NoError(t, armErr)
 	require.NotEqual(t, amdPath, armPath)
@@ -357,10 +330,6 @@ func testOffline(t *testing.T) {
 		cache, fetcher, requests := cacheWithFetchCounts(t)
 		cache.Policy.Offline = true
 		got, err := ensureLinux(t, cache, ref)
-		if installerPending {
-			// PENDING_IMPL: a cold offline cache returns the dedicated sentinel.
-			t.Skip("pending implementation in next worker")
-		}
 		require.ErrorIs(t, err, installer.ErrPluginNotCachedOffline)
 		require.Empty(t, got)
 		require.Zero(t, fetcher.calls.Load())
@@ -377,10 +346,6 @@ func testOffline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			online, fetcher, requests := cacheWithFetchCounts(t)
 			installed, err := ensureLinux(t, online, ref)
-			if installerPending {
-				// PENDING_IMPL: seed a cache entry for verification by a new offline store.
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			assertInstalled(t, online, ref, installed)
 			require.EqualValues(t, 1, fetcher.calls.Load())
@@ -479,10 +444,6 @@ func testCallerCancelIsolation(t *testing.T) {
 	select {
 	case <-started:
 	case result := <-first:
-		if installerPending {
-			// PENDING_IMPL: the stub returns before entering the shared download.
-			t.Skip("pending implementation in next worker")
-		}
 		t.Fatalf("first Ensure returned before download started: %+v", result)
 	case <-ctx.Done():
 		t.Fatalf("waiting for the download to start: %v", ctx.Err())
@@ -545,10 +506,6 @@ func testArchiveChecks(t *testing.T) {
 			cache := cacheFor(t, installer.HTTPFileFetcher{Client: client})
 			ref := lockedRef(".zip")
 			path, err := ensureLinux(t, cache, ref)
-			if installerPending {
-				// PENDING_IMPL: a valid archive installs, and any unsafe entry prevents publication.
-				t.Skip("pending implementation in next worker")
-			}
 			require.EqualValues(t, 1, requests.Load())
 			if tc.entry == "" {
 				require.NoError(t, err)
@@ -595,10 +552,6 @@ func testRedirectChecks(t *testing.T) {
 			asset.URL = tc.initial
 			ref.Assets["linux_amd64"] = asset
 			got, err := ensureLinux(t, cache, ref)
-			if installerPending {
-				// PENDING_IMPL: only allowed HTTPS origins may be contacted, before and after redirects.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, tc.starts, starts.Load())
 			require.Equal(t, tc.follows, follows.Load())
 			if tc.follows != 0 {
