@@ -172,13 +172,8 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, fmt.Errorf("worker runner: deduplicate harness mounts: %w", err)
 	}
 	engine := r.sandboxEngine()
-	budgetOpts := sandboxspec.DualRootMountBudgetOptions{
-		DistinctHarnesses:   len(harnessMounts),
-		HasContainerNesting: p.Sandbox.ContainerNesting != nil,
-		HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
-	}
-	if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
-		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	if err := validateNodeContainerMountBudget(p, engine, len(harnessMounts)); err != nil {
+		return nil, err
 	}
 
 	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
@@ -217,6 +212,24 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		target.ContainerPluginDir = sandboxruntime.ContainerPluginDirForRoot("/.sofa")
 	}
 	return target, nil
+}
+
+func validateNodeContainerMountBudget(p nodeContainerStartParams, engine sandboxruntime.Engine, harnessMountCount int) error {
+	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
+		budgetOpts := sandboxspec.DualRootMountBudgetOptions{
+			DistinctHarnesses:   harnessMountCount,
+			HasContainerNesting: p.Sandbox.ContainerNesting != nil,
+			HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
+		}
+		if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
+			return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+		}
+		return nil
+	}
+	if err := nibsandboxspec.ValidateNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, sofaNodeContainerMountOptions(p.QCReprosDir)); err != nil {
+		return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	}
+	return nil
 }
 
 func nodeContainerProxyInfo(engine sandboxruntime.Engine) *llmProxyInfo {

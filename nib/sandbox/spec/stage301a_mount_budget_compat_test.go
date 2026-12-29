@@ -29,41 +29,22 @@ func stage301aBaseMounts() []MountDescriptor {
 func stage301aBudgetAPI(t *testing.T, api any, roles []string, extra []MountDescriptor) reflect.Value {
 	t.Helper()
 	fn := reflect.ValueOf(api)
-	sig := fn.Type()
-	args := []reflect.Value{reflect.ValueOf(NerdctlRuntime), reflect.ValueOf(""), reflect.ValueOf([]MountSpec(nil)),
-		reflect.ValueOf([]string{}), reflect.ValueOf(len(stage301aBudgetRoot))}
-	if sig.NumIn() == len(args) {
-		require.False(t, sig.IsVariadic())
-		// Pre-301a only: exercise the estimator and validation via the existing bind input.
-		args[2] = reflect.ValueOf(stage301aMountSpecs(extra))
-		return fn.Call(args)[0]
+	require.Equal(t, 6, fn.Type().NumIn(), "bind test adapter to %s", fn.Type())
+	require.Equal(t, reflect.TypeFor[NodeContainerMountOptions](), fn.Type().In(5), "bind test adapter to options type %s", fn.Type().In(5))
+	opts := NodeContainerMountOptions{
+		RoleNames:     roles,
+		RoleMountRoot: "/.sofa",
+		ExtraMounts:   extra,
 	}
-	// This adapter keeps the tests buildable before the options type exists.
-	// Bind it directly to the production signatures in the implementation slice.
-	require.Equal(t, len(args)+1, sig.NumIn(), "bind test adapter to %s", sig)
-	optType := sig.In(len(args))
-	if sig.IsVariadic() {
-		optType = optType.Elem()
+	args := []reflect.Value{
+		reflect.ValueOf(NerdctlRuntime),
+		reflect.ValueOf(""),
+		reflect.ValueOf([]MountSpec(nil)),
+		reflect.ValueOf([]string{}),
+		reflect.ValueOf(len(stage301aBudgetRoot)),
+		reflect.ValueOf(opts),
 	}
-	require.Equal(t, reflect.Struct, optType.Kind(), "bind test adapter to options type %s", optType)
-	opts := reflect.New(optType).Elem()
-	roleField, extraField := opts.FieldByName("RoleNames"), opts.FieldByName("ExtraMounts")
-	require.True(t, roleField.CanSet() && extraField.CanSet(), "mount estimator options must accept roles and extra mounts")
-	roleField.Set(reflect.ValueOf(roles))
-	if reflect.TypeFor[[]MountDescriptor]().AssignableTo(extraField.Type()) {
-		extraField.Set(reflect.ValueOf(extra))
-	} else {
-		extraField.Set(reflect.ValueOf(stage301aMountSpecs(extra)))
-	}
-	return fn.Call(append(args, opts))[0]
-}
-
-func stage301aMountSpecs(mounts []MountDescriptor) []MountSpec {
-	out := make([]MountSpec, len(mounts))
-	for i, m := range mounts {
-		out[i] = MountSpec{Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly}
-	}
-	return out
+	return fn.Call(args)[0]
 }
 
 func stage301aAssertPlannedBudget(t *testing.T, roles []string, extra, mounts []MountDescriptor) MountBudget {
@@ -88,30 +69,17 @@ func TestStage301aRoleNamesAndExtraMountsBudget(t *testing.T) {
 		MountDescriptor{Source: root + "/qc-session-store", Target: "/.sofa/session-store/qc"},
 	)
 	repro := MountDescriptor{Source: root + "/qc-repros", Target: "/.sofa/qc-repros"}
-	configured := reflect.TypeOf(NerdctlMountBudgetForDriver).NumIn() != 5
-	require.Equal(t, configured, reflect.TypeOf(ValidateNerdctlMountBudgetForDriver).NumIn() != 5, "the estimator and validator must both accept configuration")
+	require.Equal(t, 6, reflect.TypeOf(NerdctlMountBudgetForDriver).NumIn())
+	require.Equal(t, 6, reflect.TypeOf(ValidateNerdctlMountBudgetForDriver).NumIn())
 
 	t.Run("sofa legacy parity", func(t *testing.T) {
-		var extra []MountDescriptor
-		if configured {
-			extra = []MountDescriptor{repro}
-		}
+		extra := []MountDescriptor{repro}
 		stage301aAssertPlannedBudget(t, []string{"work", "qc"}, extra, append(slices.Clone(legacy), repro))
 	})
 	t.Run("4096 and 4097 bytes", func(t *testing.T) {
-		mounts := oneRole
-		if !configured {
-			mounts = append(slices.Clone(legacy), repro)
-		}
-		stage301aAssertBudgetLimit(t, mounts)
+		stage301aAssertBudgetLimit(t, oneRole)
 	})
 	t.Run("one role then another then an explicit bind", func(t *testing.T) {
-		if !configured {
-			current := stage301aAssertPlannedBudget(t, nil, nil, append(slices.Clone(legacy), repro))
-			require.Greater(t, current.MountCount, len(oneRole), "current estimator always counts two roles and qc-repros")
-			// PENDING_IMPL: estimator accepts caller-defined roles and additional binds.
-			t.Skip("pending implementation in next worker")
-		}
 		stage301aAssertPlannedBudget(t, []string{"work"}, nil, oneRole)
 		twoRoles := append(slices.Clone(oneRole),
 			MountDescriptor{Source: root + "/harness/reporter", Target: "/.sofa/harness/reporter", ReadOnly: true},

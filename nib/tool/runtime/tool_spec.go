@@ -52,7 +52,7 @@ type PayloadValidator interface {
 	// ValidateOutput validates and canonicalizes the typed tool output.
 	ValidateOutput(spec ToolSpecDTO, rawOutput json.RawMessage) (json.RawMessage, error)
 	// VerifyOutput evaluates quote-path and postcondition checks.
-	VerifyOutput(spec ToolSpecDTO, qc QuoteContext, canonicalInput, canonicalOutput json.RawMessage) []model.Issue
+	VerifyOutput(spec ToolSpecDTO, quoteCtx QuoteContext, canonicalInput, canonicalOutput json.RawMessage) []model.Issue
 }
 
 // defaultJSONValidator is the cty-free fallback. It performs structural JSON

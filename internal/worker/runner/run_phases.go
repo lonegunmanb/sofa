@@ -262,7 +262,7 @@ func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (No
 		return NodeOutcome{}, loopNext, nil
 	}
 	st.gatekeeperAttempt++
-	st.emitGatekeeper(harnessruntime.EventGatekeeperStart, st.gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(qc.Gatekeepers)))
+	st.emitGatekeeper(harnessruntime.EventVerifierStart, st.gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(qc.Gatekeepers)))
 	testedTree := r.captureGatekeeperTestedTree(ctx, st.qcWorkspaceDir)
 	results, gkFail, gkErr, phaseErr := r.executeGatekeepers(ctx, st)
 	if phaseErr != nil {
@@ -326,7 +326,7 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 
 func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []GatekeeperRunResult, gkFail *GatekeeperFailure, gkErr error, testedTree string) (NodeOutcome, loopAction, error) {
 	if gkErr != nil {
-		st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, gkErr.Error())
+		st.emitGatekeeper(harnessruntime.EventVerifierFailure, st.gatekeeperAttempt, gkErr.Error())
 		outcome, failErr := failedOutcome(gkErr)
 		return outcome, loopReturn, failErr
 	}
@@ -334,10 +334,10 @@ func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState,
 		st.gatekeeperResults = results
 		st.gatekeeperVerifiedTree = testedTree
 		r.markCheckpointsMatchingTree(ctx, st, testedTree)
-		st.emitGatekeeper(harnessruntime.EventGatekeeperResult, st.gatekeeperAttempt, "gatekeeper passed")
+		st.emitGatekeeper(harnessruntime.EventVerifierResult, st.gatekeeperAttempt, "gatekeeper passed")
 		return NodeOutcome{}, loopNext, nil
 	}
-	st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, formatGatekeeperFailurePrompt(gkFail))
+	st.emitGatekeeper(harnessruntime.EventVerifierFailure, st.gatekeeperAttempt, formatGatekeeperFailurePrompt(gkFail))
 	if st.gatekeeperReworks < st.maxGKReworks {
 		st.gatekeeperReworks++
 		st.reworkPrompt = formatGatekeeperFailurePrompt(gkFail)

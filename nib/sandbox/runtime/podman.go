@@ -2203,9 +2203,10 @@ func ManagedContainerLayout(spec ManagedContainerSpec) (SessionMountLayout, erro
 		LLMProxyToken:        spec.LLMProxyToken,
 		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
 		RoleMounts:           roleMounts,
+		ExtraSymlinks:        spec.ExtraSymlinks,
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
-	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout); err != nil {
+	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout, spec.ExtraSymlinks); err != nil {
 		return SessionMountLayout{}, err
 	}
 	publishPort, err := validateManagedPluginChannel(spec, hostOS)

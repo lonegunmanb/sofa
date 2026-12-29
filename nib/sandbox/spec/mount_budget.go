@@ -31,6 +31,7 @@ const (
 	WorstCaseMountHostPathBytes = 110
 
 	defaultContainerWorkspaceTarget = "/workspace"
+	defaultNodeContainerRoleRoot    = "/.nib"
 
 	// Nerdctl's default rootful data store is /var/lib/nerdctl/<address-hash>/volumes/<namespace>,
 	// where the address hash is the first 8 hex characters of SHA-256 of the resolved containerd
@@ -292,20 +293,29 @@ func NerdctlMountBudgetAppliesForDriver(runtimeName, driver string) bool {
 	return strings.ToLower(strings.TrimSpace(driver)) != KataDockerDriver
 }
 
+// NodeContainerMountOptions configures the caller-defined mounts modeled by the shared node
+// container budget estimator. RoleNames expands to one read-only harness mount and one writable
+// session-store mount per role under RoleMountRoot; ExtraMounts appends explicit resolved mounts.
+type NodeContainerMountOptions struct {
+	RoleNames     []string
+	RoleMountRoot string
+	ExtraMounts   []MountDescriptor
+}
+
 // NerdctlMountBudget estimates the serialized nerdctl/mounts label of the shared node container.
 // It mirrors the mounts rendered by NodeContainerLayout/BuildRunArgs: the fixed bundle/imports/
-// artifacts (and, for nerdctl, plugin socket) mounts, the ten work/qc role mounts, the
-// isolated-kernel sidecar mounts for katacontainer, the user sandbox mounts, and the workspace
-// mounts computed from writable_paths. hostPathBytes <= 0 uses WorstCaseMountHostPathBytes.
+// artifacts/skills/tools/tool-ipc mounts, the isolated-kernel sidecar mounts for katacontainer,
+// the user sandbox mounts, and the workspace mounts computed from writable_paths.
+// hostPathBytes <= 0 uses WorstCaseMountHostPathBytes.
 //
 // Non-nerdctl-backed runtimes have no such label and return the zero MountBudget.
 func NerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) MountBudget {
-	return NerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes)
+	return NerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes, NodeContainerMountOptions{})
 }
 
 // NerdctlMountBudgetForDriver is the driver-aware variant used by the planner, where an isolated
 // kernel sandbox driven through the docker CLI has no nerdctl/mounts label at all.
-func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) MountBudget {
+func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts NodeContainerMountOptions) MountBudget {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return MountBudget{}
 	}
@@ -314,47 +324,42 @@ func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []Mou
 	}
 
 	root := strings.Repeat("x", hostPathBytes)
-	mounts := make([]mountBudgetMount, 0, 24)
-	for _, fixed := range nodeContainerSystemMounts(runtimeName) {
+	points := make([]containerdMountPoint, 0, 24)
+	for _, fixed := range nodeContainerSystemMounts(runtimeName, opts) {
 		source := fixed.source
 		if !fixed.namedVolume {
 			source = root + fixed.source
 		}
-		mounts = append(mounts, mountBudgetMount{
-			source:      source,
-			target:      fixed.target,
-			readOnly:    fixed.readOnly,
-			namedVolume: fixed.namedVolume,
-		})
-	}
-	for _, sandboxMount := range sandboxMounts {
-		mounts = append(mounts, mountBudgetMount{
-			source:   budgetAbsoluteSource(sandboxMount.Source, root),
-			target:   path.Clean(sandboxMount.Target),
-			readOnly: sandboxMount.ReadOnly,
-		})
-	}
-	mounts = append(mounts, workspaceBudgetMounts(root, writablePaths)...)
-
-	points := make([]containerdMountPoint, 0, len(mounts))
-	for _, mount := range mounts {
 		mode := "rw"
-		if mount.readOnly {
+		if fixed.readOnly {
 			mode = "ro"
 		}
 		point := containerdMountPoint{
-			Destination: mount.target,
+			Destination: fixed.target,
 			Mode:        mode,
-			RW:          !mount.readOnly,
+			RW:          !fixed.readOnly,
 		}
-		if mount.namedVolume {
+		if fixed.namedVolume {
 			point.Type = "volume"
-			point.Name = mount.source
+			point.Name = source
 		} else {
 			point.Type = "bind"
-			point.Source = mount.source
+			point.Source = source
 		}
 		points = append(points, point)
+	}
+	for _, extra := range opts.ExtraMounts {
+		points = append(points, mountDescriptorPoint(extra))
+	}
+	for _, sandboxMount := range sandboxMounts {
+		points = append(points, bindMountPoint(
+			budgetAbsoluteSource(sandboxMount.Source, root),
+			path.Clean(sandboxMount.Target),
+			sandboxMount.ReadOnly,
+		))
+	}
+	for _, mount := range workspaceBudgetMounts(root, writablePaths) {
+		points = append(points, mountBudgetPoint(mount))
 	}
 	return renderedMountPointBudget(points)
 }
@@ -382,31 +387,38 @@ func RenderedNerdctlMountBudgetForDriver(runtimeName, driver string, mounts []Mo
 	}
 	points := make([]containerdMountPoint, 0, len(mounts))
 	for _, mount := range mounts {
-		mode := "rw"
-		if mount.ReadOnly {
-			mode = "ro"
-		}
-		point := containerdMountPoint{
-			Destination: path.Clean(mount.Target),
-			Mode:        mode,
-			RW:          !mount.ReadOnly,
-		}
-		if mount.Volume {
-			point.Type = "volume"
-			point.Driver = "local"
-			if mount.VolumeName != "" {
-				point.Name = mount.VolumeName
-				point.Source = mount.Source
-			} else {
-				point.Name = mount.Source
-			}
-		} else {
-			point.Type = "bind"
-			point.Source = mount.Source
-		}
-		points = append(points, point)
+		points = append(points, mountDescriptorPoint(mount))
 	}
 	return renderedMountPointBudget(points)
+}
+
+// mountDescriptorPoint encodes one resolved mount descriptor into the exact containerd mount
+// point nerdctl serializes. Explicit extra mounts and rendered mounts share this encoder so a
+// resolved named volume keeps its name, source path, and local driver in budget accounting.
+func mountDescriptorPoint(mount MountDescriptor) containerdMountPoint {
+	mode := "rw"
+	if mount.ReadOnly {
+		mode = "ro"
+	}
+	point := containerdMountPoint{
+		Destination: path.Clean(mount.Target),
+		Mode:        mode,
+		RW:          !mount.ReadOnly,
+	}
+	if mount.Volume {
+		point.Type = "volume"
+		point.Driver = "local"
+		if mount.VolumeName != "" {
+			point.Name = mount.VolumeName
+			point.Source = mount.Source
+		} else {
+			point.Name = mount.Source
+		}
+	} else {
+		point.Type = "bind"
+		point.Source = mount.Source
+	}
+	return point
 }
 
 // ValidateRenderedNerdctlMountBudgetForDriver fails when the exact rendered layout of a
@@ -462,17 +474,17 @@ func renderedMountPointBudget(points []containerdMountPoint) MountBudget {
 // nerdctl/mounts label and the estimate exceeds ContainerdMountLabelByteLimit. Every other
 // runtime is deliberately unrestricted.
 func ValidateNerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) error {
-	return ValidateNerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes)
+	return ValidateNerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes, NodeContainerMountOptions{})
 }
 
 // ValidateNerdctlMountBudgetForDriver is the driver-aware variant used by the planner: only the
 // effective nerdctl CLI (the isolated-kernel default, or an explicit driver = "nerdctl") stores
 // mounts in the nerdctl/mounts label.
-func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) error {
+func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts NodeContainerMountOptions) error {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return nil
 	}
-	budget := NerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes)
+	budget := NerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes, opts)
 	if !budget.Exceeded() {
 		return nil
 	}
@@ -486,10 +498,9 @@ func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMoun
 }
 
 type mountBudgetMount struct {
-	source      string
-	target      string
-	readOnly    bool
-	namedVolume bool
+	source   string
+	target   string
+	readOnly bool
 }
 
 func clampDistinctHarnessMounts(count int) int {
@@ -597,21 +608,39 @@ type containerdMountPoint struct {
 	Propagation string
 }
 
-// nodeContainerSystemMounts returns the fixed mounts of the shared node container. Sources are
-// suffixes under the per-execution root except explicit named volumes.
-func nodeContainerSystemMounts(runtimeName string) []nodeContainerSystemMount {
+// nodeContainerSystemMounts returns the fixed mounts of the shared node container plus the
+// caller-declared role mounts. Sources are suffixes under the per-execution root except explicit
+// named volumes.
+func nodeContainerSystemMounts(runtimeName string, opts NodeContainerMountOptions) []nodeContainerSystemMount {
 	mounts := []nodeContainerSystemMount{
 		{source: "/bundle", target: "/.sofa/bundle", readOnly: true},
 		{source: "/imports", target: "/.sofa/imports", readOnly: true},
 		{source: "/artifacts", target: "/.sofa/artifacts"},
-		{source: "/qc-repros", target: "/.sofa/qc-repros"},
-		{source: "/harness/work", target: "/.sofa/harness/work", readOnly: true},
-		{source: "/harness/qc", target: "/.sofa/harness/qc", readOnly: true},
 		{source: "/skills", target: "/.sofa/skills", readOnly: true},
 		{source: "/tools", target: "/.sofa/tools", readOnly: true},
-		{source: "/work-session-store", target: "/.sofa/session-store/work"},
-		{source: "/qc-session-store", target: "/.sofa/session-store/qc"},
 		{source: "/tool-ipc", target: "/.sofa/tool-ipc"},
+	}
+	roleMountRoot := strings.TrimSpace(opts.RoleMountRoot)
+	if roleMountRoot == "" {
+		roleMountRoot = defaultNodeContainerRoleRoot
+	}
+	roleMountRoot = path.Clean(roleMountRoot)
+	if len(opts.RoleNames) > 0 && roleMountRoot != "." {
+		seenRoles := make(map[string]struct{}, len(opts.RoleNames))
+		for _, rawRole := range opts.RoleNames {
+			role := strings.TrimSpace(rawRole)
+			if role == "" {
+				continue
+			}
+			if _, duplicate := seenRoles[role]; duplicate {
+				continue
+			}
+			seenRoles[role] = struct{}{}
+			mounts = append(mounts,
+				nodeContainerSystemMount{source: "/harness/" + role, target: path.Join(roleMountRoot, "harness", role), readOnly: true},
+				nodeContainerSystemMount{source: "/" + role + "-session-store", target: path.Join(roleMountRoot, "session-store", role)},
+			)
+		}
 	}
 	if runtimeName == KataRuntime {
 		// An isolated kernel publishes the plugin port over TCP, so the socket-directory mount is

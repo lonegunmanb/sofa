@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -62,7 +63,6 @@ const (
 	ContainerROEngineTLSDir     = ContainerSofaRORoot + "/engine-tls"
 	// Canonical writable subtree paths under ContainerSofaRWRoot.
 	ContainerRWArtifactsDir    = ContainerSofaRWRoot + "/artifacts"
-	ContainerRWQCReprosDir     = ContainerSofaRWRoot + "/qc-repros"
 	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
 	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
 	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
@@ -88,11 +88,82 @@ func ContainerHarnessSlotDir(index int) string {
 // TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.
 const NodeContainerBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
 
-// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container: it
-// traps TERM/INT so a runtime stop/remove returns promptly, creates best-effort legacy
-// compatibility symlinks under /.sofa when that directory is writable, and otherwise sleeps
-// forever. Each symlink is created independently so one failure never aborts the script.
-const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
+// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container when
+// no compatibility symlinks are configured: it traps TERM/INT so a runtime stop/remove returns
+// promptly and otherwise sleeps forever.
+const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+
+const nodeContainerDualRootSymlinkScriptTemplate = "trap 'exit 0' TERM INT; if [ -w %[1]s ]; then for p in %[2]s; do dst=\"%[3]s/${p%%%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
+
+// renderNodeContainerDualRootBlockingScript renders the dual-root blocking script with
+// deterministic caller-supplied compatibility symlinks. Keys are symlink basenames under
+// aliasRoot and values are targets relative to aliasRoot. Empty input returns the base script
+// unchanged.
+func renderNodeContainerDualRootBlockingScript(aliasRoot string, extraSymlinks map[string]string) string {
+	if len(extraSymlinks) == 0 {
+		return NodeContainerDualRootBlockingScript
+	}
+	if strings.TrimSpace(aliasRoot) == "" {
+		aliasRoot = DefaultContainerRoot
+	}
+	aliases := make([]string, 0, len(extraSymlinks))
+	for alias := range extraSymlinks {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases)
+	pairs := make([]string, 0, len(aliases))
+	for _, alias := range aliases {
+		pair := alias + ":" + extraSymlinks[alias]
+		if !shellSafeSymlinkPair(pair) {
+			pair = shellSingleQuote(pair)
+		}
+		pairs = append(pairs, pair)
+	}
+	escapedRoot := escapeShellDoubleQuoted(aliasRoot)
+	testRoot := escapedRoot
+	if !shellSafeContainerRoot(aliasRoot) {
+		testRoot = `"` + escapedRoot + `"`
+	}
+	return fmt.Sprintf(nodeContainerDualRootSymlinkScriptTemplate, testRoot, strings.Join(pairs, " "), escapedRoot)
+}
+
+// shellSafeSymlinkPair reports whether an alias:target pair can be placed in a shell word list
+// without quoting. Anything outside the conservative safe set is single-quoted so spaces and
+// other POSIX path characters survive the for-loop word splitting intact.
+func shellSafeSymlinkPair(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("/_.-:+@,", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func escapeShellDoubleQuoted(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(value)
+}
+
+func shellSafeContainerRoot(value string) bool {
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("/._-:@+,=", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // Platform identifies the container engine target Linux OS/architecture pair.
 type Platform = installer.Platform
@@ -190,6 +261,10 @@ type SessionMountLayout struct {
 	// system mounts and before the workspace mounts. A shared node container uses them to carry
 	// multiple role-scoped harness/skills/tools/session-store trees at once.
 	RoleMounts []BindMount
+	// ExtraSymlinks are best-effort compatibility symlinks created under the validated dual-root
+	// alias root (the shared parent of the dual-root mount targets) by the dual-root blocking
+	// script. Keys are symlink basenames and values are targets relative to that root.
+	ExtraSymlinks map[string]string
 	// SharedNodeContainer marks the single long-lived node container whose PID 1 must be the
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
 	// shell to PID 2 (ReapProcesses spares only PID 1). Other detached containers keep --init.
@@ -311,8 +386,12 @@ type ManagedContainerSpec struct {
 	// DualRootLayout explicitly selects the dual security-domain root layout. When true,
 	// SystemMounts must include one read-only mount at ContainerSofaRORoot and one read-write
 	// mount at ContainerSofaRWRoot; the generic path never infers this mode from bind targets.
-	DualRootLayout       bool
-	RoleMounts           []BindMount
+	DualRootLayout bool
+	RoleMounts     []BindMount
+	// ExtraSymlinks are caller-supplied best-effort compatibility symlinks rendered by the
+	// dual-root blocking script. Keys are basenames and values are relative targets under the
+	// shared parent of the validated dual-root mount targets.
+	ExtraSymlinks        map[string]string
 	ExtraPluginPorts     []int
 	PublishPluginPort    bool
 	LLMProxySocketPath   string
@@ -358,7 +437,7 @@ func validateManagedPluginChannel(spec ManagedContainerSpec, hostOS string) (boo
 // the layout. The generic path preserves every mount in order as an ExtraMount. Only an explicit
 // DualRootLayout request promotes the canonical read-only and read-write roots to the dual-root
 // fields so the existing 2+K mount planner and isolated-kernel TLS staging keep working.
-func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool) error {
+func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool, extraSymlinks map[string]string) error {
 	extra := make([]BindMount, 0, len(mounts))
 	for _, mount := range mounts {
 		normalized, err := normalizeManagedSystemMount(mount)
@@ -377,10 +456,60 @@ func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, du
 	}
 	layout.SofaRORootDir = extra[roIndex].Source
 	layout.SofaRWRootDir = extra[rwIndex].Source
-	layout.Args = []string{"-c", NodeContainerDualRootBlockingScript}
+	if err := validateExtraSymlinks(extraSymlinks); err != nil {
+		return err
+	}
+	layout.ExtraSymlinks = maps.Clone(extraSymlinks)
+	aliasRoot, err := dualRootAliasRoot(extra[roIndex].Target, extra[rwIndex].Target)
+	if err != nil {
+		return err
+	}
+	layout.Args = []string{"-c", renderNodeContainerDualRootBlockingScript(aliasRoot, extraSymlinks)}
 	layout.PluginSocketDir = ""
 	layout.ExtraMounts = removeBindMountIndexes(extra, roIndex, rwIndex)
 	return nil
+}
+
+// dualRootAliasRoot returns the parent directory of the validated dual-root mount destinations.
+// Compatibility symlinks carry targets relative to that parent, so they must be created beside
+// the mounted security roots rather than under an independent ContainerRoot default.
+func dualRootAliasRoot(roTarget, rwTarget string) (string, error) {
+	roParent := path.Dir(path.Clean(roTarget))
+	rwParent := path.Dir(path.Clean(rwTarget))
+	if roParent != rwParent || roParent == "/" || roParent == "." {
+		return "", fmt.Errorf("dual-root mount targets %q and %q must share a parent directory", roTarget, rwTarget)
+	}
+	return roParent, nil
+}
+
+// validateExtraSymlinks enforces the documented ExtraSymlinks contract before the values are
+// interpolated into the shell script: each key must be a basename and each value a clean relative
+// POSIX target. Spaces and other ordinary filename characters remain valid.
+func validateExtraSymlinks(extraSymlinks map[string]string) error {
+	for _, alias := range slices.Sorted(maps.Keys(extraSymlinks)) {
+		target := extraSymlinks[alias]
+		if alias == "" || alias == "." || alias == ".." || strings.ContainsAny(alias, "/\\:") || containsControlRune(alias) {
+			return fmt.Errorf("extra symlink alias %q must be a non-empty basename without path separators, colons, or control characters", alias)
+		}
+		if target == "" || strings.HasPrefix(target, "/") || strings.Contains(target, `\`) || containsControlRune(target) {
+			return fmt.Errorf("extra symlink target %q for %q must be a non-empty relative POSIX path without control characters", target, alias)
+		}
+		for _, segment := range strings.Split(target, "/") {
+			if segment == ".." {
+				return fmt.Errorf("extra symlink target %q for %q must not contain traversal segments", target, alias)
+			}
+		}
+	}
+	return nil
+}
+
+func containsControlRune(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeManagedSystemMount(mount BindMount) (BindMount, error) {
@@ -1439,7 +1568,6 @@ var legacyContainerSystemRoots = []struct {
 	{"/.sofa/artifacts", ContainerRWArtifactsDir},
 	{"/.sofa/imports", ContainerROImportsDir},
 	{"/.sofa/bundle", ContainerROBundleDir},
-	{"/.sofa/qc-repros", ContainerRWQCReprosDir},
 	{"/.sofa/prev_epoch", ContainerROPreviousEpochDir},
 	{"/.sofa/skills", ContainerROSkillsDir},
 	{"/.sofa/tools", ContainerROToolsDir},

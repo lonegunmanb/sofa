@@ -3708,11 +3708,11 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "session_warning"
 	case harnessruntime.EventSessionIdle:
 		return "session_idle"
-	case harnessruntime.EventGatekeeperStart:
+	case harnessruntime.EventVerifierStart:
 		return "gatekeeper_start"
-	case harnessruntime.EventGatekeeperFailure:
+	case harnessruntime.EventVerifierFailure:
 		return "gatekeeper_failure"
-	case harnessruntime.EventGatekeeperResult:
+	case harnessruntime.EventVerifierResult:
 		return "gatekeeper_result"
 	case harnessruntime.EventHumanInterjection:
 		return "human_interjection"

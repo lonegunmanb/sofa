@@ -40,32 +40,6 @@ type stage17FrozenEntry struct {
 // stage17DomainFrozen must remain empty.
 var stage17DomainFrozen = map[string]map[string]stage17FrozenEntry{}
 
-// stage301aPendingDomain is the temporary test-author snapshot. The Go gate
-// recognizes it only as a whole; remove this inventory after 301a.
-var stage301aPendingDomain = map[string]map[string]stage17FrozenEntry{
-	"nib/harness/runtime/types.go": {
-		"EventGatekeeperFailure": {kind: "ident", count: 1},
-		"EventGatekeeperResult":  {kind: "ident", count: 1},
-		"EventGatekeeperStart":   {kind: "ident", count: 1},
-	},
-	"nib/sandbox/runtime/spec.go": {
-		"/.sofa/qc-repros": {kind: "string", count: 1},
-		"/qc-repros":       {kind: "string", count: 1},
-		"trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done": {kind: "string", count: 1},
-	},
-	"nib/sandbox/spec/mount_budget.go": {
-		"/.sofa/harness/qc":       {kind: "string", count: 1},
-		"/.sofa/qc-repros":        {kind: "string", count: 1},
-		"/.sofa/session-store/qc": {kind: "string", count: 1},
-		"/harness/qc":             {kind: "string", count: 1},
-		"/qc-repros":              {kind: "string", count: 1},
-		"/qc-session-store":       {kind: "string", count: 1},
-	},
-	"nib/tool/runtime/tool_spec.go": {
-		"qc": {kind: "ident", count: 1},
-	},
-}
-
 // A package or a generated filename alone never exempts a literal.
 var stage17Compat = map[string][]string{
 	"nib/brand/config.go":        {"DefaultSofa", "sofa", "sofa-pubsub", "SOFA_VAR_", ".sofaplan", "sofa_", "/.sofa"},
@@ -422,14 +396,6 @@ func stage17SofaQuota(path string) map[string]int {
 	return quota
 }
 
-func stage17DomainQuota(entries map[string]stage17FrozenEntry) map[string]int {
-	quota := make(map[string]int)
-	for value, entry := range entries {
-		quota[stage17QuotaKey(entry.kind, value)] = stage17QuotaCount(entry.count)
-	}
-	return quota
-}
-
 func stage17QuotaKey(kind, value string) string {
 	if kind == "" {
 		kind = "string"
@@ -470,11 +436,6 @@ type stage17Finding struct {
 	value string
 }
 
-type stage17ScanResult struct {
-	findings      []stage17Finding
-	pendingDomain []stage17Finding
-}
-
 func stage17CodeLiteral(n ast.Node) (value, kind string) {
 	switch node := n.(type) {
 	case *ast.Ident:
@@ -489,23 +450,14 @@ func stage17CodeLiteral(n ast.Node) (value, kind string) {
 }
 
 func stage17ScanGo(path string, src []byte) ([]stage17Finding, error) {
-	result, err := stage17ScanGoDetailed(path, src, nil)
-	if err != nil {
-		return nil, err
-	}
-	return result.findings, nil
-}
-
-func stage17ScanGoDetailed(path string, src []byte, pending map[string]stage17FrozenEntry) (stage17ScanResult, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
-		return stage17ScanResult{}, err
+		return nil, err
 	}
 	compat := stage17CompatLines(fset, file, src)
-	domainQuota := stage17DomainQuota(pending)
 	sofaQuota := stage17SofaQuota(path)
-	result := stage17ScanResult{}
+	var findings []stage17Finding
 	ast.Inspect(file, func(n ast.Node) bool {
 		value, kind := stage17CodeLiteral(n)
 		if value == "" {
@@ -513,11 +465,7 @@ func stage17ScanGoDetailed(path string, src []byte, pending map[string]stage17Fr
 		}
 		line := fset.PositionFor(n.Pos(), false).Line
 		if stage17ForbiddenDomain(value) {
-			if stage17ConsumeQuota(domainQuota, kind, value) {
-				result.pendingDomain = append(result.pendingDomain, stage17Finding{path, line, value})
-			} else {
-				result.findings = append(result.findings, stage17Finding{path, line, value})
-			}
+			findings = append(findings, stage17Finding{path, line, value})
 			return true
 		}
 		checked := stage17WithoutModulePath(path, value)
@@ -528,11 +476,11 @@ func stage17ScanGoDetailed(path string, src []byte, pending map[string]stage17Fr
 			return true
 		}
 		if !stage17ConsumeQuota(sofaQuota, kind, value) {
-			result.findings = append(result.findings, stage17Finding{path, line, value})
+			findings = append(findings, stage17Finding{path, line, value})
 		}
 		return true
 	})
-	return result, nil
+	return findings, nil
 }
 
 func stage17WithoutModulePath(path, value string) string {
@@ -728,97 +676,45 @@ func stage17Walk(t *testing.T, root, subtree string, scan func(string)) {
 }
 
 type stage17GoGate struct {
-	findings      []stage17Finding
-	pendingDomain []stage17Finding
+	findings []stage17Finding
 }
 
 func (g *stage17GoGate) scan(path string, src []byte) error {
-	result, err := stage17ScanGoDetailed(path, src, stage301aPendingDomain[path])
+	findings, err := stage17ScanGo(path, src)
 	if err != nil {
 		return err
 	}
-	g.findings = append(g.findings, result.findings...)
-	g.pendingDomain = append(g.pendingDomain, result.pendingDomain...)
+	g.findings = append(g.findings, findings...)
 	return nil
-}
-
-func (g *stage17GoGate) decision() (findings []stage17Finding, pending bool) {
-	var baselineCount int
-	for _, entries := range stage301aPendingDomain {
-		for _, entry := range entries {
-			baselineCount += entry.count
-		}
-	}
-	if len(g.findings) == 0 && baselineCount > 0 && len(g.pendingDomain) == baselineCount {
-		return nil, true
-	}
-	// A partial baseline is an error too: a lone reintroduction cannot be pending.
-	return slices.Concat(g.findings, g.pendingDomain), false
-}
-
-func stage301aBaselineFixture(path string) string {
-	var src strings.Builder
-	src.WriteString("package fixture\n")
-	for value, entry := range stage301aPendingDomain[path] {
-		for range entry.count {
-			if entry.kind == "ident" {
-				fmt.Fprintf(&src, "var %s int\n", value)
-			} else {
-				fmt.Fprintf(&src, "var _ = %q\n", value)
-			}
-		}
-	}
-	return src.String()
 }
 
 func TestStage17NibPurityGoGateDecision(t *testing.T) {
 	const toolPath = "nib/tool/runtime/tool_spec.go"
 	const fixturePath = "nib/fixture.go"
 	for _, tc := range []struct {
-		name                        string
-		baseline                    bool
-		toolAddition, otherAddition string
-		wantPending                 bool
-		wantFinding                 string
+		name        string
+		path        string
+		src         string
+		wantFinding string
 	}{
-		{name: "baseline only", baseline: true, wantPending: true},
-		{name: "baseline and second qc", baseline: true, toolAddition: "func fresh(qc int) {}\n", wantFinding: "qc"},
-		{name: "baseline and brand regression", baseline: true, otherAddition: "var SofaFresh int\n", wantFinding: "SofaFresh"},
-		{name: "reintroduced qc on clean tree", toolAddition: "func fresh(qc int) {}\n", wantFinding: "qc"},
-		{name: "clean tree"},
+		{name: "clean tree", path: fixturePath, src: "package fixture\n"},
+		{name: "reintroduced qc in tool spec", path: toolPath, src: "package runtime\nfunc fresh(qc int) {}\n", wantFinding: "qc"},
+		{name: "reintroduced gatekeeper identifier", path: fixturePath, src: "package fixture\nvar EventGatekeeperStart int\n", wantFinding: "EventGatekeeperStart"},
+		{name: "brand regression", path: fixturePath, src: "package fixture\nvar SofaFresh int\n", wantFinding: "SofaFresh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gate stage17GoGate
-			toolSource := "package fixture\n"
-			if tc.baseline {
-				for path := range stage301aPendingDomain {
-					if path == toolPath {
-						toolSource = stage301aBaselineFixture(path)
-						continue
-					}
-					if err := gate.scan(path, []byte(stage301aBaselineFixture(path))); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			if err := gate.scan(toolPath, []byte(toolSource+tc.toolAddition)); err != nil {
+			if err := gate.scan(tc.path, []byte(tc.src)); err != nil {
 				t.Fatal(err)
-			}
-			if err := gate.scan(fixturePath, []byte("package fixture\n"+tc.otherAddition)); err != nil {
-				t.Fatal(err)
-			}
-			findings, pending := gate.decision()
-			if pending != tc.wantPending {
-				t.Fatalf("pending = %v, want %v; findings = %+v", pending, tc.wantPending, findings)
 			}
 			if tc.wantFinding == "" {
-				if len(findings) != 0 {
-					t.Fatalf("unexpected findings: %+v", findings)
+				if len(gate.findings) != 0 {
+					t.Fatalf("unexpected findings: %+v", gate.findings)
 				}
 				return
 			}
-			if len(findings) == 0 || findings[0].value != tc.wantFinding {
-				t.Fatalf("findings = %+v, want first finding %q", findings, tc.wantFinding)
+			if len(gate.findings) == 0 || gate.findings[0].value != tc.wantFinding {
+				t.Fatalf("findings = %+v, want first finding %q", gate.findings, tc.wantFinding)
 			}
 		})
 	}
@@ -840,22 +736,12 @@ func TestStage17NibPurity(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		findings, pending := gate.decision()
+		findings := gate.findings
 		if len(findings) != 0 {
 			t.Logf("Go purity findings fingerprint: %s", stage17Fingerprint(findings))
 		}
 		for _, hit := range findings {
 			t.Errorf("%s:%d: forbidden identifier or string %q", hit.path, hit.line, hit.value)
-		}
-		// PENDING_IMPL: remove this branch and the temporary inventory in 301a.
-		if pending {
-			for _, hit := range gate.pendingDomain {
-				t.Logf("frozen production domain residue %s:%d: %q", hit.path, hit.line, hit.value)
-			}
-			t.Skip("pending implementation in next worker")
-		}
-		if len(gate.pendingDomain) != 0 {
-			t.Fatalf("nib production still contains %d matches from the temporary domain baseline", len(gate.pendingDomain))
 		}
 	})
 	t.Run("Web", func(t *testing.T) {

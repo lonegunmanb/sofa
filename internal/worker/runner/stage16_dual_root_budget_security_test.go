@@ -726,7 +726,18 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 		assert.Equal(t, item.target, layout.RoleMounts[index].Target)
 		assert.True(t, layout.RoleMounts[index].ReadOnly, item.target)
 	}
-	assert.Equal(t, []string{"-c", sandboxruntime.NodeContainerDualRootBlockingScript}, layout.Args)
+	require.Len(t, layout.Args, 2)
+	assert.Equal(t, "-c", layout.Args[0])
+	assert.Equal(t, map[string]string{
+		"artifacts":  "rw/artifacts",
+		"imports":    "ro/imports",
+		"bundle":     "ro/bundle",
+		"qc-repros":  "rw/qc-repros",
+		"prev_epoch": "ro/prev_epoch",
+	}, layout.ExtraSymlinks)
+	assert.Contains(t, layout.Args[1], "trap 'exit 0' TERM INT;")
+	assert.Contains(t, layout.Args[1], "qc-repros:rw/qc-repros")
+	assert.Contains(t, layout.Args[1], "ln -sfn")
 
 	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)

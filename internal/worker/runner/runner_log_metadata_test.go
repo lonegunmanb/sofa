@@ -45,7 +45,6 @@ func (s *emittingSession) ReadMCPResource(_ context.Context, _, _ string) ([]har
 func (s *emittingSession) Close(_ context.Context) error { return nil }
 
 func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
-	verifierKinds := runner.Stage301aVerifierKindsForTest(t)
 	ctx := context.Background()
 	tempRoot := filepath.Join(t.TempDir(), "runner-tmp")
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
@@ -183,9 +182,9 @@ func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
 		assert.Equal(t, 1, ev.Round, "first gatekeeper attempt must be round 1")
 		assert.Empty(t, ev.SessionID, "gatekeeper lifecycle events have no agent session")
 		switch ev.Kind {
-		case verifierKinds.Start:
+		case harnessruntime.EventVerifierStart:
 			gatekeeperStarts++
-		case verifierKinds.Result:
+		case harnessruntime.EventVerifierResult:
 			gatekeeperResults++
 		}
 	}
@@ -197,7 +196,6 @@ func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
 // verdict drives a second work attempt and a second QC round, and an explicit qc.model wins over the
 // inherited worker model.
 func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
-	verifierKinds := runner.Stage301aVerifierKindsForTest(t)
 	ctx := context.Background()
 	tempRoot := filepath.Join(t.TempDir(), "runner-tmp")
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
@@ -353,9 +351,9 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 			qcRounds[ev.Round] = ev
 		case "gatekeeper":
 			switch ev.Kind {
-			case verifierKinds.Start:
+			case harnessruntime.EventVerifierStart:
 				gatekeeperStartRounds = append(gatekeeperStartRounds, ev.Round)
-			case verifierKinds.Result:
+			case harnessruntime.EventVerifierResult:
 				gatekeeperResultRounds = append(gatekeeperResultRounds, ev.Round)
 			}
 		}
@@ -381,7 +379,6 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 // gatekeeper and a gatekeeper that returns an execution error both emit exactly one
 // gatekeeper_start and one gatekeeper_failure tagged with the 1-based gatekeeper attempt.
 func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
-	verifierKinds := runner.Stage301aVerifierKindsForTest(t)
 	runCase := func(t *testing.T, engine *mockSandboxEngine, wantErr bool) []harnessruntime.Event {
 		t.Helper()
 		ctx := context.Background()
@@ -505,9 +502,9 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 			assert.Empty(t, ev.SessionID)
 			assert.Empty(t, ev.Model)
 			switch ev.Kind {
-			case verifierKinds.Start:
+			case harnessruntime.EventVerifierStart:
 				starts++
-			case verifierKinds.Failure:
+			case harnessruntime.EventVerifierFailure:
 				failures++
 				assert.Contains(t, ev.Text, "FAIL: TestFeature")
 			}
@@ -527,12 +524,12 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 			}
 			assert.Equal(t, 1, ev.Round)
 			switch ev.Kind {
-			case verifierKinds.Start:
+			case harnessruntime.EventVerifierStart:
 				starts++
-			case verifierKinds.Failure:
+			case harnessruntime.EventVerifierFailure:
 				failures++
 				assert.Contains(t, ev.Text, "gatekeeper exploded")
-			case verifierKinds.Result:
+			case harnessruntime.EventVerifierResult:
 				t.Fatalf("a failed gatekeeper must not emit gatekeeper_result")
 			}
 		}

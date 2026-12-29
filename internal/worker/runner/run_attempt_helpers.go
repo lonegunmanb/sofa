@@ -630,7 +630,7 @@ func qcReprosPromptRootFor(sandboxRuntime, hostQCReprosDir string, dualRoot bool
 		return strings.TrimSpace(hostQCReprosDir)
 	}
 	if dualRoot {
-		return sandboxruntime.ContainerRWQCReprosDir
+		return ContainerDualRootQCReprosDir
 	}
 	return ContainerQCReprosDir
 }

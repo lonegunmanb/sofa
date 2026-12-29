@@ -32,7 +32,7 @@ func TestNerdctlMountBudgetUnderLimitPasses(t *testing.T) {
 			budget := NerdctlMountBudget(runtimeName, nil, mountBudgetWritablePaths(count), 0)
 			assert.LessOrEqual(t, budget.LabelBytes, ContainerdMountLabelByteLimit)
 			assert.False(t, budget.Exceeded())
-			assert.Greater(t, budget.LabelBytes, 3000, "the fixed node container mounts alone are already large")
+			assert.Greater(t, budget.LabelBytes, 2000, "the fixed node container mounts alone are already substantial")
 			require.NoError(t, ValidateNerdctlMountBudget(runtimeName, nil, mountBudgetWritablePaths(count), 0))
 		})
 	}
@@ -173,20 +173,34 @@ func TestMountBudgetExceededErrorMentionsMountCount(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "mount"), err.Error())
 }
 
-func TestNerdctlMountBudgetAccountsForQCReprosMount(t *testing.T) {
+func TestNerdctlMountBudgetAccountsForRoleAndExtraMounts(t *testing.T) {
 	t.Parallel()
 
 	for _, runtimeName := range []string{NerdctlRuntime, KataRuntime} {
-		mounts := nodeContainerSystemMounts(runtimeName)
-		found := false
+		opts := NodeContainerMountOptions{
+			RoleNames:     []string{"work", "reporter"},
+			RoleMountRoot: "/brand-root",
+			ExtraMounts: []MountDescriptor{{
+				Source: "/extra-reports",
+				Target: "/brand-root/reports",
+			}},
+		}
+		mounts := nodeContainerSystemMounts(runtimeName, opts)
+		foundWork, foundReporter := false, false
 		for _, m := range mounts {
-			if m.target == "/.sofa/qc-repros" {
-				found = true
-				assert.Equal(t, "/qc-repros", m.source)
+			switch m.target {
+			case "/brand-root/harness/work":
+				foundWork = true
+				assert.Equal(t, "/harness/work", m.source)
+				assert.True(t, m.readOnly)
+			case "/brand-root/session-store/reporter":
+				foundReporter = true
+				assert.Equal(t, "/reporter-session-store", m.source)
 				assert.False(t, m.readOnly)
 			}
 		}
-		assert.True(t, found, "expected /.sofa/qc-repros in nodeContainerSystemMounts(%q)", runtimeName)
+		assert.True(t, foundWork, "expected the work role mount in nodeContainerSystemMounts(%q)", runtimeName)
+		assert.True(t, foundReporter, "expected the reporter role mount in nodeContainerSystemMounts(%q)", runtimeName)
 	}
 }
 
@@ -201,10 +215,10 @@ func TestNerdctlMountBudgetKataDriverGating(t *testing.T) {
 
 		assert.False(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, KataDockerDriver))
 		assert.False(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, " Docker "))
-		budget := NerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0)
+		budget := NerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0, NodeContainerMountOptions{})
 		assert.Zero(t, budget.LabelBytes)
 		assert.Zero(t, budget.MountCount)
-		require.NoError(t, ValidateNerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0))
+		require.NoError(t, ValidateNerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0, NodeContainerMountOptions{}))
 	})
 
 	t.Run("nerdctl and omitted drivers keep the label budget", func(t *testing.T) {
@@ -212,7 +226,7 @@ func TestNerdctlMountBudgetKataDriverGating(t *testing.T) {
 
 		for _, driver := range []string{"", KataNerdctlDriver, "NERDCTL"} {
 			assert.True(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, driver), driver)
-			err := ValidateNerdctlMountBudgetForDriver(KataRuntime, driver, nil, mountBudgetWritablePaths(20), 0)
+			err := ValidateNerdctlMountBudgetForDriver(KataRuntime, driver, nil, mountBudgetWritablePaths(20), 0, NodeContainerMountOptions{})
 			require.Error(t, err, driver)
 			var exceeded *MountBudgetExceededError
 			require.True(t, errors.As(err, &exceeded), driver)

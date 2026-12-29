@@ -2,11 +2,6 @@ package runner
 
 import (
 	"encoding/json"
-	"go/ast"
-	"go/constant"
-	"go/parser"
-	"go/token"
-	"go/types"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,14 +113,13 @@ func stage301aRequireLaunchBind(t *testing.T, argv []string, source, target stri
 
 func stage301aAssertForwardedLifecycle(t *testing.T, fail bool) {
 	t.Helper()
-	kinds := Stage301aVerifierKindsForTest(t)
-	expectedKinds := []harnessruntime.EventKind{kinds.Start, kinds.Result}
+	expectedKinds := []harnessruntime.EventKind{harnessruntime.EventVerifierStart, harnessruntime.EventVerifierResult}
 	expectedWire := []string{"gatekeeper_start", "gatekeeper_result"}
 	command := workerspec.GatekeeperConfig{Name: "unit", Command: []string{"go", "test", "./..."}}
 	engine := &stubGatekeeperEngine{}
 	if fail {
 		engine.failure = &GatekeeperFailure{Name: command.Name, Command: command.Command, ExitCode: 1, Stderr: "FAIL: TestFeature"}
-		expectedKinds[1], expectedWire[1] = kinds.Failure, "gatekeeper_failure"
+		expectedKinds[1], expectedWire[1] = harnessruntime.EventVerifierFailure, "gatekeeper_failure"
 	}
 	ctx := t.Context()
 	sink := &outcomeEventCapture{}
@@ -169,89 +163,11 @@ func stage301aAssertForwardedLifecycle(t *testing.T, fail bool) {
 	}
 }
 
-type stage301aLifecycleKinds struct {
-	Start, Result, Failure harnessruntime.EventKind
-}
-
-// Stage301aVerifierKindsForTest lets existing typed lifecycle tests survive the
-// rename without production stubs. Bind them directly to EventVerifier in 301a.
-func Stage301aVerifierKindsForTest(t *testing.T) stage301aLifecycleKinds {
-	t.Helper()
-	kinds, _ := stage301aResolveLifecycleKinds(t)
-	return kinds
-}
-
 func TestStage301aEventVerifierNamesContract(t *testing.T) {
-	_, renamed := stage301aResolveLifecycleKinds(t)
-	if !renamed {
-		// PENDING_IMPL: EventVerifierStart/Result/Failure replace the old enum names.
-		t.Skip("pending implementation in next worker")
-	}
-}
-
-func stage301aResolveLifecycleKinds(t *testing.T) (stage301aLifecycleKinds, bool) {
-	t.Helper()
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "../../../nib/harness/runtime/types.go", nil, parser.SkipObjectResolution)
-	require.NoError(t, err)
-	var declarations []ast.Decl
-	for _, decl := range file.Decls {
-		d, ok := decl.(*ast.GenDecl)
-		if !ok {
-			continue
-		}
-		if d.Tok == token.CONST || d.Tok == token.TYPE {
-			for _, spec := range d.Specs {
-				if stage301aEventEnumSpec(spec) {
-					declarations = append(declarations, d)
-					break
-				}
-			}
-		}
-	}
-	file.Decls = declarations
-	cfg := types.Config{}
-	pkg, err := cfg.Check("runtime", fset, []*ast.File{file}, nil)
-	require.NoError(t, err)
-	scope := pkg.Scope()
-	const renamedPrefix = "EventVerifier"
-	renamed := scope.Lookup(renamedPrefix+"Start") != nil || scope.Lookup(renamedPrefix+"Result") != nil || scope.Lookup(renamedPrefix+"Failure") != nil
-	prefix := "EventGatekeeper"
-	if renamed {
-		prefix = renamedPrefix
-	}
-	kinds := stage301aLifecycleKinds{
-		Start:   stage301aEventEnumValue(t, scope, prefix+"Start"),
-		Result:  stage301aEventEnumValue(t, scope, prefix+"Result"),
-		Failure: stage301aEventEnumValue(t, scope, prefix+"Failure"),
-	}
-	require.NotEqual(t, kinds.Start, kinds.Result)
-	require.NotEqual(t, kinds.Start, kinds.Failure)
-	require.NotEqual(t, kinds.Result, kinds.Failure)
-	return kinds, renamed
-}
-
-func stage301aEventEnumSpec(spec ast.Spec) bool {
-	switch s := spec.(type) {
-	case *ast.TypeSpec:
-		return s.Name.Name == "EventKind"
-	case *ast.ValueSpec:
-		for _, name := range s.Names {
-			if name.Name == "EventUnspecified" || strings.HasPrefix(name.Name, "EventVerifier") || strings.HasPrefix(name.Name, "EventGatekeeper") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func stage301aEventEnumValue(t *testing.T, scope *types.Scope, name string) harnessruntime.EventKind {
-	t.Helper()
-	c, ok := scope.Lookup(name).(*types.Const)
-	require.True(t, ok, "%s must be a Go constant", name)
-	require.True(t, types.Identical(scope.Lookup("EventKind").Type(), c.Type()), "%s must have type EventKind", name)
-	value, ok := constant.Int64Val(c.Val())
-	require.True(t, ok, "%s must have an integer value", name)
-	require.NotZero(t, value, "%s must not be unspecified", name)
-	return harnessruntime.EventKind(value)
+	require.NotZero(t, harnessruntime.EventVerifierStart)
+	require.NotZero(t, harnessruntime.EventVerifierResult)
+	require.NotZero(t, harnessruntime.EventVerifierFailure)
+	require.NotEqual(t, harnessruntime.EventVerifierStart, harnessruntime.EventVerifierResult)
+	require.NotEqual(t, harnessruntime.EventVerifierStart, harnessruntime.EventVerifierFailure)
+	require.NotEqual(t, harnessruntime.EventVerifierResult, harnessruntime.EventVerifierFailure)
 }

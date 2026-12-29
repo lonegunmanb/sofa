@@ -248,7 +248,9 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 
 	assert.Equal(t, []string{"-c", NodeContainerDualRootBlockingScript}, layout.Args)
 	assert.Contains(t, NodeContainerDualRootBlockingScript, "trap 'exit 0' TERM INT;")
-	assert.Contains(t, NodeContainerDualRootBlockingScript, "ln -sfn")
+	rendered := renderNodeContainerDualRootBlockingScript(layout.ContainerRoot, map[string]string{"reports": "rw/reports"})
+	assert.Contains(t, rendered, "ln -sfn")
+	assert.Contains(t, rendered, layout.ContainerRoot+"/${p%%:*}")
 	assert.Empty(t, layout.BundleDir)
 	assert.Empty(t, layout.ImportsDir)
 	assert.Empty(t, layout.ArtifactsDir)

@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -42,12 +41,8 @@ func TestStage301aExtraSymlinksReachDualRootLaunch(t *testing.T) {
 	}
 	bare := stage301aStartupScript(t, spec)
 	require.NotContains(t, bare, "reports", "omitting ExtraSymlinks must omit the custom alias")
-	if !stage301aSetExtraSymlinks(t, &spec, map[string]string{"reports": "rw/reports"}) {
-		require.Contains(t, bare, "qc-repros:rw/qc-repros")
-		// PENDING_IMPL: bare nib stops adding a sofa alias; callers can add their own aliases.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NotContains(t, bare, "qc-repros")
+	spec.ExtraSymlinks = map[string]string{"reports": "rw/reports"}
 	configured := stage301aStartupScript(t, spec)
 	_, loop, ok := strings.Cut(configured, "for p in ")
 	require.True(t, ok, "expected compatibility links in the startup loop")
@@ -57,19 +52,6 @@ func TestStage301aExtraSymlinksReachDualRootLaunch(t *testing.T) {
 	require.Contains(t, configured, `dst="/.sofa/${p%%:*}"; src="${p#*:}"`)
 	require.Contains(t, configured, `ln -sfn "$src" "$dst"`)
 	require.NotContains(t, configured, "qc-repros")
-}
-
-// Bind this test adapter directly to the production option once its API is established.
-func stage301aSetExtraSymlinks(t *testing.T, spec *ManagedContainerSpec, links map[string]string) bool {
-	t.Helper()
-	aliasField := reflect.ValueOf(spec).Elem().FieldByName("ExtraSymlinks")
-	if !aliasField.IsValid() {
-		return false
-	}
-	aliases := reflect.ValueOf(links)
-	require.True(t, aliases.Type().ConvertibleTo(aliasField.Type()), "bind test adapter to ExtraSymlinks type %s", aliasField.Type())
-	aliasField.Set(aliases.Convert(aliasField.Type()))
-	return true
 }
 
 func stage301aStartupScript(t *testing.T, spec ManagedContainerSpec) string {

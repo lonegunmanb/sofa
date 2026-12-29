@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	SofaContainerRoot = "/.sofa"
+
 	NodeWorkRole    = "work"
 	NodeQCRole      = "qc"
 	NodeExpert1Role = "expert1"
@@ -196,7 +198,7 @@ func BuildManagedContainerSpec(s SofaNodeContainerSpec) sandboxruntime.ManagedCo
 		WorkingDir:           s.WorkingDir,
 		Entrypoint:           s.Entrypoint,
 		WritablePaths:        s.WritablePaths,
-		ContainerRoot:        "/.sofa",
+		ContainerRoot:        SofaContainerRoot,
 		PluginSocketDir:      s.PluginSocketDir,
 		ExtraPluginPorts:     append([]int(nil), s.ExtraPluginPorts...),
 		PublishPluginPort:    s.PublishPluginPort,
@@ -215,6 +217,7 @@ func BuildManagedContainerSpec(s SofaNodeContainerSpec) sandboxruntime.ManagedCo
 		if hasRO && hasRW {
 			spec.RoleMounts = dualRootHarnessMounts(s)
 			spec.PluginSocketDir = ""
+			spec.ExtraSymlinks = sofaDualRootExtraSymlinks()
 		} else {
 			spec.RoleMounts = BuildSofaNodeContainerMounts(s)
 		}
@@ -237,8 +240,36 @@ func sofaSystemMounts(s SofaNodeContainerSpec) []sandboxruntime.BindMount {
 	add(s.ImportsDir, "/.sofa/imports", true)
 	add(s.ArtifactsDir, "/.sofa/artifacts", false)
 	add(s.PreviousEpochDir, "/.sofa/prev_epoch", true)
-	add(s.QCReprosDir, "/.sofa/qc-repros", false)
+	add(s.QCReprosDir, ContainerQCReprosDir, false)
 	return mounts
+}
+
+// sofaNodeContainerMountOptions declares sofa's role and qc-repros mounts to nib's generic
+// node-container budget estimator. nib derives the per-role target paths from RoleMountRoot.
+func sofaNodeContainerMountOptions(qcReprosDir string) nibsandboxspec.NodeContainerMountOptions {
+	opts := nibsandboxspec.NodeContainerMountOptions{
+		RoleNames:     []string{NodeWorkRole, NodeQCRole},
+		RoleMountRoot: SofaContainerRoot,
+	}
+	if strings.TrimSpace(qcReprosDir) != "" {
+		opts.ExtraMounts = []nibsandboxspec.MountDescriptor{{
+			Source: qcReprosDir,
+			Target: ContainerQCReprosDir,
+		}}
+	}
+	return opts
+}
+
+// sofaDualRootExtraSymlinks declares sofa's legacy compatibility aliases under /.sofa. nib renders
+// them generically from ExtraSymlinks; the qc-repros target is reached through the writable root.
+func sofaDualRootExtraSymlinks() map[string]string {
+	return map[string]string{
+		"artifacts":  "rw/artifacts",
+		"imports":    "ro/imports",
+		"bundle":     "ro/bundle",
+		"qc-repros":  "rw/qc-repros",
+		"prev_epoch": "ro/prev_epoch",
+	}
 }
 
 func dualRootSystemMounts(s SofaNodeContainerSpec) []sandboxruntime.BindMount {

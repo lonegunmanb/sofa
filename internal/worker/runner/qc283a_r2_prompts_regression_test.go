@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/session"
-	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -45,8 +44,8 @@ func qc283aR2SeedArbitrationPrompt(st *runState) {
 
 func qc283aR2AssertDualRootPrompts(t *testing.T, systemPrompt, turnPrompt string) {
 	t.Helper()
-	require.Contains(t, systemPrompt, sandboxruntime.ContainerRWQCReprosDir)
-	require.Contains(t, turnPrompt, sandboxruntime.ContainerRWQCReprosDir+"/check.sh")
+	require.Contains(t, systemPrompt, ContainerDualRootQCReprosDir)
+	require.Contains(t, turnPrompt, ContainerDualRootQCReprosDir+"/check.sh")
 	require.NotContains(t, turnPrompt, ContainerQCReprosDir+"/check.sh")
 }
 
@@ -80,7 +79,7 @@ func TestQC283AR2RecoveredPromptPreservesHostRoot(t *testing.T) {
 	systemPrompt, turnPrompt := st.workTurnPrompts()
 	assert.Contains(t, systemPrompt, hostRoot)
 	assert.Contains(t, turnPrompt, filepath.Join(hostRoot, "check.sh"))
-	assert.NotContains(t, systemPrompt, sandboxruntime.ContainerRWQCReprosDir)
+	assert.NotContains(t, systemPrompt, ContainerDualRootQCReprosDir)
 }
 
 func TestQC283AR2ArbitrationPromptPreservesHostRoot(t *testing.T) {
@@ -96,5 +95,5 @@ func TestQC283AR2ArbitrationPromptPreservesHostRoot(t *testing.T) {
 	systemPrompt, turnPrompt := st.workTurnPrompts()
 	assert.Contains(t, systemPrompt, hostRoot)
 	assert.Contains(t, turnPrompt, filepath.Join(hostRoot, "check.sh"))
-	assert.NotContains(t, systemPrompt, sandboxruntime.ContainerRWQCReprosDir)
+	assert.NotContains(t, systemPrompt, ContainerDualRootQCReprosDir)
 }
