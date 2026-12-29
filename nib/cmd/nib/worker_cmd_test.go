@@ -477,3 +477,89 @@ func TestBuildWorkerExecutorsRegistersContainer(t *testing.T) {
 
 	require.Contains(t, registry.SupportedExecutors(), "sandbox.container")
 }
+
+func TestWorkerVersionedPluginPolicyFlags(t *testing.T) {
+	const source = "github.com/example/executor"
+	const helperSource = "git-credential=github.com/example/credentials"
+	for _, tc := range []struct {
+		name                           string
+		args                           []string
+		cacheDir                       string
+		offline                        bool
+		executorSources, helperSources []string
+		ttl                            string
+		max                            int
+	}{
+		{name: "empty defaults fail closed", ttl: "10m", max: 16},
+		{name: "executor permission grants no helper permission", args: []string{"--allow-executor-source", source}, executorSources: []string{source}, ttl: "10m", max: 16},
+		{name: "helper permission grants no executor permission", args: []string{"--allow-host-helper-source", helperSource}, helperSources: []string{helperSource}, ttl: "10m", max: 16},
+		{
+			name: "repeatable scoped sources and explicit pool settings",
+			args: []string{
+				"--plugin-cache-dir", "cache with spaces", "--plugin-offline", "--plugin-idle-ttl", "1m30s", "--plugin-max-pooled", "3",
+				"--allow-executor-source", source, "--allow-executor-source=github.com/other/executor",
+				"--allow-host-helper-source", helperSource, "--allow-host-helper-source=git-credential=github.com/other/credentials",
+				"--allow-host-helper-source=artifact-auth=github.com/example/credentials",
+			},
+			cacheDir: "cache with spaces", offline: true, ttl: "1m30s", max: 3,
+			executorSources: []string{source, "github.com/other/executor"},
+			helperSources:   []string{helperSource, "git-credential=github.com/other/credentials", "artifact-auth=github.com/example/credentials"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRootCommand()
+			cmd, _, err := root.Find([]string{"worker"})
+			require.NoError(t, err)
+			require.Equal(t, "worker", cmd.Name())
+			// Stop after real Cobra argv parsing, before worker startup requires Dapr.
+			ran := false
+			cmd.RunE = func(*cobra.Command, []string) error { ran = true; return nil }
+			root.SetArgs(append([]string{"worker"}, tc.args...))
+			err = root.ExecuteContext(t.Context())
+			names := []string{"plugin-cache-dir", "plugin-offline", "allow-executor-source", "allow-host-helper-source", "plugin-idle-ttl", "plugin-max-pooled"}
+			var missing []string
+			for _, name := range names {
+				if cmd.Flags().Lookup(name) == nil {
+					missing = append(missing, name)
+				}
+			}
+			if len(missing) == len(names) {
+				if len(tc.args) == 0 {
+					require.NoError(t, err)
+					require.True(t, ran)
+				} else {
+					require.ErrorContains(t, err, "unknown flag")
+					require.False(t, ran)
+				}
+				// PENDING_IMPL: nib worker parses all six versioned plugin policy flags.
+				t.Skip("pending implementation in next worker")
+			}
+			require.Empty(t, missing)
+			require.NoError(t, err)
+			require.True(t, ran)
+			cacheDir, err := cmd.Flags().GetString("plugin-cache-dir")
+			require.NoError(t, err)
+			if tc.cacheDir != "" {
+				require.Equal(t, tc.cacheDir, cacheDir)
+			}
+			offline, err := cmd.Flags().GetBool("plugin-offline")
+			require.NoError(t, err)
+			require.Equal(t, tc.offline, offline)
+			ttl, err := cmd.Flags().GetDuration("plugin-idle-ttl")
+			require.NoError(t, err)
+			require.Equal(t, tc.ttl, ttl.String())
+			max, err := cmd.Flags().GetInt("plugin-max-pooled")
+			require.NoError(t, err)
+			require.Equal(t, tc.max, max)
+			requireWorkerPluginSourceFlag(t, cmd, "allow-executor-source", tc.executorSources)
+			requireWorkerPluginSourceFlag(t, cmd, "allow-host-helper-source", tc.helperSources)
+		})
+	}
+}
+
+func requireWorkerPluginSourceFlag(t *testing.T, cmd *cobra.Command, flag string, want []string) {
+	t.Helper()
+	value, ok := cmd.Flags().Lookup(flag).Value.(interface{ GetSlice() []string })
+	require.True(t, ok, "%s must accept repeated values", flag)
+	require.ElementsMatch(t, want, value.GetSlice())
+}

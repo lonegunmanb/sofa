@@ -211,6 +211,11 @@ type Options struct {
 	// those handles. When set it replaces the legacy global cleanup sweeps so cleanup
 	// from an older E-Stop can never remove containers created after Resume.
 	EmergencyWorkloadCleanupPlan func() func(ctx context.Context) int
+
+	// VersionedExecutors optionally resolves pinned executor references.
+	VersionedExecutors *VersionedExecutorResolver
+	// AllowedExecutorSources advertises the operator trust policy to the registry.
+	AllowedExecutorSources []string
 }
 
 // EmergencyStopReq requests an immediate harness-first hard kill of all local workloads.
