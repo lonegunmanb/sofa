@@ -289,6 +289,9 @@ func (r *stage17Rig) assertTerminalEvent(spec model.TaskSpec, status model.TaskS
 			event := page.Events[0]
 			require.Equal(r.t, ns, event.Namespace)
 			require.Equal(r.t, id, event.TaskID)
+			require.Equal(r.t, spec.Owner.ID, event.OwnerID)
+			require.Equal(r.t, run, event.RunID)
+			require.NotEqual(r.t, event.OwnerID, event.RunID, "terminal event must keep owner and run IDs distinct")
 			pending, err := stage17TerminalRunPending(event, spec.Owner.ID, run)
 			require.NoError(r.t, err)
 			require.NotZero(r.t, event.Cursor)
@@ -299,13 +302,13 @@ func (r *stage17Rig) assertTerminalEvent(spec model.TaskSpec, status model.TaskS
 			require.NoError(r.t, json.Unmarshal(event.Payload, &payload))
 			require.Equal(r.t, status, payload.Terminal.Status)
 			r.t.Run("TerminalEventRunFilter", func(t *testing.T) {
-				// PENDING_IMPL: the outbox must carry the explicit RunRef, even when Owner.ID differs.
-				if pending {
-					t.Logf("terminal event currently uses owner ID %q instead of run ID %q", event.RunID, run)
-					t.Skip("pending implementation in next worker")
-				}
+				require.False(t, pending, "terminal event must carry the scenario run ID")
 				scoped := stage17Decode[client.EventPage](t, r.requestFor(t, ns, http.MethodGet, path+"&run_id="+run, nil, http.StatusOK))
 				require.Equal(t, []client.JournalEvent{event}, scoped.Events)
+				ownerScoped := stage17Decode[client.EventPage](t, r.requestFor(t, ns, http.MethodGet, path+"&run_id="+spec.Owner.ID, nil, http.StatusOK))
+				require.Empty(t, ownerScoped.Events, "owner ID must not alias the explicit run ID")
+				unrelated := stage17Decode[client.EventPage](t, r.requestFor(t, ns, http.MethodGet, path+"&run_id=unrelated-run", nil, http.StatusOK))
+				require.Empty(t, unrelated.Events)
 			})
 			return
 		}
@@ -748,6 +751,21 @@ func (r *stage17Rig) assertJournalGap(s *httptest.Server, old uint64) {
 		require.NoError(r.t, json.Unmarshal([]byte(raw), &event))
 		require.Equal(r.t, want, event)
 	}
+	r.submit(stage17Spec("nerv", "journal-live-hidden", "hold"))
+	visible := stage17Spec("batch", "journal-live-visible", "hold")
+	r.submit(visible)
+	kind, id, raw, err := stage17SSE(scan)
+	require.NoError(r.t, err)
+	require.Equal(r.t, "task.status_changed", kind)
+	var live client.JournalEvent
+	require.NoError(r.t, json.Unmarshal([]byte(raw), &live))
+	require.Equal(r.t, "batch", live.Namespace)
+	require.Equal(r.t, visible.TaskID, live.TaskID)
+	require.Equal(r.t, strconv.FormatUint(live.Cursor, 10), id)
+	stored := stage17Decode[client.EventPage](r.t, r.request("batch", http.MethodGet,
+		"/api/v1/events?types=task.status_changed&task_id="+visible.TaskID, nil, http.StatusOK))
+	require.Len(r.t, stored.Events, 1)
+	require.Equal(r.t, stored.Events[0], live)
 }
 
 func (r *stage17Rig) assertSPA() {

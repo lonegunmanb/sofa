@@ -395,6 +395,11 @@ func TestSofaExecutorBinaryHandshakeAndRealDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	root := repositoryRoot(t)
+	skip, err := shouldSkipSofaExecutor(root)
+	require.NoError(t, err)
+	if skip {
+		t.Skip("monorepo-only: ./cmd/sofa-executor absent in standalone nib module")
+	}
 	binaryName := "sofa-executor"
 	if goruntime.GOOS == "windows" {
 		binaryName += ".exe"
@@ -528,13 +533,64 @@ func repositoryRoot(t *testing.T) string {
 	require.True(t, ok)
 	dir := filepath.Dir(file)
 	for {
-		raw, err := os.ReadFile(filepath.Join(dir, "go.mod"))
-		if err == nil && strings.Contains(string(raw), "module github.com/lonegunmanb/sofa") {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
 			return dir
 		}
 		parent := filepath.Dir(dir)
 		require.NotEqual(t, parent, dir, "go.mod not found above %s", file)
 		dir = parent
+	}
+}
+
+func shouldSkipSofaExecutor(root string) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return false, err
+	}
+	modulePath := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "module" {
+			modulePath = fields[1]
+			break
+		}
+	}
+	if modulePath == "" {
+		return false, errors.New("go.mod has no module directive")
+	}
+	_, statErr := os.Stat(filepath.Join(root, "cmd", "sofa-executor"))
+	exists := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return false, statErr
+	}
+	return modulePath == "github.com/lonegunmanb/nib" && !exists, nil
+}
+
+func TestSofaExecutorPortabilityPredicate(t *testing.T) {
+	for _, tc := range []struct {
+		name, modulePath string
+		executorExists   bool
+		wantSkip         bool
+	}{
+		{"standalone nib missing executor", "github.com/lonegunmanb/nib", false, true},
+		{"standalone nib present executor", "github.com/lonegunmanb/nib", true, false},
+		{"monorepo missing executor", "github.com/lonegunmanb/sofa", false, false},
+		{"monorepo present executor", "github.com/lonegunmanb/sofa", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module "+tc.modulePath+"\n\ngo 1.24\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.executorExists {
+				if err := os.MkdirAll(filepath.Join(root, "cmd", "sofa-executor"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := shouldSkipSofaExecutor(root)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantSkip, got)
+		})
 	}
 }
 
