@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 		}
+		if observer := os.Getenv("SOFA_299A_PRE_STDIN_OBSERVER"); observer != "" {
+			os.Exit(servePreStdinHostHelperFixture(observer))
+		}
 		os.Exit(serveHostHelperFixture())
 	}
 	if len(os.Args) == 3 {
@@ -71,6 +74,23 @@ func serveHostHelperFixture() int {
 	}
 	p := req.Parameters
 	switch p["mode"] {
+	case "leader-exit-on-prepare":
+		if err := spawnHostHelperFixtureLeaf(p["observer"]); err != nil {
+			return 2
+		}
+		return 0
+	case "leader-exit-on-cleanup":
+		if err := spawnHostHelperFixtureLeaf(p["observer"]); err != nil {
+			return 2
+		}
+		writeHostHelperFixtureEnv([]string{"SOFA_FIXTURE_READY=1"}, "")
+		return 0
+	case "null-response":
+		_, _ = io.WriteString(os.Stdout, "null\n")
+		return 0
+	case "empty-object-response":
+		_, _ = io.WriteString(os.Stdout, "{}\n")
+		return 0
 	case "stall-on-prepare":
 		return runHostHelperFixtureChild("299a-fixture-middle", p["observer"], nil)
 	case "stall-on-cleanup":
@@ -94,6 +114,39 @@ func serveHostHelperFixture() int {
 		return 0
 	}
 	return serveHostHelperFixtureReply(in, p)
+}
+
+func servePreStdinHostHelperFixture(observer string) int {
+	self, err := os.Executable()
+	if err != nil {
+		return 2
+	}
+	child := exec.Command(self, "299a-fixture-leaf", observer)
+	child.Stdout = os.Stdout
+	if err := child.Start(); err != nil {
+		return 2
+	}
+	in := bufio.NewReader(os.Stdin)
+	line, err := in.ReadBytes('\n')
+	var req hostHelperFixtureRequest
+	if err != nil || json.Unmarshal(line, &req) != nil || req.Helper != helperTestName {
+		return 2
+	}
+	writeHostHelperFixtureEnv([]string{"SOFA_FIXTURE_PRE_STDIN=1"}, "")
+	if _, err := io.Copy(io.Discard, in); err != nil {
+		return 4
+	}
+	return 0
+}
+
+func spawnHostHelperFixtureLeaf(address string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	child := exec.Command(self, "299a-fixture-leaf", address)
+	child.Stdout = os.Stdout
+	return child.Start()
 }
 
 func hostHelperFixtureRequestOK(req hostHelperFixtureRequest) bool {
@@ -228,10 +281,6 @@ func TestExternalHostHelperPrepareAndCleanup(t *testing.T) {
 		cleanup = sync.OnceFunc(cleanup)
 		t.Cleanup(cleanup)
 	}
-	if errors.Is(err, errExternalHostHelperPending) {
-		// PENDING_IMPL: release only on cleanup, with EOF and child exit.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.Equal(t, []string{"SOFA_FIXTURE_READY=left=right"}, result.Env)
 	require.NotNil(t, cleanup)
@@ -303,10 +352,6 @@ func testExternalHelperStdoutLimit(t *testing.T) {
 		if cleanup != nil {
 			t.Cleanup(cleanup)
 		}
-		if errors.Is(err, errExternalHostHelperPending) {
-			// PENDING_IMPL: the full 64 KiB frame is valid.
-			t.Skip("pending implementation in next worker")
-		}
 		require.NoError(t, err)
 		require.Len(t, result.Env, 1)
 		require.True(t, result.Env[0] == entry, "at-limit value was truncated")
@@ -371,10 +416,6 @@ func expectExternalHelperFailure(t *testing.T, helper *ExternalHostHelper, req e
 		cleanup = sync.OnceFunc(cleanup)
 		t.Cleanup(cleanup)
 	}
-	if errors.Is(err, errExternalHostHelperPending) {
-		// PENDING_IMPL: reject the wire input without returning partial state or leaking the secret.
-		t.Skip("pending implementation in next worker")
-	}
 	assertExternalHelperFailure(t, result, err, secret)
 	return err
 }
@@ -416,6 +457,166 @@ func TestExternalHostHelperTimeoutKillsGrandchild(t *testing.T) {
 	}
 }
 
+func TestExternalHostHelperLeaderExitReapsDescendants(t *testing.T) {
+	t.Run("no response timeout", func(t *testing.T) {
+		helper, req := hostHelperFixture(t, "leader-exit-on-prepare")
+		helper.PrepareTimeout = 300 * time.Millisecond
+		got, observer := prepareObservedHostHelper(t, helper, req, "grandchild ready\n")
+		assertExternalHelperFailure(t, got.result, got.err, helperTestSecret)
+		require.Regexp(t, `(?i)deadline|timed? ?out|timeout`, got.err.Error())
+		require.Nil(t, got.cleanup, "failed Prepare must not return cleanup")
+		observer.requireClosed(t)
+	})
+	t.Run("valid response cleanup", func(t *testing.T) {
+		helper, req := hostHelperFixture(t, "leader-exit-on-cleanup")
+		helper.PrepareTimeout = 5 * time.Second
+		helper.CleanupTimeout = 300 * time.Millisecond
+		got, observer := prepareObservedHostHelper(t, helper, req, "grandchild ready\n")
+		require.NoError(t, got.err)
+		require.Equal(t, []string{"SOFA_FIXTURE_READY=1"}, got.result.Env)
+		require.NotNil(t, got.cleanup)
+		observer.deadline = time.Now().Add(helperWatchdog)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			got.cleanup()
+		}()
+		_ = awaitHostHelperOperation(t, done, observer.deadline, "Cleanup")
+		observer.requireClosed(t)
+	})
+}
+
+func TestExternalHostHelperRejectsNullResponse(t *testing.T) {
+	helper, req := hostHelperFixture(t, "null-response")
+	result, cleanup, err := helper.Prepare(t.Context(), req, helperTestSecret)
+	if cleanup != nil {
+		cleanup = sync.OnceFunc(cleanup)
+		t.Cleanup(cleanup)
+	}
+	require.Error(t, err)
+	require.Empty(t, result.Env)
+	require.Nil(t, cleanup, "null response must not produce cleanup")
+	require.Contains(t, err.Error(), "malformed JSON response")
+
+	helper, req = hostHelperFixture(t, "empty-object-response")
+	result, cleanup, err = helper.Prepare(t.Context(), req, helperTestSecret)
+	if cleanup != nil {
+		cleanup = sync.OnceFunc(cleanup)
+		t.Cleanup(cleanup)
+	}
+	require.NoError(t, err)
+	require.Empty(t, result.Env)
+	require.NotNil(t, cleanup)
+	cleanup()
+}
+
+func TestExternalHostHelperPreStdinChildCleanup(t *testing.T) {
+	helper, req := hostHelperFixture(t, "pre-stdin-child")
+	helper.PrepareTimeout = 5 * time.Second
+	helper.CleanupTimeout = 500 * time.Millisecond
+	listener := listenHostHelperFixture(t)
+	t.Setenv("SOFA_299A_PRE_STDIN_OBSERVER", listener.Addr().String())
+	deadline := time.Now().Add(helperWatchdog)
+	require.NoError(t, listener.SetDeadline(deadline))
+	result, cleanup, err := helper.Prepare(t.Context(), req, helperTestSecret)
+	if cleanup != nil {
+		cleanup = sync.OnceFunc(cleanup)
+		t.Cleanup(cleanup)
+	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"SOFA_FIXTURE_PRE_STDIN=1"}, result.Env)
+	require.NotNil(t, cleanup)
+	conn, err := listener.Accept()
+	require.NoError(t, err, "pre-stdin child did not connect")
+	observer := observeHostHelperFixture(t, conn, deadline, "grandchild ready\n")
+	cleanup()
+	observer.requireClosed(t)
+}
+
+func TestExternalHostHelperContainmentSetupFailure(t *testing.T) {
+	stages := []helperLaunchStage{helperLaunchStageContainment}
+	if runtime.GOOS == "windows" {
+		stages = append(stages, helperLaunchStageAttach, helperLaunchStageResume)
+	}
+	for _, stage := range stages {
+		t.Run(string(stage), func(t *testing.T) {
+			helper, req := hostHelperFixture(t, "")
+			marker := filepath.Join(t.TempDir(), "launch-marker")
+			t.Setenv("SOFA_299A_LAUNCH_MARKER", marker)
+			previous := helperLaunchFailureHook
+			helperLaunchFailureHook = func(got helperLaunchStage) error {
+				if got == stage {
+					return errors.New("fixture containment failure")
+				}
+				return nil
+			}
+			t.Cleanup(func() { helperLaunchFailureHook = previous })
+			result, cleanup, err := helper.Prepare(t.Context(), req, helperTestSecret)
+			if cleanup != nil {
+				cleanup = sync.OnceFunc(cleanup)
+				t.Cleanup(cleanup)
+			}
+			require.Error(t, err)
+			require.Empty(t, result.Env)
+			require.Nil(t, cleanup)
+			_, statErr := os.Stat(marker)
+			require.ErrorIs(t, statErr, os.ErrNotExist, "helper must not execute after containment setup failure")
+		})
+	}
+}
+
+func TestExternalHostHelperWindowsExecutableLookup(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	self, err := os.Executable()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.True(t, filepath.IsAbs(dir), "fixture directory must be absolute")
+	target := filepath.Join(dir, helperTestName+".exe")
+	copyHostHelperExecutable(t, self, target)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PATHEXT", ".EXE")
+
+	cases := []struct {
+		name   string
+		binary string
+	}{
+		{name: "basename on PATH", binary: filepath.Base(target)},
+		{name: "absolute path without extension", binary: strings.TrimSuffix(target, ".exe")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := exec.LookPath(tc.binary)
+			require.NoError(t, err)
+			require.True(t, strings.EqualFold(resolved, target), "lookup resolved %q instead of %q", resolved, target)
+			helper, req := hostHelperFixture(t, "")
+			helper.Binary = tc.binary
+			result, cleanup, err := helper.Prepare(t.Context(), req, helperTestSecret)
+			if cleanup != nil {
+				cleanup = sync.OnceFunc(cleanup)
+				t.Cleanup(cleanup)
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cleanup)
+			require.Equal(t, []string{"SOFA_FIXTURE_READY=left=right"}, result.Env)
+			cleanup()
+		})
+	}
+}
+
+func copyHostHelperExecutable(t *testing.T, source, target string) {
+	t.Helper()
+	in, err := os.Open(source)
+	require.NoError(t, err)
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	require.NoError(t, err)
+	_, err = io.Copy(out, in)
+	require.NoError(t, err)
+	require.NoError(t, out.Close())
+}
+
 type observedHostHelperPrepare struct {
 	result  executor.HostHelperResult
 	cleanup func()
@@ -451,18 +652,8 @@ func prepareObservedHostHelper(t *testing.T, helper *ExternalHostHelper, req exe
 	go func() {
 		result, cleanup, err := helper.Prepare(ctx, req, helperTestSecret)
 		done <- observedHostHelperPrepare{result, cleanup, err}
-		if errors.Is(err, errExternalHostHelperPending) {
-			_ = listener.Close() // The stub will not connect.
-		}
 	}()
 	conn, err := listener.Accept()
-	if errors.Is(err, net.ErrClosed) {
-		got := awaitHostHelperOperation(t, done, deadline, "Prepare")
-		if errors.Is(got.err, errExternalHostHelperPending) {
-			// PENDING_IMPL: the process must start, connect, and be reaped by the adapter.
-			t.Skip("pending implementation in next worker")
-		}
-	}
 	require.NoError(t, err, "fixture did not connect before the watchdog")
 	observer := observeHostHelperFixture(t, conn, deadline, ready)
 	got := awaitHostHelperOperation(t, done, deadline, "Prepare")
@@ -626,13 +817,6 @@ func checkHostHelperResolverAssignment(t *testing.T, found bool, lookupErr error
 	result, err := rt.PrepareHostHelper(t.Context(), executor.HostHelperRequest{
 		Helper: selected, SecretName: task.Spec.SecretRefs[0].Name, SecretScope: scope,
 	})
-	if calls == 0 && legacy.callCount() == 1 {
-		require.NoError(t, err)
-		require.Equal(t, []string{"HELPER_READY=1"}, result.Env)
-		require.Zero(t, dynamic.callCount())
-		// PENDING_IMPL: wire the configured resolver; the legacy-only baseline just ran.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, 1, calls)
 	require.Zero(t, legacy.callCount())
 	if found {
@@ -653,10 +837,6 @@ func TestStaticHostHelperResolver(t *testing.T) {
 	expected := HostHelperRegistration{Scopes: []string{"fixture-scope"}, Helper: &recordingHostHelper{}}
 	resolver := StaticHostHelperResolver{helperTestName: expected}
 	got, found, err := resolver.Resolve(t.Context(), executor.AssignedTask{TaskID: "fixture-task"}, helperTestName)
-	if errors.Is(err, errExternalHostHelperPending) {
-		// PENDING_IMPL: static resolution preserves registered helpers and scopes.
-		t.Skip("pending implementation in next worker")
-	}
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, expected, got)

@@ -367,6 +367,9 @@ func isLoopbackHost(host string) bool {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "host-helper" {
+		return runHostHelperCommand(ctx, args[1:])
+	}
 	flags := flag.NewFlagSet("sofa-executor", flag.ContinueOnError)
 	listenFlag := flags.String("listen", os.Getenv("NIB_EXECUTOR_ENDPOINT"),
 		"local listen endpoint (unix:///absolute/path.sock or tcp://127.0.0.1:port; env: NIB_EXECUTOR_ENDPOINT)")

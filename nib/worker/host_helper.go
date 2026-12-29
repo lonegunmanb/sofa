@@ -26,6 +26,10 @@ type HostHelper interface {
 type HostHelperRegistration struct {
 	Scopes []string
 	Helper HostHelper
+	// ExternalBinary optionally names an operator-trusted helper executable.
+	// When Helper is nil, PrepareHostHelper adapts the binary with
+	// ExternalHostHelper.
+	ExternalBinary string
 }
 
 // HostHelperResolver resolves a helper registration for an assigned task.
@@ -37,8 +41,12 @@ type HostHelperResolver interface {
 type StaticHostHelperResolver map[string]HostHelperRegistration
 
 // Resolve looks up a helper by name.
-func (StaticHostHelperResolver) Resolve(context.Context, executor.AssignedTask, string) (HostHelperRegistration, bool, error) {
-	return HostHelperRegistration{}, false, errExternalHostHelperPending
+func (r StaticHostHelperResolver) Resolve(_ context.Context, _ executor.AssignedTask, name string) (HostHelperRegistration, bool, error) {
+	registration, ok := r[name]
+	if !ok {
+		return HostHelperRegistration{}, false, nil
+	}
+	return registration, true, nil
 }
 
 type hostHelperState struct {
@@ -116,9 +124,19 @@ func (r *taskRuntime) PrepareHostHelper(
 	if err != nil {
 		return executor.HostHelperResult{}, err
 	}
-	registration, ok := r.worker.opts.HostHelpers[normalized.Helper]
-	if !ok || registration.Helper == nil {
+	registration, ok, err := r.resolveHostHelperRegistration(ctx, normalized.Helper)
+	if err != nil {
+		return executor.HostHelperResult{}, err
+	}
+	if !ok {
 		return executor.HostHelperResult{}, fmt.Errorf("nib worker: host helper %q is unavailable", normalized.Helper)
+	}
+	if registration.Helper == nil {
+		binary := strings.TrimSpace(registration.ExternalBinary)
+		if binary == "" {
+			return executor.HostHelperResult{}, fmt.Errorf("nib worker: host helper %q is unavailable", normalized.Helper)
+		}
+		registration.Helper = &ExternalHostHelper{Binary: binary}
 	}
 	if !hostHelperScopeAllowed(registration, normalized.SecretScope) {
 		return executor.HostHelperResult{}, fmt.Errorf(
@@ -140,6 +158,16 @@ func (r *taskRuntime) PrepareHostHelper(
 	}
 	r.hostHelper.store(key, result, cleanup)
 	return cloneHostHelperResult(result), nil
+}
+
+func (r *taskRuntime) resolveHostHelperRegistration(
+	ctx context.Context,
+	name string,
+) (HostHelperRegistration, bool, error) {
+	if r.worker.opts.HostHelperResolver != nil {
+		return r.worker.opts.HostHelperResolver.Resolve(ctx, r.assign, name)
+	}
+	return StaticHostHelperResolver(r.worker.opts.HostHelpers).Resolve(ctx, r.assign, name)
 }
 
 func (r *taskRuntime) resolveHostHelperSecret(req executor.HostHelperRequest) (string, error) {
