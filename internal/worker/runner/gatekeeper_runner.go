@@ -6,6 +6,7 @@ import (
 
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
@@ -74,7 +75,7 @@ func RunGatekeepers(
 		HostWorkspaceDir:     runSpec.HostWorkspaceDir,
 		ContainerName:        runSpec.ExistingContainerName,
 		ContainerPrefix:      "sofa-gk-",
-		ContainerRoot:        "/.sofa",
+		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
 		ContainerBundleRoot:  bundleRoot,
 		BundleDir:            runSpec.BundleDir,
 		ImportsDir:           runSpec.ImportsDir,

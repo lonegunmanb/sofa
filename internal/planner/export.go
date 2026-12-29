@@ -27,6 +27,7 @@ import (
 	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -878,7 +879,7 @@ func encodeWorkerArtifacts(specs map[string]workerspec.Artifact) cty.Value {
 			"name":           cty.StringVal(art.Name),
 			"type":           cty.StringVal(art.Type),
 			"path":           cty.StringVal(art.Path),
-			"container_path": cty.StringVal(art.ContainerPath()),
+			"container_path": cty.StringVal(art.ContainerPathFor(nibbrand.DefaultSofa())),
 			"description":    cty.StringVal(art.Description),
 			"required":       cty.BoolVal(art.Required),
 			"non_empty":      cty.BoolVal(art.NonEmpty),

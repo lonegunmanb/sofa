@@ -67,17 +67,17 @@ func DefaultNib() Config {
 
 // WorkerEventsTopic returns the PubSub topic worker lifecycle events are
 // published to. The event topic prefix is trimmed and defaulted first, so a
-// zero Config keeps the historical sofa topic while DefaultNib yields the nib
-// topic.
+// zero Config yields the neutral nib topic while DefaultSofa yields the
+// historical sofa topic.
 func (c Config) WorkerEventsTopic() string {
 	return strings.TrimSpace(c.WithDefaults().EventTopicPrefix) + ".worker.events"
 }
 
 // WithDefaults returns a copy of c with every blank field replaced by the
-// corresponding DefaultSofa value. Non-blank fields are preserved verbatim so a
+// corresponding DefaultNib value. Non-blank fields are preserved verbatim so a
 // caller can override a single prefix without restating the whole table.
 func (c Config) WithDefaults() Config {
-	defaults := DefaultSofa()
+	defaults := DefaultNib()
 	if strings.TrimSpace(c.AppName) == "" {
 		c.AppName = defaults.AppName
 	}

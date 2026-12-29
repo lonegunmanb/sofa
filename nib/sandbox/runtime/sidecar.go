@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
@@ -124,15 +125,18 @@ func nestingSuffix(mainContainerName string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
-// nestingSidecarName returns the sidecar container name paired with mainContainerName.
-func nestingSidecarName(mainContainerName string) string {
-	return "sofa-sc-" + nestingSuffix(mainContainerName)
+// nestingSidecarNameFor returns the brand-prefixed sidecar container name paired with
+// mainContainerName.
+func nestingSidecarNameFor(cfg brand.Config, mainContainerName string) string {
+	return cfg.WithDefaults().AppName + "-sc-" + nestingSuffix(mainContainerName)
 }
 
-// nestingVolumeNames returns the socket and temporary volume names paired with a container.
-func nestingVolumeNames(mainContainerName string) (sockVol string, tmpVol string) {
+// nestingVolumeNamesFor returns the brand-prefixed socket and temporary volume names paired with a
+// container.
+func nestingVolumeNamesFor(cfg brand.Config, mainContainerName string) (sockVol string, tmpVol string) {
+	appName := cfg.WithDefaults().AppName
 	suffix := nestingSuffix(mainContainerName)
-	return "sofa-sock-" + suffix, "sofa-tmp-" + suffix
+	return appName + "-sock-" + suffix, appName + "-tmp-" + suffix
 }
 
 func validateNestingName(name, kind string) (string, error) {
@@ -265,9 +269,9 @@ func buildDockerSidecarScript(hasMirror bool) string {
 		`chmod 0700 "$XDG_RUNTIME_DIR"`,
 		`if command -v dockerd-rootless.sh >/dev/null 2>&1; then exec dockerd-rootless.sh --host=` +
 			ContainerNestingSocketURI + mirrorFlag + `; fi`,
-		`if command -v dockerd >/dev/null 2>&1; then echo "sofa: dockerd-rootless.sh is unavailable; falling back to dockerd (requires privileged nesting)" >&2; exec dockerd --host=` +
+		`if command -v dockerd >/dev/null 2>&1; then echo "nib: dockerd-rootless.sh is unavailable; falling back to dockerd (requires privileged nesting)" >&2; exec dockerd --host=` +
 			ContainerNestingSocketURI + mirrorFlag + `; fi`,
-		`echo "sofa: nesting image provides neither dockerd-rootless.sh nor dockerd" >&2`,
+		`echo "nib: nesting image provides neither dockerd-rootless.sh nor dockerd" >&2`,
 		`exit 127`,
 	}
 	return strings.Join(steps, " && ")
@@ -492,11 +496,10 @@ func sidecarProbeArgs(sidecarName, runtimeName string) []string {
 // Slice 140 — isolated-kernel (Kata dual-MicroVM) engine sidecar
 // ---------------------------------------------------------------------------
 
-// nestingNetworkName returns the dedicated CNI bridge shared by the primary MicroVM/Sentry and its
-// engine sidecar. A user-defined bridge is mandatory: the default bridge cannot resolve the
-// sidecar by name and cannot isolate two sibling kernels from the host's other containers.
-func nestingNetworkName(mainContainerName string) string {
-	return "sofa-net-" + nestingSuffix(mainContainerName)
+// nestingNetworkNameFor returns the brand-prefixed dedicated CNI bridge shared by the primary
+// MicroVM/Sentry and its engine sidecar.
+func nestingNetworkNameFor(cfg brand.Config, mainContainerName string) string {
+	return cfg.WithDefaults().AppName + "-net-" + nestingSuffix(mainContainerName)
 }
 
 // buildIsolatedSidecarScript renders the entrypoint of the isolated-kernel engine sidecar.
@@ -510,13 +513,15 @@ func nestingNetworkName(mainContainerName string) string {
 //
 // waitTicks is derived from startup_timeout so the mTLS readiness wait tracks configuration
 // instead of a hard-coded 15s.
-func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) string {
+// buildIsolatedSidecarScriptFor renders the entrypoint with brand-controlled startup diagnostics.
+func buildIsolatedSidecarScriptFor(cfg brand.Config, hasBackingVol, hasMirror bool, waitTicks int) string {
 	if waitTicks < 300 {
 		waitTicks = 300
 	}
+	logPrefix := cfg.WithDefaults().AppName
 	waitTLS := fmt.Sprintf(
-		`chmod 0777 /tmp && i=0 && while [ ! -s "${%s}/%s" ]; do i=$((i+1)); if [ "$i" -ge %d ]; then echo "sofa: timed out waiting for sidecar mTLS bundle" >&2; exit 1; fi; sleep 0.05; done`,
-		sidecarTLSServerDirEnv, sidecarTLSReadyFile, waitTicks,
+		`chmod 0777 /tmp && i=0 && while [ ! -s "${%s}/%s" ]; do i=$((i+1)); if [ "$i" -ge %d ]; then echo "%s: timed out waiting for sidecar mTLS bundle" >&2; exit 1; fi; sleep 0.05; done`,
+		sidecarTLSServerDirEnv, sidecarTLSReadyFile, waitTicks, logPrefix,
 	)
 	// A kata guest without --privileged boots with /proc/sys, /sys and /sys/fs/cgroup read-only,
 	// and moby#43093 wedges dockerd on a non-empty root cgroup.
@@ -537,7 +542,7 @@ func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) st
 		`if [ ! -f "$img" ]; then truncate -s 64G "$img" && mkfs.ext4 -F -q "$img"; ` +
 		`else e2fsck -pf "$img" >/dev/null 2>&1 || [ "$?" -le 2 ]; fi && ` +
 		`mount -o loop "$img" /var/lib/docker` +
-		`) || { echo "sofa: warning: failed to loop-mount ${` + sidecarBackingDirEnv + `}/docker.ext4; falling back to volatile tmpfs for /var/lib/docker" >&2; mount -t tmpfs -o exec tmpfs /var/lib/docker; }`
+		`) || { echo "` + logPrefix + `: warning: failed to loop-mount ${` + sidecarBackingDirEnv + `}/docker.ext4; falling back to volatile tmpfs for /var/lib/docker" >&2; mount -t tmpfs -o exec tmpfs /var/lib/docker; }`
 
 	mirrorFlag := ""
 	if hasMirror {
@@ -610,7 +615,8 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 		args = appendBindMountArg(args, wm)
 	}
 
-	script := buildIsolatedSidecarScript(
+	script := buildIsolatedSidecarScriptFor(
+		layout.brandConfig(),
 		store != "",
 		cfg.mirror != "",
 		int(cfg.timeout/(50*time.Millisecond)),

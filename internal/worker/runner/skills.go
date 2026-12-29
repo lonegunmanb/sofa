@@ -319,7 +319,8 @@ func relocateSkillDirectory(raw, bundleDir string) (string, error) {
 		return "", err
 	}
 	if strings.HasPrefix(raw, "/") {
-		return sandboxruntime.NormalizeLegacyContainerSystemPath(path.Clean(raw)), nil
+		cleaned := canonicalizeQCReprosSkillDirectory(path.Clean(raw))
+		return sandboxruntime.NormalizeLegacyContainerSystemPath(cleaned), nil
 	}
 
 	cleaned := path.Clean(raw)
@@ -331,6 +332,19 @@ func relocateSkillDirectory(raw, bundleDir string) (string, error) {
 		return relocateContainerBundleSkill(cleaned, bundleDir), nil
 	}
 	return sandboxruntime.DefaultContainerWorkingDir + "/" + cleaned, nil
+}
+
+// canonicalizeQCReprosSkillDirectory maps the legacy sofa QC repros root and its slash-delimited
+// children onto the canonical dual-root writable path. nib no longer owns domain-specific path
+// aliases, so the sofa boundary restores the historical mapping here.
+func canonicalizeQCReprosSkillDirectory(cleaned string) string {
+	if cleaned == ContainerQCReprosDir {
+		return ContainerDualRootQCReprosDir
+	}
+	if strings.HasPrefix(cleaned, ContainerQCReprosDir+"/") {
+		return ContainerDualRootQCReprosDir + strings.TrimPrefix(cleaned, ContainerQCReprosDir)
+	}
+	return cleaned
 }
 
 func validateSkillDirectorySyntax(raw string) error {

@@ -293,9 +293,9 @@ const (
 	EventSubagentFailed
 	EventSessionWarning
 	EventSessionIdle
-	EventGatekeeperStart
-	EventGatekeeperFailure
-	EventGatekeeperResult
+	EventVerifierStart
+	EventVerifierFailure
+	EventVerifierResult
 	EventHumanInterjection
 	EventBoardMessage
 	EventContextPressure

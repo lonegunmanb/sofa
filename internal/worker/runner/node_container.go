@@ -94,10 +94,10 @@ type nodeContainerStartParams struct {
 	Expert2ToolsDir   string
 	Expert2StoreDir   string
 	Expert2ToolIPCDir string
-	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when
+	// NibRORootDir and NibRWRootDir enable the dual security-domain root mount model when
 	// both are non-empty. They are the host roots of <execRoot>/sofa-ro and <execRoot>/sofa-rw.
-	SofaRORootDir string
-	SofaRWRootDir string
+	NibRORootDir string
+	NibRWRootDir string
 }
 
 // PluginPortForRole reports the container-side plugin listener of one harness role and the host
@@ -172,13 +172,8 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, fmt.Errorf("worker runner: deduplicate harness mounts: %w", err)
 	}
 	engine := r.sandboxEngine()
-	budgetOpts := sandboxspec.DualRootMountBudgetOptions{
-		DistinctHarnesses:   len(harnessMounts),
-		HasContainerNesting: p.Sandbox.ContainerNesting != nil,
-		HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
-	}
-	if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
-		return nil, fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	if err := validateNodeContainerMountBudget(p, engine, len(harnessMounts)); err != nil {
+		return nil, err
 	}
 
 	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
@@ -209,7 +204,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 
 		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
 	}
-	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
+	if strings.TrimSpace(p.NibRORootDir) != "" && strings.TrimSpace(p.NibRWRootDir) != "" {
 		target.HarnessMountByRole = harnessMountByRole
 		target.ContainerPluginDir = sandboxruntime.ContainerRWPluginDir
 		target.DualRoot = true
@@ -217,6 +212,24 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		target.ContainerPluginDir = sandboxruntime.ContainerPluginDirForRoot("/.sofa")
 	}
 	return target, nil
+}
+
+func validateNodeContainerMountBudget(p nodeContainerStartParams, engine sandboxruntime.Engine, harnessMountCount int) error {
+	if strings.TrimSpace(p.NibRORootDir) != "" && strings.TrimSpace(p.NibRWRootDir) != "" {
+		budgetOpts := sandboxspec.DualRootMountBudgetOptions{
+			DistinctHarnesses:   harnessMountCount,
+			HasContainerNesting: p.Sandbox.ContainerNesting != nil,
+			HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
+		}
+		if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
+			return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+		}
+		return nil
+	}
+	if err := nibsandboxspec.ValidateNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, sofaNodeContainerMountOptions(p.QCReprosDir)); err != nil {
+		return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
+	}
+	return nil
 }
 
 func nodeContainerProxyInfo(engine sandboxruntime.Engine) *llmProxyInfo {
@@ -309,8 +322,8 @@ func newNodeContainerSpec(
 		Expert2ToolsDir:        p.Expert2ToolsDir,
 		Expert2SessionStoreDir: p.Expert2StoreDir,
 		Expert2ToolIPCDir:      p.Expert2ToolIPCDir,
-		SofaRORootDir:          p.SofaRORootDir,
-		SofaRWRootDir:          p.SofaRWRootDir,
+		SofaRORootDir:          p.NibRORootDir,
+		SofaRWRootDir:          p.NibRWRootDir,
 	}
 	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
 		// The experts run concurrently with work/qc, so each needs its own loopback port.

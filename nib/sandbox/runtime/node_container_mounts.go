@@ -138,13 +138,14 @@ func appendExtraMountDescriptors(descriptors []sandboxspec.MountDescriptor, moun
 // appendDualRootSystemMountDescriptors renders only the two dual security-domain root mounts,
 // mirroring appendDualRootSystemMountArgs in launcher order.
 func appendDualRootSystemMountDescriptors(descriptors []sandboxspec.MountDescriptor, layout SessionMountLayout) ([]sandboxspec.MountDescriptor, error) {
+	roTarget, rwTarget := brandedDualRootTargets(layout.ContainerRoot)
 	roots := []struct {
 		hostDir  string
 		target   string
 		readOnly bool
 	}{
-		{layout.SofaRORootDir, ContainerSofaRORoot, true},
-		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+		{layout.nibRORootDir(), roTarget, true},
+		{layout.nibRWRootDir(), rwTarget, false},
 	}
 	for _, root := range roots {
 		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
@@ -202,11 +203,11 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 		return nil, err
 	}
 	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
-		_, tmpVol := nestingVolumeNames(layout.ContainerName)
+		_, tmpVol := nestingVolumeNamesFor(layout.brandConfig(), layout.ContainerName)
 		tmpDescriptor := nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg)
 		if layout.isDualRoot() {
-			// The mTLS client PKI is staged into <SofaRORootDir>/engine-tls and reaches the primary
-			// container through ContainerSofaRORoot, so only the shared /tmp volume is added.
+			// The mTLS client PKI is staged into <NibRORootDir>/engine-tls and reaches the primary
+			// container through the read-only root mount, so only the shared /tmp volume is added.
 			return append(descriptors, tmpDescriptor), nil
 		}
 		return append(descriptors,
@@ -218,7 +219,7 @@ func appendNestingMountDescriptors(descriptors []sandboxspec.MountDescriptor, la
 			tmpDescriptor,
 		), nil
 	}
-	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
+	sockVol, tmpVol := nestingVolumeNamesFor(layout.brandConfig(), layout.ContainerName)
 	return append(descriptors,
 		nerdctlNamedVolumeDescriptor(sockVol, ContainerNestingSocketDir, volumeCfg),
 		nerdctlNamedVolumeDescriptor(tmpVol, "/tmp", volumeCfg),

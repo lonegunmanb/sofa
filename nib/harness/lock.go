@@ -345,19 +345,19 @@ func CanSatisfyHarnessLockWithOptions(cfg harnessspec.HarnessConfig, lockFile Pl
 		}
 		if entry.Source != cfg.Source || entry.Version != cfg.Version {
 			return fmt.Errorf(
-				"harness %q lockfile mismatch (locked %s@%s, configured %s@%s); run sofa init --upgrade",
+				"harness %q lockfile mismatch (locked %s@%s, configured %s@%s); update plugins.lock.json",
 				cfg.Name, entry.Source, entry.Version, cfg.Source, cfg.Version,
 			)
 		}
 		if !canReuseCachedEntryWithPrefixes(cfg, entry, prefixes) {
 			return fmt.Errorf(
-				"harness %q lockfile entry does not satisfy signature policy %q; run sofa init --upgrade",
+				"harness %q lockfile entry does not satisfy signature policy %q; update plugins.lock.json",
 				cfg.Name, cfg.Signature,
 			)
 		}
 		return nil
 	}
-	return fmt.Errorf("harness %q (%s@%s) is not locked in plugins.lock.json; run sofa init --upgrade", cfg.Name, cfg.Source, cfg.Version)
+	return fmt.Errorf("harness %q (%s@%s) is not locked in plugins.lock.json; update plugins.lock.json", cfg.Name, cfg.Source, cfg.Version)
 }
 
 func canReuseCachedEntry(cfg harnessspec.HarnessConfig, entry PluginLockEntry) bool {

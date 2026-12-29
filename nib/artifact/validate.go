@@ -8,19 +8,34 @@ import (
 	"path"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // Issue describes a structured artifact validation issue aligned with internal/spec.Issue.
 type Issue = model.Issue
 
-// Validate verifies declared worker artifacts inside host artifactsDir (mounted at /.sofa/artifacts).
-// It confines traversal with os.OpenRoot, rejects any symlinks, and returns valid declarations
-// alongside structured validation issues for agent self-repair.
+// ValidationOptions configures how validation diagnostics project artifact paths.
+type ValidationOptions struct {
+	// ArtifactsRoot is the path prefix shown in issue paths and path-bearing messages. Empty
+	// selects the canonical nib container artifacts root (/.nib/rw/artifacts).
+	ArtifactsRoot string
+}
+
+// Validate verifies declared worker artifacts inside host artifactsDir (mounted at the canonical
+// nib artifacts root by default). It confines traversal with os.OpenRoot, rejects any symlinks,
+// and returns valid declarations alongside structured validation issues for agent self-repair.
 func Validate(artifactsDir string, decls []Artifact) ([]Artifact, []Issue, error) {
+	return ValidateWithOptions(artifactsDir, decls, ValidationOptions{})
+}
+
+// ValidateWithOptions verifies declared worker artifacts while projecting every diagnostic path
+// through opts.ArtifactsRoot so issue paths and messages share one filesystem namespace.
+func ValidateWithOptions(artifactsDir string, decls []Artifact, opts ValidationOptions) ([]Artifact, []Issue, error) {
 	if strings.TrimSpace(artifactsDir) == "" {
 		return nil, nil, fmt.Errorf("artifact directory is required")
 	}
+	projectionRoot := normalizeArtifactsProjectionRoot(opts.ArtifactsRoot)
 
 	seen := make(map[string]struct{}, len(decls))
 	cleaned := make([]Artifact, len(decls))
@@ -50,7 +65,7 @@ func Validate(artifactsDir string, decls []Artifact) ([]Artifact, []Issue, error
 			issues := make([]Issue, 0)
 			for _, decl := range cleaned {
 				if decl.Required {
-					issues = append(issues, missingArtifactIssue(decl))
+					issues = append(issues, missingArtifactIssue(decl, projectionRoot))
 				}
 			}
 			return nil, issues, nil
@@ -74,7 +89,7 @@ func Validate(artifactsDir string, decls []Artifact) ([]Artifact, []Issue, error
 	issues := make([]Issue, 0)
 
 	for _, decl := range cleaned {
-		declIssues, ok, valErr := validateOneArtifact(root, decl)
+		declIssues, ok, valErr := validateOneArtifact(root, decl, projectionRoot)
 		if valErr != nil {
 			return nil, nil, valErr
 		}
@@ -86,22 +101,34 @@ func Validate(artifactsDir string, decls []Artifact) ([]Artifact, []Issue, error
 	return valid, issues, nil
 }
 
-func validateOneArtifact(root *os.Root, decl Artifact) ([]Issue, bool, error) {
+func normalizeArtifactsProjectionRoot(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, `\`) || strings.ContainsRune(trimmed, 0) {
+		return ArtifactsRootFor(brand.DefaultNib())
+	}
+	return path.Clean(trimmed)
+}
+
+func projectArtifactPath(projectionRoot string, decl Artifact) string {
+	return path.Join(projectionRoot, decl.Path)
+}
+
+func validateOneArtifact(root *os.Root, decl Artifact, projectionRoot string) ([]Issue, bool, error) {
 	if blockedParent, blocked, missing, err := inspectAncestors(root, decl); err != nil {
 		return nil, false, err
 	} else if blocked {
 		if decl.Required {
 			return []Issue{newIssue(
 				"artifact_path_blocked",
-				fmt.Sprintf("required artifact %q is blocked by non-directory parent %q", decl.Name, blockedParent),
-				decl.ContainerPath(),
+				fmt.Sprintf("required artifact %q is blocked by non-directory parent %q", decl.Name, path.Join(projectionRoot, blockedParent)),
+				projectArtifactPath(projectionRoot, decl),
 				"replace the blocking parent with a directory and create the artifact",
 			)}, false, nil
 		}
 		return nil, false, nil
 	} else if missing {
 		if decl.Required {
-			return []Issue{missingArtifactIssue(decl)}, false, nil
+			return []Issue{missingArtifactIssue(decl, projectionRoot)}, false, nil
 		}
 		return nil, false, nil
 	}
@@ -110,7 +137,7 @@ func validateOneArtifact(root *os.Root, decl Artifact) ([]Issue, bool, error) {
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if decl.Required {
-				return []Issue{missingArtifactIssue(decl)}, false, nil
+				return []Issue{missingArtifactIssue(decl, projectionRoot)}, false, nil
 			}
 			return nil, false, nil
 		}
@@ -128,14 +155,14 @@ func validateOneArtifact(root *os.Root, decl Artifact) ([]Issue, bool, error) {
 		return []Issue{newIssue(
 			"artifact_type_mismatch",
 			fmt.Sprintf("artifact %q is not a %s", decl.Name, decl.Type),
-			decl.ContainerPath(),
+			projectArtifactPath(projectionRoot, decl),
 			fmt.Sprintf("replace it with a %s", decl.Type),
 		)}, false, nil
 	}
 
 	if decl.Type == "file" {
 		if decl.NonEmpty && info.Size() == 0 {
-			return []Issue{emptyArtifactIssue(decl)}, false, nil
+			return []Issue{emptyArtifactIssue(decl, projectionRoot)}, false, nil
 		}
 		return nil, true, nil
 	}
@@ -145,7 +172,7 @@ func validateOneArtifact(root *os.Root, decl Artifact) ([]Issue, bool, error) {
 		return nil, false, fmt.Errorf("inspect artifact %q directory %q: %w", decl.Name, decl.Path, err)
 	}
 	if decl.NonEmpty && !hasRegularFile {
-		return []Issue{emptyArtifactIssue(decl)}, false, nil
+		return []Issue{emptyArtifactIssue(decl, projectionRoot)}, false, nil
 	}
 	return nil, true, nil
 }
@@ -173,7 +200,7 @@ func inspectAncestors(root *os.Root, decl Artifact) (blockedParent string, block
 			return "", false, false, fmt.Errorf("artifact %q ancestor %q is a symlink, which is forbidden", decl.Name, cur)
 		}
 		if !info.IsDir() {
-			return path.Join(ContainerArtifactsRoot, cur), true, false, nil
+			return cur, true, false, nil
 		}
 	}
 	return "", false, false, nil
@@ -207,20 +234,20 @@ func inspectDirectoryTree(root *os.Root, dirRel string) (bool, error) {
 	return hasRegularFile, nil
 }
 
-func missingArtifactIssue(decl Artifact) Issue {
+func missingArtifactIssue(decl Artifact, projectionRoot string) Issue {
 	return newIssue(
 		"artifact_missing",
 		fmt.Sprintf("required artifact %q does not exist", decl.Name),
-		decl.ContainerPath(),
+		projectArtifactPath(projectionRoot, decl),
 		"create the artifact at the declared path",
 	)
 }
 
-func emptyArtifactIssue(decl Artifact) Issue {
+func emptyArtifactIssue(decl Artifact, projectionRoot string) Issue {
 	return newIssue(
 		"artifact_empty",
 		fmt.Sprintf("artifact %q is empty", decl.Name),
-		decl.ContainerPath(),
+		projectArtifactPath(projectionRoot, decl),
 		"write non-empty artifact content at the declared path",
 	)
 }

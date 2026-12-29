@@ -1331,8 +1331,8 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		WorkHarness:          s.cfg.workHarness,
 		QCHarness:            qcHarness,
 		NestingStorageVolume: s.workStoreVolume,
-		SofaRORootDir:        s.roots.sofaRORoot,
-		SofaRWRootDir:        s.roots.sofaRWRoot,
+		NibRORootDir:         s.roots.sofaRORoot,
+		NibRWRootDir:         s.roots.sofaRWRoot,
 	}
 	if s.cfg.duo != nil && expert1 != nil && expert2 != nil {
 		params.Expert1Harness = &expert1.Harness
@@ -1366,7 +1366,7 @@ func (r *WorkerRunner) finalizeRun(ctx context.Context, req NodeExecutionRequest
 	}
 	var publishedArts []artifact.PublishedArtifact
 	if len(st.artifactDecls) > 0 {
-		validDecls, issues, valErr := artifact.Validate(st.roots.artifactsDir, st.artifactDecls)
+		validDecls, issues, valErr := artifact.ValidateWithOptions(st.roots.artifactsDir, st.artifactDecls, artifact.ValidationOptions{ArtifactsRoot: st.promptPathLayout().artifactsRoot})
 		if valErr != nil {
 			return failedOutcome(valErr)
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -1063,7 +1064,7 @@ func attachWorkerLocals(
 				"name":        cty.StringVal(art.Name),
 				"kind":        cty.StringVal("artifact"),
 				"type":        cty.StringVal(art.Type),
-				"path":        cty.StringVal(art.ArtifactPath(hostSandbox)),
+				"path":        cty.StringVal(art.ArtifactPathFor(nibbrand.DefaultSofa(), hostSandbox)),
 				"rel_path":    cty.StringVal(art.Path),
 				"description": cty.StringVal(art.Description),
 				"required":    cty.BoolVal(art.Required),

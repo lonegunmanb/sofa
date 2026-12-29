@@ -12,6 +12,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -345,7 +346,7 @@ func callerArtifactsObject(runtimeArtifacts map[string]ArtifactRuntimeState) cty
 	for name, rt := range runtimeArtifacts {
 		containerPath := rt.ContainerPath
 		if containerPath == "" {
-			containerPath = nibartifact.ArtifactSpec{Name: name, Path: rt.RelPath}.ContainerPath()
+			containerPath = nibartifact.ArtifactSpec{Name: name, Path: rt.RelPath}.ContainerPathFor(nibbrand.DefaultSofa())
 		}
 		out[name] = cty.ObjectVal(map[string]cty.Value{
 			"id":          cty.StringVal(rt.ID),

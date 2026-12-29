@@ -11,6 +11,7 @@ import (
 	internalartifact "github.com/lonegunmanb/sofa/internal/artifact"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -77,7 +78,7 @@ func artifactValueForRuntime(artifact Artifact, hostSandbox bool) cty.Value {
 		"name":        cty.StringVal(artifact.Name),
 		"kind":        cty.StringVal("artifact"),
 		"type":        cty.StringVal(artifact.Type),
-		"path":        cty.StringVal(artifact.ArtifactPath(hostSandbox)),
+		"path":        cty.StringVal(artifact.ArtifactPathFor(nibbrand.DefaultSofa(), hostSandbox)),
 		"rel_path":    cty.StringVal(artifact.Path),
 		"description": cty.StringVal(artifact.Description),
 		"required":    cty.BoolVal(artifact.Required),

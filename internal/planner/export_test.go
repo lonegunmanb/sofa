@@ -282,7 +282,7 @@ output "secret_out" {
 	// Missing / mismatched lockfile must fail when RequirePluginLock is true.
 	_, err = cfg.ExportPlan(planner.ExportOptions{RequirePluginLock: true})
 	require.ErrorContains(t, err, "antigravity")
-	require.ErrorContains(t, err, "sofa init")
+	require.ErrorContains(t, err, "plugins.lock.json")
 
 	exported, err := cfg.ExportPlan(planner.ExportOptions{
 		PluginLock:        lockFile,
@@ -436,7 +436,7 @@ module "child" {
 		RequirePluginLock: true,
 	})
 	require.ErrorContains(t, err, "child_remote")
-	require.ErrorContains(t, err, "sofa init")
+	require.ErrorContains(t, err, "plugins.lock.json")
 }
 
 func TestExportPlanAndDisplayRedactChildSensitiveLiteralInputsAndInlineSecrets(t *testing.T) {

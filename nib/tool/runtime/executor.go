@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
@@ -94,8 +95,8 @@ type ExecutorOptions struct {
 	// external_tool program arguments. Empty defaults to "/.nib/bundle".
 	ContainerBundleRoot string
 	// ContainerImportsRoot is the in-container path of the imports tree used when relocating
-	// external_tool program arguments. Empty selects "/.sofa/ro/imports" for a shared
-	// container layout and "/.nib/imports" for the neutral one-shot layout.
+	// external_tool program arguments. Empty selects the shared dual-root imports tree for a
+	// sofa container layout and "/.nib/imports" for the neutral one-shot layout.
 	ContainerImportsRoot string
 	Exec                 ContainerExecFunc
 	LookupEnv            func(string) (string, bool)
@@ -191,7 +192,8 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 
 func defaultContainerImportsRoot(containerBundleRoot string) string {
 	cleaned := strings.TrimRight(strings.TrimSpace(containerBundleRoot), "/")
-	if cleaned == "/.sofa" || strings.HasPrefix(cleaned, "/.sofa/") {
+	legacyRoot := strings.TrimRight(brand.DefaultSofa().ContainerRootDir, "/") // compat: legacy sofa container root fallback
+	if cleaned == legacyRoot || strings.HasPrefix(cleaned, legacyRoot+"/") {
 		return sandboxruntime.ContainerROImportsDir
 	}
 	return sandboxruntime.DefaultContainerRoot + "/imports"
@@ -368,7 +370,7 @@ func (e *Executor) prepareInvocationRuntime(ctx context.Context, binding ToolBin
 	}
 
 	// Declared env/env_refs are validated the same way for every kind and every runtime, so a
-	// workflow can never smuggle a reserved SOFA_TOOL_* key past the container path.
+	// workflow can never smuggle a reserved NIB_TOOL_*/SOFA_TOOL_* key past the container path.
 	toolEnv := map[string]string{}
 	var secrets []string
 	if len(binding.Env) > 0 || len(binding.EnvRefs) > 0 {
@@ -386,7 +388,9 @@ func (e *Executor) prepareInvocationRuntime(ctx context.Context, binding ToolBin
 		return invocationRuntime{}, &result
 	}
 	if channel != nil {
-		toolEnv[ToolResultPathEnv] = channel.TargetPath()
+		target := channel.TargetPath()
+		toolEnv[ToolResultPathEnv] = target
+		toolEnv[LegacyToolResultPathEnv] = target
 	}
 	var hostToolEnvMap map[string]string
 	if e.hostMode {
@@ -688,7 +692,7 @@ func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv 
 	for _, k := range slices.Sorted(maps.Keys(staticEnv)) {
 		v := staticEnv[k]
 		if IsReservedToolEnvKey(k) {
-			return nil, nil, fmt.Errorf("tool environment key %q is reserved by sofa runtime", k)
+			return nil, nil, fmt.Errorf("tool environment key %q is reserved by the tool runtime", k)
 		}
 		out[k] = v
 	}
@@ -699,7 +703,7 @@ func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv 
 			return nil, secrets, fmt.Errorf("external_tool env_refs[%q] (%q) must not be empty", dstKey, srcEnv)
 		}
 		if IsReservedToolEnvKey(dstKey) {
-			return nil, secrets, fmt.Errorf("tool environment key %q is reserved by sofa runtime", dstKey)
+			return nil, secrets, fmt.Errorf("tool environment key %q is reserved by the tool runtime", dstKey)
 		}
 		val, ok := lookupEnv(srcEnv)
 		if !ok || strings.TrimSpace(val) == "" {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1188,7 +1189,7 @@ func TestPodmanEngineStartDetachedSidecarLifecycle(t *testing.T) {
 		}
 		return "ok", "", 0
 	})
-	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner, Brand: brand.DefaultSofa()})
 
 	name, err := engine.StartDetached(context.Background(), layout)
 	require.NoError(t, err)
@@ -1277,7 +1278,7 @@ func TestPodmanEngineStartDetachedProbeTimeoutCleansUp(t *testing.T) {
 	runner := nestingLifecycleRunner(func(int) (string, string, int) {
 		return "", "cannot connect to the nested engine socket", 125
 	})
-	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner, Brand: brand.DefaultSofa()})
 
 	_, err := engine.StartDetached(context.Background(), layout)
 	require.Error(t, err)
@@ -1334,7 +1335,7 @@ func TestPodmanEngineRemoveContainerCascadesSidecar(t *testing.T) {
 	layout.NestingStorageVolume = "sofa-store-work"
 
 	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
-	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner, Brand: brand.DefaultSofa()})
 
 	name, err := engine.StartDetached(context.Background(), layout)
 	require.NoError(t, err)
@@ -1369,7 +1370,7 @@ func TestPodmanEngineRunGatekeepersSidecarLifecycle(t *testing.T) {
 	ws := newFakeGitDir(t)
 	cfg := nestingSandboxConfig("podman", "podman")
 	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
-	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner, Brand: brand.DefaultSofa()})
 
 	failure, err := runCommands(engine, context.Background(), runtime.CommandBatchSpec{
 		Sandbox:              cfg,
@@ -2139,7 +2140,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			tlsRoot := t.TempDir()
 
 			runner := isolatedNestingRunner(t, mainName, false)
-			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot})
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot, Brand: brand.DefaultSofa()})
 
 			name, err := engine.StartDetached(t.Context(), layout)
 			require.NoError(t, err)
@@ -2358,7 +2359,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			tlsRoot := t.TempDir()
 
 			runner := isolatedNestingRunner(t, mainName, true)
-			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot})
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot, Brand: brand.DefaultSofa()})
 
 			_, err := engine.StartDetached(t.Context(), layout)
 			require.Error(t, err)

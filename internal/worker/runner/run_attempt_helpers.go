@@ -15,6 +15,7 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -89,9 +90,10 @@ func (s *runState) workSkillsRoots() (string, string) {
 
 func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:             brand.DefaultSofa(),
 		Sandbox:           s.cfg.workSandbox,
 		HostOS:            s.cfg.hostOS,
-		ContainerRoot:     "/.sofa",
+		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + s.cfg.workHarness.Name,
 		WorkingDir:        ".",
@@ -443,9 +445,10 @@ func prepareQCRoundSkills(req NodeExecutionRequest, p qcRoundParams, qc *workers
 
 func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harnessspec.HarnessConfig, skills preparedSessionSkills) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:                brand.DefaultSofa(),
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
-		ContainerRoot:        "/.sofa",
+		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:      true,
 		Entrypoint:           "/.sofa/harness/sofa-harness-" + harness.Name,
 		WorkingDir:           ".",
@@ -604,9 +607,10 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 
 func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:             brand.DefaultSofa(),
 		Sandbox:           p.Sandbox,
 		HostOS:            p.HostOS,
-		ContainerRoot:     "/.sofa",
+		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + p.Harness.Name,
 		WorkingDir:        ".",
@@ -630,7 +634,7 @@ func qcReprosPromptRootFor(sandboxRuntime, hostQCReprosDir string, dualRoot bool
 		return strings.TrimSpace(hostQCReprosDir)
 	}
 	if dualRoot {
-		return sandboxruntime.ContainerRWQCReprosDir
+		return ContainerDualRootQCReprosDir
 	}
 	return ContainerQCReprosDir
 }

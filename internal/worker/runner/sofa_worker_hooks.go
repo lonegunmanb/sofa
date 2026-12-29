@@ -13,6 +13,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
@@ -57,7 +58,7 @@ func ApplySofaWorkerOptions(opts *nibworker.Options, taskBlobStore SofaTaskBlobS
 	}
 	opts.CheckpointMarkerValidator = validateSofaCheckpointMarker
 	opts.EventPayloadScrubber = scrubSofaEventPayload
-	opts.OutcomeEventType = "sofa.worker.outcome"
+	opts.OutcomeEventType = brand.DefaultSofa().EventTopicPrefix + ".worker.outcome"
 	opts.EventTypeAllowlist = append(opts.EventTypeAllowlist,
 		harnessQCVerdictSummaryType,
 		qcVerdictSummaryKind,

@@ -45,6 +45,10 @@ const DefaultMaxArtifactReworks = 3
 // ContainerQCReprosDir is the in-container QC repros directory for sofa container sessions.
 const ContainerQCReprosDir = "/.sofa/qc-repros"
 
+// ContainerDualRootQCReprosDir is the canonical in-container QC repros directory inside the
+// writable dual-root mount for sofa container sessions.
+const ContainerDualRootQCReprosDir = "/.sofa/rw/qc-repros"
+
 // QCReprosEnvVar advertises the QC repros directory to harness plugins.
 const QCReprosEnvVar = "SOFA_QC_REPROS_DIR"
 

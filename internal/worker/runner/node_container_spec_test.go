@@ -258,8 +258,8 @@ func TestQC283bPartialSofaRootsFailsBeforeEngineStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := baseParams()
-			params.SofaRORootDir = tc.ro
-			params.SofaRWRootDir = tc.rw
+			params.NibRORootDir = tc.ro
+			params.NibRWRootDir = tc.rw
 			_, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), params)
 			require.ErrorContains(t, err, "dual-root")
 			assert.Zero(t, starts, "a half-configured dual-root pair must fail before any engine start")
@@ -280,8 +280,8 @@ func TestQC283bPartialSofaRootsFailsBeforeEngineStart(t *testing.T) {
 
 	t.Run("Stage 16 mode with both roots", func(t *testing.T) {
 		params := baseParams()
-		params.SofaRORootDir = t.TempDir()
-		params.SofaRWRootDir = t.TempDir()
+		params.NibRORootDir = t.TempDir()
+		params.NibRWRootDir = t.TempDir()
 		target, err := (&WorkerRunner{}).startNodeContainerForEpoch(t.Context(), params)
 		require.NoError(t, err)
 		require.NotNil(t, target)

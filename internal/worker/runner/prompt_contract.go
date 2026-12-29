@@ -76,7 +76,7 @@ func newPromptPathLayoutWithQCRepros(sandboxRuntime, hostWorkingDir, hostQCRepro
 	}
 	qcReprosRoot := ContainerQCReprosDir
 	if dualRoot {
-		qcReprosRoot = sandboxruntime.ContainerRWQCReprosDir
+		qcReprosRoot = ContainerDualRootQCReprosDir
 	}
 	return promptPathLayout{
 		workingDir:    sandboxruntime.DefaultContainerWorkingDir,

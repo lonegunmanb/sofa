@@ -234,6 +234,7 @@ func TestQC283ASharedGatekeeperUsesCanonicalROBundle(t *testing.T) {
 		HostOS:           "linux",
 		ContainerName:    "shared-node",
 		HostWorkspaceDir: ws,
+		ContainerRoot:    "/.sofa",
 		DualRootLayout:   true,
 		SystemMounts: []BindMount{
 			{Source: ro, Target: ContainerSofaRORoot, ReadOnly: true},

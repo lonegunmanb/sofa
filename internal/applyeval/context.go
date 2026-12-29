@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 )
@@ -1220,7 +1221,7 @@ func buildWorkerArtifactsObject(workerCfg cty.Value, runtimeArtifacts map[string
 				art.Description = rt.Description
 			}
 		}
-		containerPath := art.ContainerPath()
+		containerPath := art.ContainerPathFor(nibbrand.DefaultSofa())
 		if hasRT && rt.ContainerPath != "" {
 			containerPath = normalizeArtifactContainerPath(rt.ContainerPath, rt.RelPath)
 		}
@@ -1266,7 +1267,7 @@ func buildWorkerArtifactsObject(workerCfg cty.Value, runtimeArtifacts map[string
 // validated relative path.
 func normalizeArtifactContainerPath(containerPath, relPath string) string {
 	if strings.TrimSpace(containerPath) == "" {
-		return workerspec.Artifact{Path: relPath}.ContainerPath()
+		return workerspec.Artifact{Path: relPath}.ContainerPathFor(nibbrand.DefaultSofa())
 	}
 	if strings.Contains(containerPath, `\`) || !strings.HasPrefix(containerPath, "/") {
 		return containerPath

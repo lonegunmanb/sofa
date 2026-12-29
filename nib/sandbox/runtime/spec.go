@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
@@ -48,24 +50,28 @@ const (
 	ContainerSkillsDir       = "/.sofa/ro/skills"
 	ContainerToolsDir        = "/.sofa/ro/tools"
 	ContainerSessionStoreDir = "/.sofa/rw/session-store"
-	// ContainerSofaRORoot and ContainerSofaRWRoot are the two dual security-domain roots of the
-	// shared node container. Read-only runtime inputs live under /.sofa/ro and writable state
-	// lives under /.sofa/rw.
-	ContainerSofaRORoot = "/.sofa/ro"
-	ContainerSofaRWRoot = "/.sofa/rw"
-	// Canonical read-only subtree paths under ContainerSofaRORoot.
-	ContainerROBundleDir        = ContainerSofaRORoot + "/bundle"
-	ContainerROImportsDir       = ContainerSofaRORoot + "/imports"
-	ContainerROSkillsDir        = ContainerSofaRORoot + "/skills"
-	ContainerROToolsDir         = ContainerSofaRORoot + "/tools"
-	ContainerROPreviousEpochDir = ContainerSofaRORoot + "/prev_epoch"
-	ContainerROEngineTLSDir     = ContainerSofaRORoot + "/engine-tls"
-	// Canonical writable subtree paths under ContainerSofaRWRoot.
-	ContainerRWArtifactsDir    = ContainerSofaRWRoot + "/artifacts"
-	ContainerRWQCReprosDir     = ContainerSofaRWRoot + "/qc-repros"
-	ContainerRWSessionStoreDir = ContainerSofaRWRoot + "/session-store"
-	ContainerRWToolIPCDir      = ContainerSofaRWRoot + "/tool-ipc"
-	ContainerRWPluginDir       = ContainerSofaRWRoot + "/plugin"
+	// ContainerNibRORoot and ContainerNibRWRoot are the two dual security-domain roots of the
+	// shared node container. Read-only runtime inputs live under <ContainerRoot>/ro and writable
+	// state lives under <ContainerRoot>/rw.
+	// compat: legacy sofa container root retained as the default dual-root constant.
+	ContainerNibRORoot = "/.sofa/ro"
+	ContainerNibRWRoot = "/.sofa/rw"
+	// compat: legacy Stage 16 constant names retained for sofa callers.
+	ContainerSofaRORoot = ContainerNibRORoot
+	// compat: legacy Stage 16 constant names retained for sofa callers.
+	ContainerSofaRWRoot = ContainerNibRWRoot
+	// Canonical read-only subtree paths under ContainerNibRORoot.
+	ContainerROBundleDir        = ContainerNibRORoot + "/bundle"
+	ContainerROImportsDir       = ContainerNibRORoot + "/imports"
+	ContainerROSkillsDir        = ContainerNibRORoot + "/skills"
+	ContainerROToolsDir         = ContainerNibRORoot + "/tools"
+	ContainerROPreviousEpochDir = ContainerNibRORoot + "/prev_epoch"
+	ContainerROEngineTLSDir     = ContainerNibRORoot + "/engine-tls"
+	// Canonical writable subtree paths under ContainerNibRWRoot.
+	ContainerRWArtifactsDir    = ContainerNibRWRoot + "/artifacts"
+	ContainerRWSessionStoreDir = ContainerNibRWRoot + "/session-store"
+	ContainerRWToolIPCDir      = ContainerNibRWRoot + "/tool-ipc"
+	ContainerRWPluginDir       = ContainerNibRWRoot + "/plugin"
 	// compat: legacy Stage 16 dual-root path retained for sofa role-mount callers.
 	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
@@ -88,11 +94,82 @@ func ContainerHarnessSlotDir(index int) string {
 // TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.
 const NodeContainerBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
 
-// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container: it
-// traps TERM/INT so a runtime stop/remove returns promptly, creates best-effort legacy
-// compatibility symlinks under /.sofa when that directory is writable, and otherwise sleeps
-// forever. Each symlink is created independently so one failure never aborts the script.
-const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
+// NodeContainerDualRootBlockingScript is the long-lived PID 1 of a dual-root node container when
+// no compatibility symlinks are configured: it traps TERM/INT so a runtime stop/remove returns
+// promptly and otherwise sleeps forever.
+const NodeContainerDualRootBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+
+const nodeContainerDualRootSymlinkScriptTemplate = "trap 'exit 0' TERM INT; if [ -w %[1]s ]; then for p in %[2]s; do dst=\"%[3]s/${p%%%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done"
+
+// renderNodeContainerDualRootBlockingScript renders the dual-root blocking script with
+// deterministic caller-supplied compatibility symlinks. Keys are symlink basenames under
+// aliasRoot and values are targets relative to aliasRoot. Empty input returns the base script
+// unchanged.
+func renderNodeContainerDualRootBlockingScript(aliasRoot string, extraSymlinks map[string]string) string {
+	if len(extraSymlinks) == 0 {
+		return NodeContainerDualRootBlockingScript
+	}
+	if strings.TrimSpace(aliasRoot) == "" {
+		aliasRoot = DefaultContainerRoot
+	}
+	aliases := make([]string, 0, len(extraSymlinks))
+	for alias := range extraSymlinks {
+		aliases = append(aliases, alias)
+	}
+	slices.Sort(aliases)
+	pairs := make([]string, 0, len(aliases))
+	for _, alias := range aliases {
+		pair := alias + ":" + extraSymlinks[alias]
+		if !shellSafeSymlinkPair(pair) {
+			pair = shellSingleQuote(pair)
+		}
+		pairs = append(pairs, pair)
+	}
+	escapedRoot := escapeShellDoubleQuoted(aliasRoot)
+	testRoot := escapedRoot
+	if !shellSafeContainerRoot(aliasRoot) {
+		testRoot = `"` + escapedRoot + `"`
+	}
+	return fmt.Sprintf(nodeContainerDualRootSymlinkScriptTemplate, testRoot, strings.Join(pairs, " "), escapedRoot)
+}
+
+// shellSafeSymlinkPair reports whether an alias:target pair can be placed in a shell word list
+// without quoting. Anything outside the conservative safe set is single-quoted so spaces and
+// other POSIX path characters survive the for-loop word splitting intact.
+func shellSafeSymlinkPair(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("/_.-:+@,", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func escapeShellDoubleQuoted(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(value)
+}
+
+func shellSafeContainerRoot(value string) bool {
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("/._-:@+,=", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // Platform identifies the container engine target Linux OS/architecture pair.
 type Platform = installer.Platform
@@ -133,6 +210,9 @@ func appendBindMountArg(args []string, mount BindMount) []string {
 // token, validated HandshakeEnv entries, and explicitly supplied Env (KEY=VALUE) entries
 // for non-secret runtime plumbing are forwarded.
 type SessionMountLayout struct {
+	// Brand controls generated container, sidecar, network, volume, and diagnostic prefixes.
+	// A zero Brand defaults to brand.DefaultNib().
+	Brand             brand.Config
 	Sandbox           sandboxspec.SandboxConfig
 	HostOS            string
 	ContainerName     string
@@ -190,34 +270,79 @@ type SessionMountLayout struct {
 	// system mounts and before the workspace mounts. A shared node container uses them to carry
 	// multiple role-scoped harness/skills/tools/session-store trees at once.
 	RoleMounts []BindMount
+	// ExtraSymlinks are best-effort compatibility symlinks created under the validated dual-root
+	// alias root (the shared parent of the dual-root mount targets) by the dual-root blocking
+	// script. Keys are symlink basenames and values are targets relative to that root.
+	ExtraSymlinks map[string]string
 	// SharedNodeContainer marks the single long-lived node container whose PID 1 must be the
 	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
 	// shell to PID 2 (ReapProcesses spares only PID 1). Other detached containers keep --init.
 	SharedNodeContainer bool
-	// SofaRORootDir and SofaRWRootDir are the host roots of the dual security-domain mount model.
-	// When both are non-empty they are mounted at /.sofa/ro:ro and /.sofa/rw:rw and replace every
-	// legacy per-subtree /.sofa/* system mount. Setting exactly one is an error (fail-closed).
+	// NibRORootDir and NibRWRootDir are the host roots of the dual security-domain mount model.
+	// When both are non-empty they are mounted at <ContainerRoot>/ro:ro and <ContainerRoot>/rw:rw
+	// and replace every legacy per-subtree system mount. Setting exactly one is an error.
+	NibRORootDir string
+	NibRWRootDir string
+	// compat: legacy Stage 16 field names retained for sofa callers.
 	SofaRORootDir string
+	// compat: legacy Stage 16 field names retained for sofa callers.
 	SofaRWRootDir string
+}
+
+// brandConfig returns the layout's effective brand configuration.
+func (layout SessionMountLayout) brandConfig() brand.Config {
+	if layout.Brand == (brand.Config{}) {
+		return brand.DefaultNib()
+	}
+	return layout.Brand.WithDefaults()
 }
 
 // isDualRoot reports whether the layout enables the dual security-domain root mount model.
 func (layout SessionMountLayout) isDualRoot() bool {
-	return strings.TrimSpace(layout.SofaRORootDir) != "" && strings.TrimSpace(layout.SofaRWRootDir) != ""
+	return strings.TrimSpace(layout.nibRORootDir()) != "" && strings.TrimSpace(layout.nibRWRootDir()) != ""
 }
 
 // validateDualRootConfig rejects a half-configured dual-root layout instead of silently falling
 // back to the legacy per-subtree mounts.
 func (layout SessionMountLayout) validateDualRootConfig() error {
-	return validateDualRootDirs(layout.SofaRORootDir, layout.SofaRWRootDir)
+	return validateDualRootDirs(layout.nibRORootDir(), layout.nibRWRootDir())
+}
+
+// nibRORootDir resolves the read-only dual-root host directory, preferring the current field and
+// falling back to the legacy compat field.
+func (layout SessionMountLayout) nibRORootDir() string {
+	if strings.TrimSpace(layout.NibRORootDir) != "" {
+		return layout.NibRORootDir
+	}
+	return layout.SofaRORootDir // compat: legacy Stage 16 field fallback
+}
+
+// nibRWRootDir resolves the read-write dual-root host directory, preferring the current field and
+// falling back to the legacy compat field.
+func (layout SessionMountLayout) nibRWRootDir() string {
+	if strings.TrimSpace(layout.NibRWRootDir) != "" {
+		return layout.NibRWRootDir
+	}
+	return layout.SofaRWRootDir // compat: legacy Stage 16 field fallback
+}
+
+// brandedDualRootTargets derives the container dual-root mount targets from containerRoot using
+// the brand default when containerRoot is blank.
+func brandedDualRootTargets(containerRoot string) (string, string) {
+	root := brand.Config{ContainerRootDir: strings.TrimSpace(containerRoot)}.WithDefaults().ContainerRootDir
+	cleaned := strings.TrimRight(root, "/")
+	if cleaned == "" {
+		cleaned = brand.DefaultNib().ContainerRootDir
+	}
+	return path.Join(cleaned, "ro"), path.Join(cleaned, "rw")
 }
 
 // validateDualRootDirs fails when exactly one of the two dual-root host directories is set.
-func validateDualRootDirs(sofaRORootDir, sofaRWRootDir string) error {
-	hasRO := strings.TrimSpace(sofaRORootDir) != ""
-	hasRW := strings.TrimSpace(sofaRWRootDir) != ""
+func validateDualRootDirs(nibRORootDir, nibRWRootDir string) error {
+	hasRO := strings.TrimSpace(nibRORootDir) != ""
+	hasRW := strings.TrimSpace(nibRWRootDir) != ""
 	if hasRO != hasRW {
-		return errors.New("dual-root mount layout requires both SofaRORootDir and SofaRWRootDir")
+		return errors.New("dual-root mount layout requires both NibRORootDir and NibRWRootDir")
 	}
 	return nil
 }
@@ -296,6 +421,9 @@ func containsPathControlOrSpace(value string) bool {
 
 // ManagedContainerSpec describes a single long-lived managed container owned by the runtime.
 type ManagedContainerSpec struct {
+	// Brand controls generated container, sidecar, network, volume, and diagnostic prefixes.
+	// A zero Brand defaults to brand.DefaultNib(); sofa callers pass brand.DefaultSofa().
+	Brand             brand.Config
 	ContainerName     string
 	Sandbox           sandboxspec.SandboxConfig
 	HostOS            string
@@ -309,10 +437,14 @@ type ManagedContainerSpec struct {
 	PluginSocketDir   string // used on non-isolated Linux containers when !PublishPluginPort
 	SystemMounts      []BindMount
 	// DualRootLayout explicitly selects the dual security-domain root layout. When true,
-	// SystemMounts must include one read-only mount at ContainerSofaRORoot and one read-write
-	// mount at ContainerSofaRWRoot; the generic path never infers this mode from bind targets.
-	DualRootLayout       bool
-	RoleMounts           []BindMount
+	// SystemMounts must include one read-only mount at <ContainerRoot>/ro and one read-write mount
+	// at <ContainerRoot>/rw; the generic path never infers this mode from bind targets.
+	DualRootLayout bool
+	RoleMounts     []BindMount
+	// ExtraSymlinks are caller-supplied best-effort compatibility symlinks rendered by the
+	// dual-root blocking script. Keys are basenames and values are relative targets under the
+	// shared parent of the validated dual-root mount targets.
+	ExtraSymlinks        map[string]string
 	ExtraPluginPorts     []int
 	PublishPluginPort    bool
 	LLMProxySocketPath   string
@@ -358,7 +490,7 @@ func validateManagedPluginChannel(spec ManagedContainerSpec, hostOS string) (boo
 // the layout. The generic path preserves every mount in order as an ExtraMount. Only an explicit
 // DualRootLayout request promotes the canonical read-only and read-write roots to the dual-root
 // fields so the existing 2+K mount planner and isolated-kernel TLS staging keep working.
-func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool) error {
+func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, dualRoot bool, extraSymlinks map[string]string, rootOmitted bool) error {
 	extra := make([]BindMount, 0, len(mounts))
 	for _, mount := range mounts {
 		normalized, err := normalizeManagedSystemMount(mount)
@@ -371,16 +503,77 @@ func applyManagedSystemMounts(layout *SessionMountLayout, mounts []BindMount, du
 		layout.ExtraMounts = extra
 		return nil
 	}
-	roIndex, rwIndex := dualRootSystemMountIndexes(extra)
+	roTarget, rwTarget := brandedDualRootTargets(layout.ContainerRoot)
+	roIndex, rwIndex := dualRootSystemMountIndexes(extra, roTarget, rwTarget)
+	if (roIndex < 0 || rwIndex < 0) && rootOmitted {
+		legacyRO, legacyRW := ContainerNibRORoot, ContainerNibRWRoot
+		legacyROIndex, legacyRWIndex := dualRootSystemMountIndexes(extra, legacyRO, legacyRW)
+		if legacyROIndex >= 0 && legacyRWIndex >= 0 {
+			roIndex, rwIndex = legacyROIndex, legacyRWIndex
+			layout.ContainerRoot = path.Dir(legacyRO)
+		}
+	}
 	if roIndex < 0 || rwIndex < 0 {
 		return errors.New("dual-root mount layout requires both read-only and read-write security roots")
 	}
-	layout.SofaRORootDir = extra[roIndex].Source
-	layout.SofaRWRootDir = extra[rwIndex].Source
-	layout.Args = []string{"-c", NodeContainerDualRootBlockingScript}
+	layout.NibRORootDir = extra[roIndex].Source
+	layout.NibRWRootDir = extra[rwIndex].Source
+	layout.SofaRORootDir = layout.NibRORootDir // compat: legacy Stage 16 field mirror
+	layout.SofaRWRootDir = layout.NibRWRootDir // compat: legacy Stage 16 field mirror
+	if err := validateExtraSymlinks(extraSymlinks); err != nil {
+		return err
+	}
+	layout.ExtraSymlinks = maps.Clone(extraSymlinks)
+	aliasRoot, err := dualRootAliasRoot(extra[roIndex].Target, extra[rwIndex].Target)
+	if err != nil {
+		return err
+	}
+	layout.Args = []string{"-c", renderNodeContainerDualRootBlockingScript(aliasRoot, extraSymlinks)}
 	layout.PluginSocketDir = ""
 	layout.ExtraMounts = removeBindMountIndexes(extra, roIndex, rwIndex)
 	return nil
+}
+
+// dualRootAliasRoot returns the parent directory of the validated dual-root mount destinations.
+// Compatibility symlinks carry targets relative to that parent, so they must be created beside
+// the mounted security roots rather than under an independent ContainerRoot default.
+func dualRootAliasRoot(roTarget, rwTarget string) (string, error) {
+	roParent := path.Dir(path.Clean(roTarget))
+	rwParent := path.Dir(path.Clean(rwTarget))
+	if roParent != rwParent || roParent == "/" || roParent == "." {
+		return "", fmt.Errorf("dual-root mount targets %q and %q must share a parent directory", roTarget, rwTarget)
+	}
+	return roParent, nil
+}
+
+// validateExtraSymlinks enforces the documented ExtraSymlinks contract before the values are
+// interpolated into the shell script: each key must be a basename and each value a clean relative
+// POSIX target. Spaces and other ordinary filename characters remain valid.
+func validateExtraSymlinks(extraSymlinks map[string]string) error {
+	for _, alias := range slices.Sorted(maps.Keys(extraSymlinks)) {
+		target := extraSymlinks[alias]
+		if alias == "" || alias == "." || alias == ".." || strings.ContainsAny(alias, "/\\:") || containsControlRune(alias) {
+			return fmt.Errorf("extra symlink alias %q must be a non-empty basename without path separators, colons, or control characters", alias)
+		}
+		if target == "" || strings.HasPrefix(target, "/") || strings.Contains(target, `\`) || containsControlRune(target) {
+			return fmt.Errorf("extra symlink target %q for %q must be a non-empty relative POSIX path without control characters", target, alias)
+		}
+		for _, segment := range strings.Split(target, "/") {
+			if segment == ".." {
+				return fmt.Errorf("extra symlink target %q for %q must not contain traversal segments", target, alias)
+			}
+		}
+	}
+	return nil
+}
+
+func containsControlRune(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeManagedSystemMount(mount BindMount) (BindMount, error) {
@@ -422,13 +615,13 @@ func normalizeManagedRoleMounts(mounts []BindMount) ([]BindMount, error) {
 	return normalized, nil
 }
 
-func dualRootSystemMountIndexes(mounts []BindMount) (int, int) {
+func dualRootSystemMountIndexes(mounts []BindMount, roTarget, rwTarget string) (int, int) {
 	roIndex, rwIndex := -1, -1
 	for index, mount := range mounts {
 		switch {
-		case mount.Target == ContainerSofaRORoot && mount.ReadOnly:
+		case mount.Target == roTarget && mount.ReadOnly:
 			roIndex = index
-		case mount.Target == ContainerSofaRWRoot && !mount.ReadOnly:
+		case mount.Target == rwTarget && !mount.ReadOnly:
 			rwIndex = index
 		}
 	}
@@ -817,10 +1010,10 @@ type isolatedNestingAttach struct {
 	tmpVol           string
 	tlsClientHostDir string
 	sidecarIP        string
-	// tlsClientInSofaRO marks that the client PKI was staged into <SofaRORootDir>/engine-tls and
-	// is therefore already visible at ContainerROEngineTLSDir through the /.sofa/ro mount. In
-	// that mode the primary container omits the separate /.sofa/engine-tls bind mount.
-	tlsClientInSofaRO bool
+	// tlsClientInNibRO marks that the client PKI was staged into <NibRORootDir>/engine-tls and is
+	// therefore already visible through the <ContainerRoot>/ro mount. In that mode the primary
+	// container omits the separate engine-tls bind mount.
+	tlsClientInNibRO bool
 }
 
 // buildRunArgs renders the primary container arguments for a nested-engine sidecar that shares its
@@ -977,7 +1170,7 @@ func validateIsolatedAttachment(nesting *sandboxspec.ContainerNestingSpec, iso *
 	if net.ParseIP(strings.TrimSpace(iso.sidecarIP)) == nil {
 		return fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
 	}
-	if !iso.tlsClientInSofaRO && strings.TrimSpace(iso.tlsClientHostDir) == "" {
+	if !iso.tlsClientInNibRO && strings.TrimSpace(iso.tlsClientHostDir) == "" {
 		return errors.New("isolated nesting requires the sidecar TLS client directory")
 	}
 	return nil
@@ -1046,7 +1239,7 @@ func appendNestingEnvironmentArgs(
 	if sidecarName != "" || iso != nil {
 		var envEntries []string
 		if iso != nil {
-			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInSofaRO, containerRoot)
+			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP), iso.tlsClientInNibRO, containerRoot)
 		} else {
 			var err error
 			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
@@ -1195,13 +1388,14 @@ func appendSystemMountEntries(args []string, mounts []systemMountEntry) ([]strin
 // appendDualRootSystemMountArgs renders only the two dual security-domain root mounts. Every
 // legacy per-subtree /.sofa/* mount is represented inside those roots on the host.
 func appendDualRootSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	roTarget, rwTarget := brandedDualRootTargets(layout.ContainerRoot)
 	roots := []struct {
 		hostDir  string
 		target   string
 		readOnly bool
 	}{
-		{layout.SofaRORootDir, ContainerSofaRORoot, true},
-		{layout.SofaRWRootDir, ContainerSofaRWRoot, false},
+		{layout.nibRORootDir(), roTarget, true},
+		{layout.nibRWRootDir(), rwTarget, false},
 	}
 	for _, root := range roots {
 		absDir, err := filepath.Abs(strings.TrimSpace(root.hostDir))
@@ -1274,13 +1468,13 @@ func appendSidecarVolumeArgs(
 ) ([]string, error) {
 	// Shared socket/tmp volumes must precede the workspace mounts so /workspace/.git:ro stays last.
 	if sidecarName != "" {
-		sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
+		sockVol, tmpVol := nestingVolumeNamesFor(layout.brandConfig(), layout.ContainerName)
 		args = appendBindMountArg(args, BindMount{Source: sockVol, Target: ContainerNestingSocketDir, ReadOnly: false})
 		args = appendBindMountArg(args, BindMount{Source: tmpVol, Target: "/tmp", ReadOnly: false})
 	}
 	// The mTLS client PKI and the shared /tmp volume must also precede the workspace mounts.
 	if iso != nil {
-		if !iso.tlsClientInSofaRO {
+		if !iso.tlsClientInNibRO {
 			absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
 			if err != nil {
 				return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
@@ -1299,11 +1493,12 @@ func appendSidecarVolumeArgs(
 // isolatedNestingEnvEntries renders the mutual-TLS client plumbing of an isolated-kernel primary
 // container. Every entry points at the sidecar bridge address; no unix socket crosses the kernel
 // boundary.
-func isolatedNestingEnvEntries(sidecarIP string, tlsClientInSofaRO bool, containerRoot string) []string {
+func isolatedNestingEnvEntries(sidecarIP string, tlsClientInNibRO bool, containerRoot string) []string {
 	endpoint := "tcp://" + sidecarIP + ":" + strconv.Itoa(ContainerNestingTCPPort)
 	certPath := NestingTLSClientDir(containerRoot)
-	if tlsClientInSofaRO {
-		certPath = ContainerROEngineTLSDir
+	if tlsClientInNibRO {
+		roTarget, _ := brandedDualRootTargets(containerRoot)
+		certPath = path.Join(roTarget, "engine-tls")
 	}
 	return []string{
 		"DOCKER_HOST=" + endpoint,
@@ -1439,7 +1634,6 @@ var legacyContainerSystemRoots = []struct {
 	{"/.sofa/artifacts", ContainerRWArtifactsDir},
 	{"/.sofa/imports", ContainerROImportsDir},
 	{"/.sofa/bundle", ContainerROBundleDir},
-	{"/.sofa/qc-repros", ContainerRWQCReprosDir},
 	{"/.sofa/prev_epoch", ContainerROPreviousEpochDir},
 	{"/.sofa/skills", ContainerROSkillsDir},
 	{"/.sofa/tools", ContainerROToolsDir},

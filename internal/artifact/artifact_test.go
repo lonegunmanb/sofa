@@ -17,6 +17,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -151,7 +152,7 @@ func TestPublishAndStageImportsCrossMachineRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, issues)
 
-	svcA := artifact.NewService(store, artifact.ServiceOptions{})
+	svcA := artifact.NewService(store, artifact.ServiceOptions{Brand: brand.DefaultSofa()})
 	published1, err := svcA.Publish(ctx, "run-42", artDirA, validA)
 	require.NoError(t, err)
 	require.Len(t, published1, 2)

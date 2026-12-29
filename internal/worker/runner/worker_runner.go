@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
@@ -60,7 +61,7 @@ func (r *WorkerRunner) artifactService() *artifact.Service {
 	if r.deps.ArtifactSvc != nil {
 		return r.deps.ArtifactSvc
 	}
-	return artifact.NewService(r.deps.BlobStore, artifact.ServiceOptions{})
+	return artifact.NewService(r.deps.BlobStore, artifact.ServiceOptions{Brand: brand.DefaultSofa()})
 }
 
 func (r *WorkerRunner) sandboxEngine() sandboxruntime.Engine {
@@ -69,6 +70,7 @@ func (r *WorkerRunner) sandboxEngine() sandboxruntime.Engine {
 	}
 	return sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
 		GitAdapter: r.deps.GitAdapter,
+		Brand:      brand.DefaultSofa(),
 	})
 }
 

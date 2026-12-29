@@ -102,6 +102,7 @@
     "github.com/lonegunmanb/sofa/nib/artifact": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
@@ -299,6 +300,7 @@
     },
     "github.com/lonegunmanb/sofa/nib/sandbox/runtime": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sandbox/spec",
@@ -383,6 +385,7 @@
     },
     "github.com/lonegunmanb/sofa/nib/tool/runtime": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
@@ -653,6 +656,7 @@
         "github.com/lonegunmanb/sofa/internal/spec",
         "github.com/lonegunmanb/sofa/internal/trap/spec",
         "github.com/lonegunmanb/sofa/internal/worker/spec",
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
         "github.com/zclconf/go-cty/cty/function"
@@ -935,6 +939,7 @@
         "github.com/lonegunmanb/sofa/internal/tool/spec",
         "github.com/lonegunmanb/sofa/internal/trap/spec",
         "github.com/lonegunmanb/sofa/internal/worker/spec",
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
@@ -1010,7 +1015,6 @@
         "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/checkpoint",
         "github.com/lonegunmanb/sofa/nib/client",
-        "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/model",
@@ -1182,7 +1186,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
-        "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
@@ -1215,6 +1219,7 @@
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/spec",
         "github.com/lonegunmanb/sofa/nib/artifact",
+        "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
         "github.com/zclconf/go-cty/cty/function",

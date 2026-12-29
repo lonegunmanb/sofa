@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -832,7 +833,7 @@ func (a *RunActor) forceSucceedPublishCheckpointArtifacts(ctx context.Context, p
 	scope := resolveArtifactAttemptScope(cp.ArtifactGeneration, cp.ArtifactAttempt, cp.Ref.BlobKey, cp.Record.Epoch)
 	if a.opts.BlobStore != nil {
 		scopedStore := &artifactAttemptScopedStore{Store: a.opts.BlobStore, scope: scope}
-		svc = artifact.NewService(scopedStore, artifact.ServiceOptions{})
+		svc = artifact.NewService(scopedStore, artifact.ServiceOptions{Brand: brand.DefaultSofa()})
 	}
 	// A nil snapshot means the checkpoint staged no files. Validate an empty directory against
 	// the declarations so missing required artifacts fail and absent optional artifacts pass,

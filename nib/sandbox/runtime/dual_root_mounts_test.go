@@ -234,6 +234,7 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 		HostOS:           "linux",
 		ContainerName:    "nib-node-dual-consistency",
 		HostWorkspaceDir: workspace,
+		ContainerRoot:    "/.sofa",
 		WritablePaths:    []string{"src/**"},
 		PluginSocketDir:  filepath.Join(rwRoot, "plugin"),
 		DualRootLayout:   true,
@@ -248,7 +249,9 @@ func TestDualRootBuildRunArgsMatchesMountDescriptors(t *testing.T) {
 
 	assert.Equal(t, []string{"-c", NodeContainerDualRootBlockingScript}, layout.Args)
 	assert.Contains(t, NodeContainerDualRootBlockingScript, "trap 'exit 0' TERM INT;")
-	assert.Contains(t, NodeContainerDualRootBlockingScript, "ln -sfn")
+	rendered := renderNodeContainerDualRootBlockingScript(layout.ContainerRoot, map[string]string{"reports": "rw/reports"})
+	assert.Contains(t, rendered, "ln -sfn")
+	assert.Contains(t, rendered, layout.ContainerRoot+"/${p%%:*}")
 	assert.Empty(t, layout.BundleDir)
 	assert.Empty(t, layout.ImportsDir)
 	assert.Empty(t, layout.ArtifactsDir)
@@ -397,6 +400,7 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 		HostOS:            "linux",
 		ContainerName:     "nib-node-dual-isolated",
 		HostWorkspaceDir:  workspace,
+		ContainerRoot:     "/.sofa",
 		PublishPluginPort: true,
 		DualRootLayout:    true,
 		SystemMounts: []BindMount{
@@ -408,12 +412,12 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 	layout, err := ManagedContainerLayout(spec)
 	require.NoError(t, err)
 
-	_, tmpVol := nestingVolumeNames(spec.ContainerName)
+	_, tmpVol := nestingVolumeNamesFor(spec.Brand.WithDefaults(), spec.ContainerName)
 	iso := &isolatedNestingAttach{
-		networkName:       nestingNetworkName(spec.ContainerName),
-		tmpVol:            tmpVol,
-		sidecarIP:         "172.18.0.9",
-		tlsClientInSofaRO: true,
+		networkName:      nestingNetworkNameFor(spec.Brand.WithDefaults(), spec.ContainerName),
+		tmpVol:           tmpVol,
+		sidecarIP:        "172.18.0.9",
+		tlsClientInNibRO: true,
 	}
 	args, err := buildRunArgsWithNesting(layout, "", iso)
 	require.NoError(t, err)
@@ -426,7 +430,7 @@ func TestDualRootIsolatedNestingUsesROEngineTLSAndOmitsTLSMount(t *testing.T) {
 
 	// Legacy isolated attach still fails closed when the client host directory is missing.
 	_, err = buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
-		networkName: nestingNetworkName(spec.ContainerName),
+		networkName: nestingNetworkNameFor(spec.Brand.WithDefaults(), spec.ContainerName),
 		tmpVol:      tmpVol,
 		sidecarIP:   "172.18.0.9",
 	})

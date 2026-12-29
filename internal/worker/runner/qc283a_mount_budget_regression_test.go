@@ -94,8 +94,8 @@ func qc283aStageNearLimitFixture(t *testing.T, runtimeName, base string) *qc283a
 	f.params = st.nodeContainerStartParams(nil, nil, nil)
 	f.params.Sandbox = cfg.workSandbox
 	f.params.WritablePaths = writable
-	f.params.SofaRORootDir = roots.sofaRORoot
-	f.params.SofaRWRootDir = roots.sofaRWRoot
+	f.params.NibRORootDir = roots.sofaRORoot
+	f.params.NibRWRootDir = roots.sofaRWRoot
 	f.params.QCReprosDir = roots.qcReprosDir
 	return f
 }
@@ -156,9 +156,9 @@ func qc283aAssertDualRootQCRepros(t *testing.T, roots *runRoots, descriptors []s
 	assert.Equal(t, roots.sofaRWRoot, rw.Source)
 	_, err := os.Stat(filepath.Join(rw.Source, "qc-repros", "r1_keep.go"))
 	require.NoError(t, err)
-	assert.Equal(t, sandboxruntime.ContainerRWQCReprosDir, qcReprosPromptRootFor("docker", roots.qcReprosDir, true))
-	env := withQCReprosEnv(map[string]string{"KEEP": "1"}, sandboxruntime.ContainerRWQCReprosDir)
-	assert.Equal(t, sandboxruntime.ContainerRWQCReprosDir, env[QCReprosEnvVar])
+	assert.Equal(t, ContainerDualRootQCReprosDir, qcReprosPromptRootFor("docker", roots.qcReprosDir, true))
+	env := withQCReprosEnv(map[string]string{"KEEP": "1"}, ContainerDualRootQCReprosDir)
+	assert.Equal(t, ContainerDualRootQCReprosDir, env[QCReprosEnvVar])
 	assert.Equal(t, "1", env["KEEP"])
 	assert.Contains(t, qcReprosExtraMountsFor(roots.qcReprosDir, false, false), sandboxruntime.BindMount{
 		Source: roots.qcReprosDir, Target: ContainerQCReprosDir, ReadOnly: false,

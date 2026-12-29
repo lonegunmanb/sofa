@@ -18,6 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/planner"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -2078,7 +2079,7 @@ dynamic_worker "fan" {
 				"Read "+tc.importsPath+" and write "+tc.artifactPath,
 				implCfg.Prompt.AsString())
 			require.Contains(t, implCfg.Artifacts, "summary")
-			assert.Equal(t, tc.artifactPath, implCfg.Artifacts["summary"].ArtifactPath(tc.host))
+			assert.Equal(t, tc.artifactPath, implCfg.Artifacts["summary"].ArtifactPathFor(nibbrand.DefaultSofa(), tc.host))
 			require.Contains(t, implCfg.Imports, "in")
 			assert.Equal(t, tc.importsPath, implCfg.Imports["in"].ImportPath(tc.host))
 
@@ -2093,7 +2094,7 @@ dynamic_worker "fan" {
 				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
 				instanceCfg.Prompt.AsString())
 			require.Contains(t, instanceCfg.Artifacts, "report")
-			assert.Equal(t, tc.dynamicArtifactPath, instanceCfg.Artifacts["report"].ArtifactPath(tc.host))
+			assert.Equal(t, tc.dynamicArtifactPath, instanceCfg.Artifacts["report"].ArtifactPathFor(nibbrand.DefaultSofa(), tc.host))
 			require.Contains(t, instanceCfg.Imports, "in")
 			assert.Equal(t, tc.importsPath, instanceCfg.Imports["in"].ImportPath(tc.host))
 		})

@@ -300,7 +300,8 @@ func stage16AssertPlanSkillPathCompatibility(t *testing.T) {
 }
 
 func TestStage16DualRootBlockingScriptAndQCGuard(t *testing.T) {
-	script := sandboxruntime.NodeContainerDualRootBlockingScript
+	_, _, spec := stage301aSofaDualRootFixture(t)
+	script := stage301aSofaStartupScript(t, spec)
 	trapIdx := strings.Index(script, "trap 'exit 0' TERM INT;")
 	lnIdx := strings.Index(script, "ln -sfn")
 	require.GreaterOrEqual(t, trapIdx, 0, "blocking script must register its TERM/INT trap")
@@ -479,7 +480,8 @@ func TestStage16DualRootCompatibilityLoopContinuesAfterLinkFailure(t *testing.T)
 	fakeBin := t.TempDir()
 	fakeLn := filepath.Join(fakeBin, "ln")
 	require.NoError(t, os.WriteFile(fakeLn, []byte("#!/bin/sh\ncase \"$*\" in\n  *"+filepath.Join(root, "artifacts")+"*) exit 1 ;;\nesac\nexec \""+realLn+"\" \"$@\"\n"), 0o755))
-	script := strings.ReplaceAll(sandboxruntime.NodeContainerDualRootBlockingScript, "/.sofa", root)
+	_, _, spec := stage301aSofaDualRootFixture(t)
+	script := strings.ReplaceAll(stage301aSofaStartupScript(t, spec), "/.sofa", root)
 	if idx := strings.Index(script, "while :;"); idx >= 0 {
 		script = script[:idx]
 	}

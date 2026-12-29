@@ -32,6 +32,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -2527,7 +2528,7 @@ func (e *SofaWorkerExecutor) baseSandboxEngine(gitAdapter git.Adapter) sandboxru
 	if e.SandboxEngine != nil {
 		return e.SandboxEngine
 	}
-	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
+	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter, Brand: brand.DefaultSofa()})
 	host := sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}))
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
 }
@@ -2856,6 +2857,7 @@ func (e *SofaWorkerExecutor) resolveTaskSidecarOpener(proxy *llmProxyInfo, rpcEn
 		ContainerLauncher: container,
 		HostLauncher:      host,
 		Installer:         installer,
+		Brand:             brand.DefaultSofa(),
 	}}
 }
 
@@ -3708,11 +3710,11 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "session_warning"
 	case harnessruntime.EventSessionIdle:
 		return "session_idle"
-	case harnessruntime.EventGatekeeperStart:
+	case harnessruntime.EventVerifierStart:
 		return "gatekeeper_start"
-	case harnessruntime.EventGatekeeperFailure:
+	case harnessruntime.EventVerifierFailure:
 		return "gatekeeper_failure"
-	case harnessruntime.EventGatekeeperResult:
+	case harnessruntime.EventVerifierResult:
 		return "gatekeeper_result"
 	case harnessruntime.EventHumanInterjection:
 		return "human_interjection"

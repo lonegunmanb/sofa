@@ -18,10 +18,14 @@ import (
 const (
 	// ToolResultPathEnv carries the absolute path a tool must write its result payload to. It is
 	// the only way a large payload leaves the tool process without entering stdout.
-	ToolResultPathEnv = "SOFA_TOOL_RESULT_PATH"
+	ToolResultPathEnv = "NIB_TOOL_RESULT_PATH"
+	// compat: legacy tool result environment variable
+	LegacyToolResultPathEnv = "SOFA_TOOL_RESULT_PATH"
 	// ReservedToolEnvPrefix is the reserved environment namespace of the out-of-band channel. A
 	// workflow-declared env var must never be able to occupy it.
-	ReservedToolEnvPrefix = "SOFA_TOOL_"
+	ReservedToolEnvPrefix = "NIB_TOOL_"
+	// compat: legacy tool environment namespace
+	legacyReservedToolEnvPrefix = "SOFA_TOOL_"
 	// DefaultMaxToolResultBytes caps one out-of-band result payload.
 	DefaultMaxToolResultBytes int64 = 4 << 20
 	// ContainerToolIPCDir is the neutral one-shot workspace-external container root of the
@@ -40,7 +44,8 @@ const (
 
 // IsReservedToolEnvKey reports whether key belongs to the reserved out-of-band namespace.
 func IsReservedToolEnvKey(key string) bool {
-	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(key)), ReservedToolEnvPrefix)
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	return strings.HasPrefix(upper, ReservedToolEnvPrefix) || strings.HasPrefix(upper, legacyReservedToolEnvPrefix)
 }
 
 // perCallResultChannel is one 128-bit call directory together with the root handle that keeps
@@ -62,8 +67,8 @@ func (c *perCallResultChannel) HostDir() string {
 	return filepath.Join(c.hostRootDir, c.callDirName)
 }
 
-// TargetPath is the value injected as SOFA_TOOL_RESULT_PATH: a container path when a container
-// root was supplied, otherwise the host path.
+// TargetPath is the value injected as NIB_TOOL_RESULT_PATH (and its legacy alias): a container
+// path when a container root was supplied, otherwise the host path.
 func (c *perCallResultChannel) TargetPath() string {
 	if c == nil {
 		return ""
@@ -85,7 +90,7 @@ func openPerCallResultChannel(hostToolIPCDir, containerToolIPCDir string, hostMo
 		if !hostMode {
 			return nil, nil
 		}
-		tmp, err := os.MkdirTemp("", "sofa-tool-ipc-")
+		tmp, err := os.MkdirTemp("", "nib-tool-ipc-")
 		if err != nil {
 			return nil, errors.New("create tool ipc root failed")
 		}

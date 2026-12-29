@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
+	nibbrand "github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -214,7 +215,7 @@ func decodeFallbackArtifactElement(
 func matchesDeclaredArtifact(elem cty.Value, art Artifact, hostSandbox bool) bool {
 	if elem.Type().HasAttribute("path") {
 		p := elem.GetAttr("path")
-		if !p.IsKnown() || p.IsNull() || !p.Type().Equals(cty.String) || p.AsString() != art.ArtifactPath(hostSandbox) {
+		if !p.IsKnown() || p.IsNull() || !p.Type().Equals(cty.String) || p.AsString() != art.ArtifactPathFor(nibbrand.DefaultSofa(), hostSandbox) {
 			return false
 		}
 	}

@@ -37,50 +37,22 @@ type stage17FrozenEntry struct {
 	count int
 }
 
-// stage17DomainFrozen pins the exact pre-existing non-blueprint domain residue
-// in production sources. It is reported distinctly and never acts as a blanket
-// exemption: every entry is bound to one path, AST kind and occurrence count.
-var stage17DomainFrozen = map[string]map[string]stage17FrozenEntry{
-	"nib/harness/runtime/types.go": {
-		"EventGatekeeperFailure": {kind: "ident", count: 1},
-		"EventGatekeeperResult":  {kind: "ident", count: 1},
-		"EventGatekeeperStart":   {kind: "ident", count: 1},
-	},
-	"nib/sandbox/runtime/spec.go": {
-		"/.sofa/qc-repros": {kind: "string", count: 1},
-		"/qc-repros":       {kind: "string", count: 1},
-		"trap 'exit 0' TERM INT; if [ -w /.sofa ]; then for p in artifacts:rw/artifacts imports:ro/imports bundle:ro/bundle qc-repros:rw/qc-repros prev_epoch:ro/prev_epoch; do dst=\"/.sofa/${p%%:*}\"; src=\"${p#*:}\"; if [ ! -e \"$dst\" ] || [ -L \"$dst\" ]; then ln -sfn \"$src\" \"$dst\" 2>/dev/null || true; fi; done; fi; while :; do sleep 3600 & wait $!; done": {kind: "string", count: 1},
-	},
-	"nib/sandbox/spec/mount_budget.go": {
-		"/.sofa/harness/qc":       {kind: "string", count: 1},
-		"/.sofa/qc-repros":        {kind: "string", count: 1},
-		"/.sofa/session-store/qc": {kind: "string", count: 1},
-		"/harness/qc":             {kind: "string", count: 1},
-		"/qc-repros":              {kind: "string", count: 1},
-		"/qc-session-store":       {kind: "string", count: 1},
-	},
-	"nib/tool/runtime/tool_spec.go": {
-		"qc": {kind: "ident", count: 1},
-	},
-}
+// stage17DomainFrozen must remain empty.
+var stage17DomainFrozen = map[string]map[string]stage17FrozenEntry{}
 
 // A package or a generated filename alone never exempts a literal.
 var stage17Compat = map[string][]string{
-	"nib/brand/config.go":        {"DefaultSofa", "sofa", "sofa-pubsub", "SOFA_VAR_", ".sofaplan", "sofa_", "/.sofa"},
-	"nib/client/ws.go":           {"sofa.v1", "sofa.bearer."},
-	"nib/server/auth.go":         {"sofa.v1", "sofa.bearer."},
-	"nib/server/blobs.go":        {"X-Sofa-Sha256"},
-	"nib/worker/blob_access.go":  {"X-Sofa-Sha256"},
-	"nib/protocol/handoff.go":    {"sofa.actor.bus", "sofa.actor.wake"},
-	"nib/server/server.go":       {"/pubsub/sofa-actor-bus", "/pubsub/sofa-actor-wake"},
-	"nib/daprhost/components.go": {"sofa-secrets", "sofa-statestore", "sofa-pubsub", "sofa-dapr-config", ".sofa-*.tmp"},
-	"nib/tlcrunner/runner.go":    {"SOFA_TLC_RUNNER", "SOFA_TLC_MAX_HEAP", "SOFA_TLC_WORKERS", "sofa-tlc-meta-"},
-	"nib/harness/lock.go": {"sofa-harness-", ".sofa-lock-",
-		"harness %q lockfile mismatch (locked %s@%s, configured %s@%s); run sofa init --upgrade",
-		"harness %q lockfile entry does not satisfy signature policy %q; run sofa init --upgrade",
-		"harness %q (%s@%s) is not locked in plugins.lock.json; run sofa init --upgrade",
-	},
-	"nib/harness/installer/installer.go": {"SOFA_PLUGIN_DIR", ".sofa", "/.sofa/harness/"},
+	"nib/brand/config.go":                {"DefaultSofa", "sofa", "sofa-pubsub", "SOFA_VAR_", ".sofaplan", "sofa_", "/.sofa"},
+	"nib/client/ws.go":                   {"sofa.v1", "sofa.bearer."},
+	"nib/server/auth.go":                 {"sofa.v1", "sofa.bearer."},
+	"nib/server/blobs.go":                {"X-Sofa-Sha256"},
+	"nib/worker/blob_access.go":          {"X-Sofa-Sha256"},
+	"nib/protocol/handoff.go":            {"sofa.actor.bus", "sofa.actor.wake"},
+	"nib/server/server.go":               {"/pubsub/sofa-actor-bus", "/pubsub/sofa-actor-wake"},
+	"nib/daprhost/components.go":         {"sofa-secrets", "sofa-statestore", "sofa-pubsub", "sofa-dapr-config", ".sofa-*.tmp"},
+	"nib/tlcrunner/runner.go":            {"SOFA_TLC_RUNNER", "SOFA_TLC_MAX_HEAP", "SOFA_TLC_WORKERS", "sofa-tlc-meta-"},
+	"nib/harness/lock.go":                {"sofa-harness-", ".sofa-lock-"},
+	"nib/harness/installer/installer.go": {".sofa", "/.sofa/harness/"},
 }
 
 // stage17FrozenCompat is the exact 298b freeze of pre-existing sofa/domain
@@ -94,16 +66,6 @@ var stage17FrozenCompat = map[string][]string{
 	},
 	"nib/actorrt/trace_tla.go": {
 		"SOFA_TLA_TRACE_FILE",
-	},
-	"nib/artifact/service.go": {
-		"sofa-art-*.zip",
-		"sofa-stage-*.zip",
-	},
-	"nib/artifact/types.go": {
-		".sofa/artifacts",
-		".sofa/imports",
-		"/.sofa/ro/imports",
-		"/.sofa/rw/artifacts",
 	},
 	"nib/blob/presigned/store.go": {
 		"X-Amz-Meta-Sofa-Sha256",
@@ -163,27 +125,8 @@ var stage17FrozenCompat = map[string][]string{
 		"SOFA_LLM_PROXY_TOKEN",
 		"SOFA_LLM_PROXY_UPSTREAM",
 	},
-	"nib/sandbox/runtime/node_container_mounts.go": {
-		"ContainerSofaRORoot",
-		"ContainerSofaRWRoot",
-		"SofaRORootDir",
-		"SofaRWRootDir",
-	},
-	"nib/sandbox/runtime/podman.go": {
-		"SofaRORootDir",
-		"sofa-",
-		"tlsClientInSofaRO",
-	},
 	"nib/sandbox/runtime/sidecar.go": {
-		") || { echo \"sofa: warning: failed to loop-mount ${",
 		"/etc/containers/registries.conf.d/99-sofa-mirror.conf",
-		"chmod 0777 /tmp && i=0 && while [ ! -s \"${%s}/%s\" ]; do i=$((i+1)); if [ \"$i\" -ge %d ]; then echo \"sofa: timed out waiting for sidecar mTLS bundle\" >&2; exit 1; fi; sleep 0.05; done",
-		"echo \"sofa: nesting image provides neither dockerd-rootless.sh nor dockerd\" >&2",
-		"if command -v dockerd >/dev/null 2>&1; then echo \"sofa: dockerd-rootless.sh is unavailable; falling back to dockerd (requires privileged nesting)\" >&2; exec dockerd --host=",
-		"sofa-net-",
-		"sofa-sc-",
-		"sofa-sock-",
-		"sofa-tmp-",
 	},
 	"nib/sandbox/runtime/spec.go": {
 		"/.sofa/artifacts",
@@ -207,15 +150,7 @@ var stage17FrozenCompat = map[string][]string{
 		"/.sofa/skills",
 		"/.sofa/tool-ipc",
 		"/.sofa/tools",
-		"ContainerSofaRORoot",
-		"ContainerSofaRWRoot",
 		"SOFA_NESTING_HOST=",
-		"SofaRORootDir",
-		"SofaRWRootDir",
-		"dual-root mount layout requires both SofaRORootDir and SofaRWRootDir",
-		"sofaRORootDir",
-		"sofaRWRootDir",
-		"tlsClientInSofaRO",
 		"unix:///.sofa/engine/engine.sock",
 	},
 	"nib/sandbox/runtime/test_seams.go": {
@@ -303,28 +238,6 @@ var stage17FrozenCompat = map[string][]string{
 	"nib/server/event_journal_ingest.go": {
 		"/pubsub/sofa-worker-events-journal",
 	},
-	"nib/tool/runtime/compiler.go": {
-		"\n// writeOutOfBandResult publishes the response atomically inside the per-call directory: the\n// payload never appears in stdout, and a same-directory rename guarantees the reader can never\n// observe a partially written file.\nfunc writeOutOfBandResult(resultPath string, resp any) {\n\ttmp, err := _sofaos.CreateTemp(_sofapath.Dir(resultPath), \"sofa-result-*.json\")\n\tif err != nil {\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"create out-of-band result: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\tif err := _sofaos.Chmod(tmp.Name(), 0o644); err != nil {\n\t\t_ = tmp.Close()\n\t\t_ = _sofaos.Remove(tmp.Name())\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"chmod out-of-band result: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\tif err := _sofajson.NewEncoder(tmp).Encode(resp); err != nil {\n\t\t_ = tmp.Close()\n\t\t_ = _sofaos.Remove(tmp.Name())\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"encode out-of-band result: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\tif err := tmp.Close(); err != nil {\n\t\t_ = _sofaos.Remove(tmp.Name())\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"close out-of-band result: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\tif err := _sofaos.Rename(tmp.Name(), resultPath); err != nil {\n\t\t_ = _sofaos.Remove(tmp.Name())\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"publish out-of-band result: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n}\n",
-		"\nfunc main() {\n\tdec := _sofajson.NewDecoder(_sofaos.Stdin)\n\tvar raw _sofajson.RawMessage\n\tif err := dec.Decode(&raw); err != nil {\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"invalid JSON input: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\tvar extra any\n\tif err := dec.Decode(&extra); err != _sofaio.EOF {\n\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"unexpected trailing tokens after JSON input\")\n\t\t_sofaos.Exit(1)\n\t}\n\ttrimmed := _sofabytes.TrimSpace(raw)\n\tif len(trimmed) == 0 || trimmed[0] != '{' {\n\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"stdin must contain a single JSON object\")\n\t\t_sofaos.Exit(1)\n\t}\n\n\tvar input Input\n\tobjDec := _sofajson.NewDecoder(_sofabytes.NewReader(trimmed))\n\tobjDec.DisallowUnknownFields()\n\tif err := objDec.Decode(&input); err != nil {\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"invalid input object: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\n\tctx, stop := _sofasignal.NotifyContext(_sofacontext.Background(), _sofaos.Interrupt, _sofasyscall.SIGTERM)\n\tdefer stop()\n\n\tresp, err := Invoke(ctx, input)\n\tif err != nil {\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"invoke error: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n\n\tif resp.Accepted {\n\t\tif len(resp.Issues) != 0 {\n\t\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"protocol error: accepted response must not contain issues\")\n\t\t\t_sofaos.Exit(1)\n\t\t}\n\t\tif resp.Output == nil {\n\t\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"protocol error: accepted response must include non-nil output\")\n\t\t\t_sofaos.Exit(1)\n\t\t}\n\t} else {\n\t\tif resp.Output != nil {\n\t\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"protocol error: rejected response must not contain output\")\n\t\t\t_sofaos.Exit(1)\n\t\t}\n\t\tif len(resp.Issues) == 0 {\n\t\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"protocol error: rejected response must contain at least one issue\")\n\t\t\t_sofaos.Exit(1)\n\t\t}\n\t\tfor _, issue := range resp.Issues {\n\t\t\tif _sofastrings.TrimSpace(issue.Code) == \"\" || _sofastrings.TrimSpace(issue.Message) == \"\" {\n\t\t\t\t_sofafmt.Fprintln(_sofaos.Stderr, \"protocol error: rejected issue code and message must be non-empty\")\n\t\t\t\t_sofaos.Exit(1)\n\t\t\t}\n\t\t}\n\t}\n\n\tif resultPath := _sofastrings.TrimSpace(_sofaos.Getenv(\"SOFA_TOOL_RESULT_PATH\")); resultPath != \"\" {\n\t\twriteOutOfBandResult(resultPath, resp)\n\t\treturn\n\t}\n\tif err := _sofajson.NewEncoder(_sofaos.Stdout).Encode(resp); err != nil {\n\t\t_sofafmt.Fprintf(_sofaos.Stderr, \"encode response: %v\\n\", err)\n\t\t_sofaos.Exit(1)\n\t}\n}\n",
-		"module sofa.inline.tool\n\ngo %s\n",
-		"package main\n\nimport (\n\t_sofabytes \"bytes\"\n\t_sofacontext \"context\"\n\t_sofajson \"encoding/json\"\n\t_sofafmt \"fmt\"\n\t_sofaio \"io\"\n\t_sofaos \"os\"\n\t_sofapath \"path/filepath\"\n\t_sofasignal \"os/signal\"\n\t_sofastrings \"strings\"\n\t_sofasyscall \"syscall\"\n)\n\n",
-		"sofa",
-		"sofa-go-tool-cache-v1\x00",
-		"sofa-tool-cache-%d",
-		"sofa-tool-cache-%d-%d",
-		"sofa-tool-cache-%d-%s",
-		"sofa-tool-cache-unknown-%d",
-	},
-	"nib/tool/runtime/executor.go": {
-		"/.sofa",
-		"/.sofa/",
-		"tool environment key %q is reserved by sofa runtime",
-	},
-	"nib/tool/runtime/ipc.go": {
-		"SOFA_TOOL_",
-		"SOFA_TOOL_RESULT_PATH",
-		"sofa-tool-ipc-",
-	},
 	"nib/tool/runtime/mcp_resource.go": {
 		"sofa_read_mcp_resource",
 	},
@@ -351,27 +264,10 @@ var stage17CompatQuota = map[string]map[string]stage17FrozenEntry{
 		".sofa":           {count: 3},
 		"/.sofa/harness/": {count: 3},
 	},
-	"nib/sandbox/runtime/node_container_mounts.go": {
-		"ContainerSofaRORoot": {kind: "ident"},
-		"ContainerSofaRWRoot": {kind: "ident"},
-		"SofaRORootDir":       {kind: "ident"},
-		"SofaRWRootDir":       {kind: "ident"},
-	},
-	"nib/sandbox/runtime/podman.go": {
-		"SofaRORootDir":     {kind: "ident"},
-		"tlsClientInSofaRO": {kind: "ident", count: 4},
-	},
 	"nib/sandbox/runtime/spec.go": {
-		"/.sofa/artifacts":    {count: 2},
-		"/.sofa/bundle":       {count: 2},
-		"/.sofa/imports":      {count: 2},
-		"ContainerSofaRORoot": {kind: "ident", count: 9},
-		"ContainerSofaRWRoot": {kind: "ident", count: 8},
-		"SofaRORootDir":       {kind: "ident", count: 5},
-		"SofaRWRootDir":       {kind: "ident", count: 5},
-		"sofaRORootDir":       {kind: "ident", count: 2},
-		"sofaRWRootDir":       {kind: "ident", count: 2},
-		"tlsClientInSofaRO":   {kind: "ident", count: 6},
+		"/.sofa/artifacts": {count: 2},
+		"/.sofa/bundle":    {count: 2},
+		"/.sofa/imports":   {count: 2},
 	},
 	"nib/server/auth.go": {
 		"offerSofaV1": {kind: "ident", count: 3},
@@ -381,12 +277,6 @@ var stage17CompatQuota = map[string]map[string]stage17FrozenEntry{
 	},
 	"nib/specgen/gen_compose.go": {
 		"//sofa:compose pattern=%q is not registered": {count: 2},
-	},
-	"nib/tool/runtime/compiler.go": {
-		"sofa": {count: 2},
-	},
-	"nib/tool/runtime/executor.go": {
-		"tool environment key %q is reserved by sofa runtime": {count: 2},
 	},
 }
 
@@ -415,14 +305,6 @@ func stage17SofaQuota(path string) map[string]int {
 	}
 	for value, entry := range stage17CompatQuota[path] {
 		delete(quota, "string\x00"+value)
-		quota[stage17QuotaKey(entry.kind, value)] = stage17QuotaCount(entry.count)
-	}
-	return quota
-}
-
-func stage17DomainQuota(path string) map[string]int {
-	quota := make(map[string]int)
-	for value, entry := range stage17DomainFrozen[path] {
 		quota[stage17QuotaKey(entry.kind, value)] = stage17QuotaCount(entry.count)
 	}
 	return quota
@@ -468,11 +350,6 @@ type stage17Finding struct {
 	value string
 }
 
-type stage17ScanResult struct {
-	findings     []stage17Finding
-	frozenDomain []stage17Finding
-}
-
 func stage17CodeLiteral(n ast.Node) (value, kind string) {
 	switch node := n.(type) {
 	case *ast.Ident:
@@ -486,32 +363,15 @@ func stage17CodeLiteral(n ast.Node) (value, kind string) {
 	return "", ""
 }
 
-func stage17GoFindings(root, path string) ([]stage17Finding, error) {
-	src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
-	if err != nil {
-		return nil, err
-	}
-	return stage17ScanGo(path, src)
-}
-
 func stage17ScanGo(path string, src []byte) ([]stage17Finding, error) {
-	result, err := stage17ScanGoDetailed(path, src)
-	if err != nil {
-		return nil, err
-	}
-	return result.findings, nil
-}
-
-func stage17ScanGoDetailed(path string, src []byte) (stage17ScanResult, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
-		return stage17ScanResult{}, err
+		return nil, err
 	}
 	compat := stage17CompatLines(fset, file, src)
-	domainQuota := stage17DomainQuota(path)
 	sofaQuota := stage17SofaQuota(path)
-	result := stage17ScanResult{}
+	var findings []stage17Finding
 	ast.Inspect(file, func(n ast.Node) bool {
 		value, kind := stage17CodeLiteral(n)
 		if value == "" {
@@ -519,11 +379,7 @@ func stage17ScanGoDetailed(path string, src []byte) (stage17ScanResult, error) {
 		}
 		line := fset.PositionFor(n.Pos(), false).Line
 		if stage17ForbiddenDomain(value) {
-			if stage17ConsumeQuota(domainQuota, kind, value) {
-				result.frozenDomain = append(result.frozenDomain, stage17Finding{path, line, value})
-			} else {
-				result.findings = append(result.findings, stage17Finding{path, line, value})
-			}
+			findings = append(findings, stage17Finding{path, line, value})
 			return true
 		}
 		checked := stage17WithoutModulePath(path, value)
@@ -534,11 +390,11 @@ func stage17ScanGoDetailed(path string, src []byte) (stage17ScanResult, error) {
 			return true
 		}
 		if !stage17ConsumeQuota(sofaQuota, kind, value) {
-			result.findings = append(result.findings, stage17Finding{path, line, value})
+			findings = append(findings, stage17Finding{path, line, value})
 		}
 		return true
 	})
-	return result, nil
+	return findings, nil
 }
 
 func stage17WithoutModulePath(path, value string) string {
@@ -570,6 +426,35 @@ func stage17CompatLines(fset *token.FileSet, file *ast.File, src []byte) map[int
 		}
 	}
 	return compat
+}
+
+func TestStage17NibPurityDomainFreezeTableIsEmpty(t *testing.T) {
+	if len(stage17DomainFrozen) != 0 {
+		t.Fatalf("stage17DomainFrozen has %d entries; all nib domain residue must be removed", len(stage17DomainFrozen))
+	}
+}
+
+// TestStage17NibPurityRejectsAnyDomainWordRegression exercises the scanner with
+// every frozen-domain spelling. It intentionally has no compatibility exemption.
+func TestStage17NibPurityRejectsAnyDomainWordRegression(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{"gatekeeper identifier", "EventGatekeeperStart"},
+		{"gatekeeper result", "EventGatekeeperResult"},
+		{"gatekeeper failure", "EventGatekeeperFailure"},
+		{"quality-control role", "qc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := stage17ScanGo("nib/fixture.go", []byte("package fixture\nconst residue = `"+tc.value+"`\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].value != tc.value {
+				t.Fatalf("findings = %+v, want one domain finding for %q", got, tc.value)
+			}
+		})
+	}
 }
 
 func TestStage17NibPurityCompatBoundaries(t *testing.T) {
@@ -608,24 +493,25 @@ const fresh = "sofa-fresh"
 func TestStage17NibPurityDomainCannotBeCompatExempt(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, src string
+		wantLines       int
 		wantLine        int
 	}{
 		{"duplicate frozen qc occurrence", "nib/tool/runtime/tool_spec.go",
-			"package runtime\nfunc old(qc int) {}\nfunc fresh(qc int) {}\n", 3},
+			"package runtime\nfunc old(qc int) {}\nfunc fresh(qc int) {}\n", 2, 3},
 		{"frozen qc with different AST kind", "nib/tool/runtime/tool_spec.go",
-			"package runtime\nconst role = \"qc\"\n", 2},
+			"package runtime\nconst role = \"qc\"\n", 1, 2},
 		{"compat comment cannot hide QCLedger", "nib/fixture.go",
-			"package fixture\nconst QCLedger = 1 // compat: unrelated legacy description\n", 2},
+			"package fixture\nconst QCLedger = 1 // compat: unrelated legacy description\n", 1, 2},
 		{"generator directive cannot hide qc_verdict", "nib/specgen/fixture.go",
-			"package specgen\nconst label = `//sofa:rpc qc_verdict`\n", 2},
+			"package specgen\nconst label = `//sofa:rpc qc_verdict`\n", 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := stage17ScanGo(tc.path, []byte(tc.src))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 1 || got[0].line != tc.wantLine {
-				t.Fatalf("findings = %+v, want one finding at line %d", got, tc.wantLine)
+			if len(got) != tc.wantLines || got[len(got)-1].line != tc.wantLine {
+				t.Fatalf("findings = %+v, want %d finding(s), ending at line %d", got, tc.wantLines, tc.wantLine)
 			}
 		})
 	}
@@ -703,10 +589,55 @@ func stage17Walk(t *testing.T, root, subtree string, scan func(string)) {
 	}
 }
 
+type stage17GoGate struct {
+	findings []stage17Finding
+}
+
+func (g *stage17GoGate) scan(path string, src []byte) error {
+	findings, err := stage17ScanGo(path, src)
+	if err != nil {
+		return err
+	}
+	g.findings = append(g.findings, findings...)
+	return nil
+}
+
+func TestStage17NibPurityGoGateDecision(t *testing.T) {
+	const toolPath = "nib/tool/runtime/tool_spec.go"
+	const fixturePath = "nib/fixture.go"
+	for _, tc := range []struct {
+		name        string
+		path        string
+		src         string
+		wantFinding string
+	}{
+		{name: "clean tree", path: fixturePath, src: "package fixture\n"},
+		{name: "reintroduced qc in tool spec", path: toolPath, src: "package runtime\nfunc fresh(qc int) {}\n", wantFinding: "qc"},
+		{name: "reintroduced gatekeeper identifier", path: fixturePath, src: "package fixture\nvar EventGatekeeperStart int\n", wantFinding: "EventGatekeeperStart"},
+		{name: "brand regression", path: fixturePath, src: "package fixture\nvar SofaFresh int\n", wantFinding: "SofaFresh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gate stage17GoGate
+			if err := gate.scan(tc.path, []byte(tc.src)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantFinding == "" {
+				if len(gate.findings) != 0 {
+					t.Fatalf("unexpected findings: %+v", gate.findings)
+				}
+				return
+			}
+			if len(gate.findings) == 0 || gate.findings[0].value != tc.wantFinding {
+				t.Fatalf("findings = %+v, want first finding %q", gate.findings, tc.wantFinding)
+			}
+		})
+	}
+}
+
 func TestStage17NibPurity(t *testing.T) {
 	root := filepath.Join("..", "..")
 	t.Run("Go", func(t *testing.T) {
-		var findings, frozenDomain []stage17Finding
+		var gate stage17GoGate
 		stage17Walk(t, root, "nib", func(path string) {
 			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return
@@ -715,16 +646,11 @@ func TestStage17NibPurity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := stage17ScanGoDetailed(path, src)
-			if err != nil {
+			if err := gate.scan(path, src); err != nil {
 				t.Fatal(err)
 			}
-			findings = append(findings, result.findings...)
-			frozenDomain = append(frozenDomain, result.frozenDomain...)
 		})
-		for _, hit := range frozenDomain {
-			t.Logf("frozen production domain residue %s:%d: %q (pre-existing; reported separately)", hit.path, hit.line, hit.value)
-		}
+		findings := gate.findings
 		if len(findings) != 0 {
 			t.Logf("Go purity findings fingerprint: %s", stage17Fingerprint(findings))
 		}
@@ -780,5 +706,194 @@ func stage17AssertContract(t *testing.T, root, pkg, filename string) {
 	}
 	if file.Name.Name != pkg {
 		t.Errorf("%s: package %s, want %s", path, file.Name.Name, pkg)
+	}
+}
+
+// stage301cLegacyWrapperMain freezes the retired literal so the negative
+// control remains available after the template and its quota are replaced.
+const stage301cLegacyWrapperMain = `
+func main() {
+	dec := _sofajson.NewDecoder(_sofaos.Stdin)
+	var raw _sofajson.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invalid JSON input: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != _sofaio.EOF {
+		_sofafmt.Fprintln(_sofaos.Stderr, "unexpected trailing tokens after JSON input")
+		_sofaos.Exit(1)
+	}
+	trimmed := _sofabytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		_sofafmt.Fprintln(_sofaos.Stderr, "stdin must contain a single JSON object")
+		_sofaos.Exit(1)
+	}
+
+	var input Input
+	objDec := _sofajson.NewDecoder(_sofabytes.NewReader(trimmed))
+	objDec.DisallowUnknownFields()
+	if err := objDec.Decode(&input); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invalid input object: %v\n", err)
+		_sofaos.Exit(1)
+	}
+
+	ctx, stop := _sofasignal.NotifyContext(_sofacontext.Background(), _sofaos.Interrupt, _sofasyscall.SIGTERM)
+	defer stop()
+
+	resp, err := Invoke(ctx, input)
+	if err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invoke error: %v\n", err)
+		_sofaos.Exit(1)
+	}
+
+	if resp.Accepted {
+		if len(resp.Issues) != 0 {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must not contain issues")
+			_sofaos.Exit(1)
+		}
+		if resp.Output == nil {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must include non-nil output")
+			_sofaos.Exit(1)
+		}
+	} else {
+		if resp.Output != nil {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must not contain output")
+			_sofaos.Exit(1)
+		}
+		if len(resp.Issues) == 0 {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must contain at least one issue")
+			_sofaos.Exit(1)
+		}
+		for _, issue := range resp.Issues {
+			if _sofastrings.TrimSpace(issue.Code) == "" || _sofastrings.TrimSpace(issue.Message) == "" {
+				_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected issue code and message must be non-empty")
+				_sofaos.Exit(1)
+			}
+		}
+	}
+
+	if resultPath := _sofastrings.TrimSpace(_sofaos.Getenv("SOFA_TOOL_RESULT_PATH")); resultPath != "" {
+		writeOutOfBandResult(resultPath, resp)
+		return
+	}
+	if err := _sofajson.NewEncoder(_sofaos.Stdout).Encode(resp); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "encode response: %v\n", err)
+		_sofaos.Exit(1)
+	}
+}
+`
+
+func TestStage17NibPurityStage301cRetiresWrapperAndDockerDiagnostics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, path, value string }{
+		{"legacy-only wrapper", "nib/tool/runtime/compiler.go", stage301cLegacyWrapperMain},
+		{"missing Docker launcher", "nib/sandbox/runtime/sidecar.go", `echo "sofa: nesting image provides neither dockerd-rootless.sh nor dockerd" >&2`},
+		{"Docker rootless fallback", "nib/sandbox/runtime/sidecar.go", `if command -v dockerd >/dev/null 2>&1; then echo "sofa: dockerd-rootless.sh is unavailable; falling back to dockerd (requires privileged nesting)" >&2; exec dockerd --host=`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { stage301cRequireRetiredQuota(t, tc.path, tc.value, "string") })
+	}
+}
+
+// Probe 1: The same scanner must still permit the live wire compatibility cases.
+// Probe 2: Exercise path-local quotas and the distinct identifier/string AST kinds.
+// Probe 3: Check both the actual quota inventory and independent Go source fixtures.
+// Probe 4: N/A (the purity scanner operates on immutable source bytes).
+// Probe 5: Run the production gate's parser and quota consumer on unannotated Go.
+func TestStage17NibPurityStage301cAdversarial(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ path, token, kind string }{
+		{"nib/artifact/service.go", "sofa-art-*.zip", "string"},
+		{"nib/artifact/service.go", "sofa-stage-*.zip", "string"},
+		{"nib/artifact/types.go", "/.sofa/rw/artifacts", "string"},
+		{"nib/artifact/types.go", ".sofa/artifacts", "string"},
+		{"nib/tool/runtime/ipc.go", "sofa-tool-ipc-", "string"},
+		{"nib/tool/runtime/ipc.go", "SOFA_TOOL_RESULT_PATH", "string"},
+		{"nib/tool/runtime/compiler.go", "module sofa.inline.tool\n\ngo %s\n", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d-%d", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d-%s", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-unknown-%d", "string"},
+		{"nib/tool/runtime/executor.go", "tool environment key %q is reserved by sofa runtime", "string"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "ContainerSofaRORoot", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "ContainerSofaRWRoot", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "SofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/podman.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/podman.go", "tlsClientInSofaRO", "ident"},
+		{"nib/sandbox/runtime/podman.go", "sofa-", "string"},
+		{"nib/sandbox/runtime/spec.go", "ContainerSofaRORoot", "ident"},
+		{"nib/sandbox/runtime/spec.go", "ContainerSofaRWRoot", "ident"},
+		{"nib/sandbox/runtime/spec.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "SofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "sofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "sofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "tlsClientInSofaRO", "ident"},
+		{"nib/sandbox/runtime/spec.go", "dual-root mount layout requires both SofaRORootDir and SofaRWRootDir", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-net-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-sc-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-sock-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-tmp-", "string"},
+		{"nib/harness/installer/installer.go", "SOFA_PLUGIN_DIR", "string"},
+		{"nib/harness/lock.go", "harness %q lockfile mismatch (locked %s@%s, configured %s@%s); run sofa init --upgrade", "string"},
+		{"nib/harness/lock.go", "harness %q lockfile entry does not satisfy signature policy %q; run sofa init --upgrade", "string"},
+		{"nib/harness/lock.go", "harness %q (%s@%s) is not locked in plugins.lock.json; run sofa init --upgrade", "string"},
+	} {
+		t.Run(tc.path+"/"+strings.TrimSpace(tc.token), func(t *testing.T) {
+			stage301cRequireRetiredQuota(t, tc.path, tc.token, tc.kind)
+		})
+	}
+}
+
+func stage301cRequireRetiredQuota(t *testing.T, path, value, kind string) {
+	t.Helper()
+	decl := "const legacy = " + strconv.Quote(value)
+	if kind == "ident" {
+		decl = "var " + value + " int"
+	}
+	got, err := stage17ScanGo(path, []byte("package fixture\n"+decl+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, quota := stage17CompatQuota[path][value]
+	if slices.Contains(stage17Compat[path], value) || slices.Contains(stage17FrozenCompat[path], value) || quota {
+		t.Errorf("%s still inventories retired %s %q", path, kind, value)
+	}
+	if want := []stage17Finding{{path, 2, value}}; !slices.Equal(want, got) {
+		t.Errorf("findings = %+v, want %+v", got, want)
+	}
+}
+
+func TestStage17NibPurityStage301cRetainsWireAndAnnotatedFallbacks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		path, value string
+		count       int
+		annotation  string
+	}{
+		{"nib/client/ws.go", "sofa.v1", 1, ""},
+		{"nib/server/blobs.go", "X-Sofa-Sha256", 2, ""},
+		{"nib/blob/s3/presign.go", "X-Amz-Meta-Sofa-Size", 1, ""},
+		{"nib/actor/relay/bus.go", "sofa-pubsub", 1, ""},
+		{"nib/protocol/handoff.go", "sofa.actor.bus", 1, ""},
+		{"nib/specgen/fixture.go", "//sofa:rpc", 1, ""},
+		{"nib/tool/runtime/ipc.go", "SOFA_TOOL_RESULT_PATH", 1, " // compat: legacy tool result environment variable"},
+		{"nib/harness/installer/installer.go", "SOFA_PLUGIN_DIR", 1, " // compat: legacy plugin search path"},
+	} {
+		t.Run(tc.path+"/"+tc.value, func(t *testing.T) {
+			var src strings.Builder
+			src.WriteString("package fixture\n")
+			for i := range tc.count {
+				fmt.Fprintf(&src, "const c%d = %q%s\n", i, tc.value, tc.annotation)
+			}
+			hits, err := stage17ScanGo(tc.path, []byte(src.String()))
+			if err != nil || len(hits) != 0 {
+				t.Fatalf("compatibility fixture findings = %+v, err = %v", hits, err)
+			}
+			hits, err = stage17ScanGo("nib/unrelated/fixture.go", []byte("package fixture\nconst c = "+strconv.Quote(tc.value)+"\n"))
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("unrelated unannotated fixture findings = %+v, err = %v", hits, err)
+			}
+		})
 	}
 }

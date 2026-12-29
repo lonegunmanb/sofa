@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
@@ -97,6 +98,9 @@ type PodmanEngineOptions struct {
 	RuntimeBin string
 	GitAdapter GitAdapter
 	Runner     CommandRunner
+	// Brand controls generated container, sidecar, network, volume, and diagnostic prefixes.
+	// A zero Brand defaults to brand.DefaultNib(); sofa callers pass brand.DefaultSofa().
+	Brand brand.Config
 	// Sleep waits for a retry delay while honoring ctx cancellation. Nil uses a context-aware
 	// timer; Tier 1 tests inject a recorder so port-inspect retries never really sleep.
 	Sleep func(ctx context.Context, delay time.Duration) error
@@ -127,6 +131,7 @@ type PodmanEngine struct {
 	RuntimeBin string
 	GitAdapter GitAdapter
 	runner     CommandRunner
+	brand      brand.Config
 
 	// explicitBin is the caller-supplied CLI override. When empty the CLI is derived from each
 	// sandbox runtime instead, so one engine drives every runtime in the same process.
@@ -179,14 +184,46 @@ func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 	if sleep == nil {
 		sleep = sleepWithContext
 	}
+	brandCfg := opts.Brand
+	if brandCfg == (brand.Config{}) {
+		brandCfg = brand.DefaultNib()
+	} else {
+		brandCfg = brandCfg.WithDefaults()
+	}
 	return &PodmanEngine{
 		RuntimeBin:  bin,
 		GitAdapter:  ga,
 		runner:      runner,
 		sleep:       sleep,
+		brand:       brandCfg,
 		explicitBin: explicit,
 		tlsTempRoot: strings.TrimSpace(opts.TLSTempRoot),
 	}
+}
+
+// brandConfig returns the engine's effective brand configuration.
+func (e *PodmanEngine) brandConfig() brand.Config {
+	if e == nil || e.brand == (brand.Config{}) {
+		return brand.DefaultNib()
+	}
+	return e.brand.WithDefaults()
+}
+
+// resolveLayoutBrand fills a zero layout brand from the engine brand so allocation, launch,
+// mount budgeting, and cleanup all derive the same resource names.
+func (e *PodmanEngine) resolveLayoutBrand(layout SessionMountLayout) SessionMountLayout {
+	if layout.Brand == (brand.Config{}) {
+		layout.Brand = e.brandConfig()
+	}
+	return layout
+}
+
+// effectiveBrand resolves an optional caller brand against the engine brand.
+func (e *PodmanEngine) effectiveBrand(cfg brand.Config) brand.Config {
+	if cfg == (brand.Config{}) {
+		return e.brandConfig()
+	}
+	return cfg.WithDefaults()
 }
 
 // tlsRoot reports the staging root for container_nesting sidecar PKI material.
@@ -753,6 +790,7 @@ func nestingStartupTimeoutOrEmpty(nesting *sandboxspec.ContainerNestingSpec) str
 // joins the rollback error into the returned error.
 func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout SessionMountLayout) ([]string, func() error, error) {
 	noop := func() error { return nil }
+	layout = e.resolveLayoutBrand(layout)
 	backend, err := e.backendForSandbox(layout.Sandbox)
 	if err != nil {
 		return nil, noop, err
@@ -774,9 +812,9 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 		return e.prepareIsolatedNestingRunArgs(ctx, layout, backend)
 	}
 	res := sidecarResources{
-		sidecarName: nestingSidecarName(mainName),
+		sidecarName: nestingSidecarNameFor(layout.brandConfig(), mainName),
 	}
-	res.sockVol, res.tmpVol = nestingVolumeNames(mainName)
+	res.sockVol, res.tmpVol = nestingVolumeNamesFor(layout.brandConfig(), mainName)
 
 	// Ownership is registered before any resource exists so a partially created setup and a failed
 	// rollback both stay retryable through RemoveContainer.
@@ -889,6 +927,7 @@ func (e *PodmanEngine) pollIsolatedSidecar(startCtx, probeCtx context.Context, s
 // partial setup back in reverse order; nothing is leaked.
 func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout SessionMountLayout, backend ContainerBackend) ([]string, func() error, error) {
 	noop := func() error { return nil }
+	layout = e.resolveLayoutBrand(layout)
 	mainName := strings.TrimSpace(layout.ContainerName)
 	if mainName == "" {
 		return nil, noop, errors.New("container name is required when container nesting is enabled")
@@ -899,11 +938,11 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 	if err != nil {
 		return nil, noop, err
 	}
-	_, tmpVol := nestingVolumeNames(mainName)
+	_, tmpVol := nestingVolumeNamesFor(layout.brandConfig(), mainName)
 	res := sidecarResources{
-		sidecarName:    nestingSidecarName(mainName),
+		sidecarName:    nestingSidecarNameFor(layout.brandConfig(), mainName),
 		tmpVol:         tmpVol,
-		networkName:    nestingNetworkName(mainName),
+		networkName:    nestingNetworkNameFor(layout.brandConfig(), mainName),
 		tlsOuterDir:    tlsBundle.OuterHostDir,
 		isolatedBridge: true,
 	}
@@ -923,9 +962,9 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 		return cause
 	}
 
-	tlsClientInSofaRO := layout.isDualRoot() && sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime)
-	if tlsClientInSofaRO {
-		if stageErr := tlsBundle.StageClientCerts(filepath.Join(layout.SofaRORootDir, "engine-tls")); stageErr != nil {
+	tlsClientInNibRO := layout.isDualRoot() && sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime)
+	if tlsClientInNibRO {
+		if stageErr := tlsBundle.StageClientCerts(filepath.Join(layout.nibRORootDir(), "engine-tls")); stageErr != nil {
 			return nil, noop, rollback(fmt.Errorf("stage isolated nesting TLS client certificates: %w", stageErr))
 		}
 	}
@@ -939,11 +978,11 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 	}
 
 	runArgs, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
-		networkName:       res.networkName,
-		tmpVol:            res.tmpVol,
-		tlsClientHostDir:  tlsBundle.ClientHostDir,
-		sidecarIP:         sidecarIP,
-		tlsClientInSofaRO: tlsClientInSofaRO,
+		networkName:      res.networkName,
+		tmpVol:           res.tmpVol,
+		tlsClientHostDir: tlsBundle.ClientHostDir,
+		sidecarIP:        sidecarIP,
+		tlsClientInNibRO: tlsClientInNibRO,
 	})
 	if err != nil {
 		return nil, noop, rollback(err)
@@ -1189,8 +1228,9 @@ func (e *PodmanEngine) StartDetached(ctx context.Context, layout SessionMountLay
 	}
 	layoutCopy := layout
 	layoutCopy.Detached = true
+	layoutCopy = e.resolveLayoutBrand(layoutCopy)
 	if strings.TrimSpace(layoutCopy.ContainerName) == "" {
-		layoutCopy.ContainerName = "sofa-" + uuid.NewString()[:12]
+		layoutCopy.ContainerName = layoutCopy.brandConfig().AppName + "-" + uuid.NewString()[:12]
 	}
 	if layoutCopy.Sandbox.ContainerNesting == nil {
 		backend, err := e.backendForSandbox(layoutCopy.Sandbox)
@@ -2184,6 +2224,7 @@ func ManagedContainerLayout(spec ManagedContainerSpec) (SessionMountLayout, erro
 		return SessionMountLayout{}, err
 	}
 	layout := SessionMountLayout{
+		Brand:                spec.Brand,
 		Sandbox:              spec.Sandbox,
 		HostOS:               hostOS,
 		ContainerName:        spec.ContainerName,
@@ -2203,9 +2244,10 @@ func ManagedContainerLayout(spec ManagedContainerSpec) (SessionMountLayout, erro
 		LLMProxyToken:        spec.LLMProxyToken,
 		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
 		RoleMounts:           roleMounts,
+		ExtraSymlinks:        spec.ExtraSymlinks,
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
-	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout); err != nil {
+	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout, spec.ExtraSymlinks, strings.TrimSpace(spec.ContainerRoot) == ""); err != nil {
 		return SessionMountLayout{}, err
 	}
 	publishPort, err := validateManagedPluginChannel(spec, hostOS)
@@ -2284,6 +2326,7 @@ func (e *PodmanEngine) prepareManagedContainer(spec ManagedContainerSpec) (strin
 	if err != nil {
 		return "", SessionMountLayout{}, ContainerBackend{}, err
 	}
+	layout = e.resolveLayoutBrand(layout)
 
 	backend, backendErr := e.backendForSandbox(spec.Sandbox)
 	if backendErr != nil {

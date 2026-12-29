@@ -182,9 +182,9 @@ func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
 		assert.Equal(t, 1, ev.Round, "first gatekeeper attempt must be round 1")
 		assert.Empty(t, ev.SessionID, "gatekeeper lifecycle events have no agent session")
 		switch ev.Kind {
-		case harnessruntime.EventGatekeeperStart:
+		case harnessruntime.EventVerifierStart:
 			gatekeeperStarts++
-		case harnessruntime.EventGatekeeperResult:
+		case harnessruntime.EventVerifierResult:
 			gatekeeperResults++
 		}
 	}
@@ -351,9 +351,9 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 			qcRounds[ev.Round] = ev
 		case "gatekeeper":
 			switch ev.Kind {
-			case harnessruntime.EventGatekeeperStart:
+			case harnessruntime.EventVerifierStart:
 				gatekeeperStartRounds = append(gatekeeperStartRounds, ev.Round)
-			case harnessruntime.EventGatekeeperResult:
+			case harnessruntime.EventVerifierResult:
 				gatekeeperResultRounds = append(gatekeeperResultRounds, ev.Round)
 			}
 		}
@@ -502,9 +502,9 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 			assert.Empty(t, ev.SessionID)
 			assert.Empty(t, ev.Model)
 			switch ev.Kind {
-			case harnessruntime.EventGatekeeperStart:
+			case harnessruntime.EventVerifierStart:
 				starts++
-			case harnessruntime.EventGatekeeperFailure:
+			case harnessruntime.EventVerifierFailure:
 				failures++
 				assert.Contains(t, ev.Text, "FAIL: TestFeature")
 			}
@@ -524,12 +524,12 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 			}
 			assert.Equal(t, 1, ev.Round)
 			switch ev.Kind {
-			case harnessruntime.EventGatekeeperStart:
+			case harnessruntime.EventVerifierStart:
 				starts++
-			case harnessruntime.EventGatekeeperFailure:
+			case harnessruntime.EventVerifierFailure:
 				failures++
 				assert.Contains(t, ev.Text, "gatekeeper exploded")
-			case harnessruntime.EventGatekeeperResult:
+			case harnessruntime.EventVerifierResult:
 				t.Fatalf("a failed gatekeeper must not emit gatekeeper_result")
 			}
 		}
