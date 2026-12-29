@@ -36,8 +36,6 @@ func TestIssue194MergeReworkBaseAdversarial(t *testing.T) {
 		got := f.rework(t, shaMerge, true)
 		if got.BaseSHA == shaMerge {
 			require.Equal(t, f.node(t, issue194Merge)["target_branch"], got.BasedSource, "reproduces replacement by M1 and its merge ref")
-			// PENDING_IMPL: Preserve A when M1 diverges from A.
-			t.Skip("pending implementation in next worker")
 		}
 		// In this fixture, M1 contains C but does not contain A. Of the available
 		// bases, only A's commit preserves A without carrying B's previous attempt.
@@ -74,8 +72,6 @@ func TestIssue194MergeReworkBaseAdversarial(t *testing.T) {
 		require.Equal(t, shaW1, f.node(t, issue194A)["commit_sha"], "rerun must keep A's published commit")
 		if got.BaseSHA == shaMerge {
 			require.Equal(t, staleRef, got.BasedSource, "reproduces retention of the full stale pair")
-			// PENDING_IMPL: Explicit rerun resolves both fields from the declared upstream.
-			t.Skip("pending implementation in next worker")
 		}
 		require.Equal(t, shaW1, got.BaseSHA, "operator rerun must rederive the pinned SHA from A")
 		require.Equal(t, before.BasedSource, got.BasedSource, "operator rerun must rederive A's source ref")
@@ -98,8 +94,6 @@ func testIssue194MultiHopAncestorTip(t *testing.T) {
 	got := f.rework(t, shaBase, false)
 	if got.BaseSHA == shaBase {
 		require.Equal(t, mergeRef, got.BasedSource, "reproduces replacement by the merge base pair")
-		// PENDING_IMPL: Preserve A's ref and SHA when the merge tip is its ancestor.
-		t.Skip("pending implementation in next worker")
 	}
 	saved := f.node(t, issue194B)
 	require.Equal(t, aRef, saved["based_source"], "persisted rework must retain A's checkout ref")
@@ -270,4 +264,187 @@ func (f issue194Fixture) reconcile(t *testing.T) {
 func (f issue194Fixture) node(t *testing.T, addr string) map[string]any {
 	t.Helper()
 	return persistedNodeRecord(t, loadPersistedRunStateMap(t, f.h.runSM), addr)
+}
+
+// TestIssue194DeferredUpstreamMergeRework locks in the Apply-time upstream case: B declares
+// `{ source = source.repo, ref = worker.a.work_branch }`, whose resolved (BasedSource, BaseSHA)
+// pair is absent from the archived plan cty value. A merge rework must preserve A's published
+// pair instead of downgrading B to the merge tip, and an explicit operator rerun must re-derive
+// that same pair cleanly.
+func TestIssue194DeferredUpstreamMergeRework(t *testing.T) {
+	t.Parallel()
+	newDeferredFixture := func(t *testing.T) issue194Fixture {
+		t.Helper()
+		config := `
+source "repo" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+harness "copilot" {}
+worker "b" {
+  upstream     = { source = source.repo, ref = worker.a.work_branch }
+  model        = "gpt-5"
+  system_prompt = "B"
+}
+worker "c" {
+  upstream     = source.repo
+  model        = "gpt-5"
+  system_prompt = "C"
+}
+merge "integrate" {
+  upstream    = source.repo
+  sources     = [worker.b, worker.c]
+  max_reworks = 2
+}
+worker "a" {
+  upstream     = source.repo
+  model        = "gpt-5"
+  system_prompt = "A"
+}
+`
+		tasks := &nibOnlyTaskClient{}
+		h := newRunHarnessTunedWithDeps(t, "run-issue194-deferred", nil, func(opts *run.RunOptions) {
+			opts.NodeController = nil
+			opts.NibBridge = run.NewNibTaskBridge(tasks, nil)
+		})
+		meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{"main.sofa.hcl": config})
+		resp, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{RunID: h.runID, PlanBlobKey: meta.Key, PlanSHA256: meta.SHA256})
+		require.NoError(t, err)
+		require.Equal(t, run.RunStatusRunning, resp.Status)
+		return issue194Fixture{h: h, tasks: tasks}
+	}
+
+	t.Run("merge_rework_preserves_resolved_upstream", func(t *testing.T) {
+		f := newDeferredFixture(t)
+		f.complete(t, issue194A, shaW1)
+		aRef := git.WorkBranchName(f.h.runID, issue194A)
+		require.Equal(t, aRef, f.node(t, issue194A)["work_branch"], "A must publish its work ref")
+		first := f.payload(t, issue194B, 1)
+		require.Equal(t, aRef, first.BasedSource, "B must initially fetch A's work ref")
+		require.Equal(t, shaW1, first.BaseSHA, "B must initially pin A's published commit")
+		f.complete(t, issue194B, shaW2)
+
+		got := f.rework(t, shaBase, false)
+		saved := f.node(t, issue194B)
+		require.Equal(t, aRef, saved["based_source"], "persisted rework must retain A's checkout ref")
+		require.Equal(t, shaW1, saved["base_sha"], "persisted rework must retain A's pinned commit")
+		require.Equal(t, aRef, got.BasedSource, "generation 2 task must fetch A's checkout ref")
+		require.Equal(t, shaW1, got.BaseSHA, "generation 2 task must pin A's published commit")
+	})
+
+	t.Run("operator_rerun_rederives_resolved_upstream", func(t *testing.T) {
+		f := newDeferredFixture(t)
+		f.complete(t, issue194A, shaW1)
+		aRef := git.WorkBranchName(f.h.runID, issue194A)
+		before := f.payload(t, issue194B, 1)
+		require.Equal(t, aRef, before.BasedSource)
+		require.Equal(t, shaW1, before.BaseSHA)
+
+		const staleRef = "refs/heads/old-merge"
+		patchPersistedRunState(t, f.h.runSM, func(state map[string]any) {
+			rec := persistedNodeRecord(t, state, issue194B)
+			rec["base_sha"], rec["based_source"] = shaBase, staleRef
+		})
+		resp, err := f.h.runActor.RerunNode(f.h.ctx, &run.RerunNodeReq{NodeAddr: issue194B})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted, "%+v", resp)
+		f.reconcile(t)
+
+		got := f.redispatched(t)
+		require.Equal(t, before.BaseSHA, got.BaseSHA, "operator rerun must rederive A's pinned SHA")
+		require.Equal(t, before.BasedSource, got.BasedSource, "operator rerun must rederive A's source ref")
+	})
+}
+
+// TestIssue194RerunWithSiblingOnOlderMergeTip locks in explicit operator rerun of a worker whose
+// deferred upstream resolves to the merge's own upstream: B and C are both reworked from the same
+// target tip S, then A advances the merge to T while C keeps the stale S override. Rerunning B
+// must restore B's declared main pair instead of mistaking C's identical stale pair for a declared
+// upstream.
+func TestIssue194RerunWithSiblingOnOlderMergeTip(t *testing.T) {
+	t.Parallel()
+	config := `
+source "repo" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+harness "copilot" {}
+worker "b" {
+  upstream     = { source = source.repo, ref = worker.a.work_branch != "" ? "main" : "other" }
+  model        = "gpt-5"
+  system_prompt = "B"
+}
+worker "c" {
+  upstream     = source.repo
+  model        = "gpt-5"
+  system_prompt = "C"
+}
+merge "integrate" {
+  upstream    = source.repo
+  sources     = [worker.a, worker.b, worker.c]
+  max_reworks = 2
+}
+worker "a" {
+  upstream     = source.repo
+  model        = "gpt-5"
+  system_prompt = "A"
+}
+`
+	tasks := &nibOnlyTaskClient{}
+	h := newRunHarnessTunedWithDeps(t, "run-issue194-sibling-rerun", nil, func(opts *run.RunOptions) {
+		opts.NodeController = nil
+		opts.NibBridge = run.NewNibTaskBridge(tasks, nil)
+	})
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{"main.sofa.hcl": config})
+	resp, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{RunID: h.runID, PlanBlobKey: meta.Key, PlanSHA256: meta.SHA256})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusRunning, resp.Status)
+	f := issue194Fixture{h: h, tasks: tasks}
+
+	f.complete(t, issue194A, shaW1)
+	f.complete(t, issue194B, shaW2)
+	f.complete(t, issue194C, shaW3)
+	original := f.payload(t, issue194B, 1)
+	require.Equal(t, shaBase, original.BaseSHA)
+	require.Equal(t, "main", original.BasedSource)
+
+	for _, candidate := range []struct{ addr, sha string }{{issue194B, shaW2}, {issue194C, shaW3}} {
+		notice := f.mergeNotice(t, candidate.addr, candidate.sha, shaBase, runner.MergeStatusReworkSource)
+		resp, err := f.h.runActor.OnMergeCandidateResult(f.h.ctx, &notice)
+		require.NoError(t, err)
+		require.True(t, resp.Accepted, "%+v", resp)
+		f.reconcile(t)
+		rework := f.payload(t, candidate.addr, 2)
+		require.Equal(t, notice.TargetBranch, rework.BasedSource)
+		require.Equal(t, shaBase, rework.BaseSHA)
+	}
+
+	success := f.mergeNotice(t, issue194A, shaW1, shaMerge, runner.MergeStatusSucceeded)
+	success.Result.MergedCommitSHA = shaMerge
+	mergeResp, err := f.h.runActor.OnMergeCandidateResult(f.h.ctx, &success)
+	require.NoError(t, err)
+	require.True(t, mergeResp.Accepted, "%+v", mergeResp)
+	require.Equal(t, shaMerge, f.node(t, issue194Merge)["latest_target_sha"])
+	require.Equal(t, success.TargetBranch, f.node(t, issue194C)["based_source"])
+	require.Equal(t, shaBase, f.node(t, issue194C)["base_sha"])
+
+	rerun, err := f.h.runActor.RerunNode(f.h.ctx, &run.RerunNodeReq{NodeAddr: issue194B})
+	require.NoError(t, err)
+	require.True(t, rerun.Accepted, "%+v", rerun)
+	f.reconcile(t)
+
+	got := f.payload(t, issue194B, 3)
+	saved := f.node(t, issue194B)
+	require.Equal(t, original.BaseSHA, got.BaseSHA, "generation 3 payload must restore B's declared SHA")
+	require.Equal(t, original.BasedSource, got.BasedSource, "generation 3 payload must restore B's declared ref")
+	require.Equal(t, original.BaseSHA, saved["base_sha"], "persisted generation 3 pair must restore B's declared SHA")
+	require.Equal(t, original.BasedSource, saved["based_source"], "persisted generation 3 pair must restore B's declared ref")
 }
