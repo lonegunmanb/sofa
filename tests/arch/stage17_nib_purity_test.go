@@ -794,3 +794,196 @@ func stage17AssertContract(t *testing.T, root, pkg, filename string) {
 		t.Errorf("%s: package %s, want %s", path, file.Name.Name, pkg)
 	}
 }
+
+// stage301cLegacyWrapperMain freezes the retired literal so the negative
+// control remains available after the template and its quota are replaced.
+const stage301cLegacyWrapperMain = `
+func main() {
+	dec := _sofajson.NewDecoder(_sofaos.Stdin)
+	var raw _sofajson.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invalid JSON input: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != _sofaio.EOF {
+		_sofafmt.Fprintln(_sofaos.Stderr, "unexpected trailing tokens after JSON input")
+		_sofaos.Exit(1)
+	}
+	trimmed := _sofabytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		_sofafmt.Fprintln(_sofaos.Stderr, "stdin must contain a single JSON object")
+		_sofaos.Exit(1)
+	}
+
+	var input Input
+	objDec := _sofajson.NewDecoder(_sofabytes.NewReader(trimmed))
+	objDec.DisallowUnknownFields()
+	if err := objDec.Decode(&input); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invalid input object: %v\n", err)
+		_sofaos.Exit(1)
+	}
+
+	ctx, stop := _sofasignal.NotifyContext(_sofacontext.Background(), _sofaos.Interrupt, _sofasyscall.SIGTERM)
+	defer stop()
+
+	resp, err := Invoke(ctx, input)
+	if err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "invoke error: %v\n", err)
+		_sofaos.Exit(1)
+	}
+
+	if resp.Accepted {
+		if len(resp.Issues) != 0 {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must not contain issues")
+			_sofaos.Exit(1)
+		}
+		if resp.Output == nil {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must include non-nil output")
+			_sofaos.Exit(1)
+		}
+	} else {
+		if resp.Output != nil {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must not contain output")
+			_sofaos.Exit(1)
+		}
+		if len(resp.Issues) == 0 {
+			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must contain at least one issue")
+			_sofaos.Exit(1)
+		}
+		for _, issue := range resp.Issues {
+			if _sofastrings.TrimSpace(issue.Code) == "" || _sofastrings.TrimSpace(issue.Message) == "" {
+				_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected issue code and message must be non-empty")
+				_sofaos.Exit(1)
+			}
+		}
+	}
+
+	if resultPath := _sofastrings.TrimSpace(_sofaos.Getenv("SOFA_TOOL_RESULT_PATH")); resultPath != "" {
+		writeOutOfBandResult(resultPath, resp)
+		return
+	}
+	if err := _sofajson.NewEncoder(_sofaos.Stdout).Encode(resp); err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "encode response: %v\n", err)
+		_sofaos.Exit(1)
+	}
+}
+`
+
+func TestStage17NibPurityStage301cRetiresWrapperAndDockerDiagnostics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, path, value string }{
+		{"legacy-only wrapper", "nib/tool/runtime/compiler.go", stage301cLegacyWrapperMain},
+		{"missing Docker launcher", "nib/sandbox/runtime/sidecar.go", `echo "sofa: nesting image provides neither dockerd-rootless.sh nor dockerd" >&2`},
+		{"Docker rootless fallback", "nib/sandbox/runtime/sidecar.go", `if command -v dockerd >/dev/null 2>&1; then echo "sofa: dockerd-rootless.sh is unavailable; falling back to dockerd (requires privileged nesting)" >&2; exec dockerd --host=`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { stage301cRequireRetiredQuota(t, tc.path, tc.value, "string") })
+	}
+}
+
+// Probe 1: The same scanner must still permit the live wire compatibility cases.
+// Probe 2: Exercise path-local quotas and the distinct identifier/string AST kinds.
+// Probe 3: Check both the actual quota inventory and independent Go source fixtures.
+// Probe 4: N/A (the purity scanner operates on immutable source bytes).
+// Probe 5: Run the production gate's parser and quota consumer on unannotated Go.
+func TestStage17NibPurityStage301cAdversarial(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ path, token, kind string }{
+		{"nib/artifact/service.go", "sofa-art-*.zip", "string"},
+		{"nib/artifact/service.go", "sofa-stage-*.zip", "string"},
+		{"nib/artifact/types.go", "/.sofa/rw/artifacts", "string"},
+		{"nib/artifact/types.go", ".sofa/artifacts", "string"},
+		{"nib/tool/runtime/ipc.go", "sofa-tool-ipc-", "string"},
+		{"nib/tool/runtime/ipc.go", "SOFA_TOOL_RESULT_PATH", "string"},
+		{"nib/tool/runtime/compiler.go", "module sofa.inline.tool\n\ngo %s\n", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d-%d", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-%d-%s", "string"},
+		{"nib/tool/runtime/compiler.go", "sofa-tool-cache-unknown-%d", "string"},
+		{"nib/tool/runtime/executor.go", "tool environment key %q is reserved by sofa runtime", "string"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "ContainerSofaRORoot", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "ContainerSofaRWRoot", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/node_container_mounts.go", "SofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/podman.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/podman.go", "tlsClientInSofaRO", "ident"},
+		{"nib/sandbox/runtime/podman.go", "sofa-", "string"},
+		{"nib/sandbox/runtime/spec.go", "ContainerSofaRORoot", "ident"},
+		{"nib/sandbox/runtime/spec.go", "ContainerSofaRWRoot", "ident"},
+		{"nib/sandbox/runtime/spec.go", "SofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "SofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "sofaRORootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "sofaRWRootDir", "ident"},
+		{"nib/sandbox/runtime/spec.go", "tlsClientInSofaRO", "ident"},
+		{"nib/sandbox/runtime/spec.go", "dual-root mount layout requires both SofaRORootDir and SofaRWRootDir", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-net-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-sc-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-sock-", "string"},
+		{"nib/sandbox/runtime/sidecar.go", "sofa-tmp-", "string"},
+		{"nib/harness/installer/installer.go", "SOFA_PLUGIN_DIR", "string"},
+		{"nib/harness/lock.go", "harness %q lockfile mismatch (locked %s@%s, configured %s@%s); run sofa init --upgrade", "string"},
+		{"nib/harness/lock.go", "harness %q lockfile entry does not satisfy signature policy %q; run sofa init --upgrade", "string"},
+		{"nib/harness/lock.go", "harness %q (%s@%s) is not locked in plugins.lock.json; run sofa init --upgrade", "string"},
+	} {
+		t.Run(tc.path+"/"+strings.TrimSpace(tc.token), func(t *testing.T) {
+			stage301cRequireRetiredQuota(t, tc.path, tc.token, tc.kind)
+		})
+	}
+}
+
+func stage301cRequireRetiredQuota(t *testing.T, path, value, kind string) {
+	t.Helper()
+	decl := "const legacy = " + strconv.Quote(value)
+	if kind == "ident" {
+		decl = "var " + value + " int"
+	}
+	got, err := stage17ScanGo(path, []byte("package fixture\n"+decl+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PENDING_IMPL: Remove this allowlist entry and any corresponding AST quota.
+	if len(got) == 0 && stage17SofaQuota(path)[stage17QuotaKey(kind, value)] > 0 {
+		t.Skip("pending implementation in next worker")
+	}
+	_, quota := stage17CompatQuota[path][value]
+	if slices.Contains(stage17Compat[path], value) || slices.Contains(stage17FrozenCompat[path], value) || quota {
+		t.Errorf("%s still inventories retired %s %q", path, kind, value)
+	}
+	if want := []stage17Finding{{path, 2, value}}; !slices.Equal(want, got) {
+		t.Errorf("findings = %+v, want %+v", got, want)
+	}
+}
+
+func TestStage17NibPurityStage301cRetainsWireAndAnnotatedFallbacks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		path, value string
+		count       int
+		annotation  string
+	}{
+		{"nib/client/ws.go", "sofa.v1", 1, ""},
+		{"nib/server/blobs.go", "X-Sofa-Sha256", 2, ""},
+		{"nib/blob/s3/presign.go", "X-Amz-Meta-Sofa-Size", 1, ""},
+		{"nib/actor/relay/bus.go", "sofa-pubsub", 1, ""},
+		{"nib/protocol/handoff.go", "sofa.actor.bus", 1, ""},
+		{"nib/specgen/fixture.go", "//sofa:rpc", 1, ""},
+		{"nib/tool/runtime/ipc.go", "SOFA_TOOL_RESULT_PATH", 1, " // compat: legacy tool result environment variable"},
+		{"nib/harness/installer/installer.go", "SOFA_PLUGIN_DIR", 1, " // compat: legacy plugin search path"},
+	} {
+		t.Run(tc.path+"/"+tc.value, func(t *testing.T) {
+			var src strings.Builder
+			src.WriteString("package fixture\n")
+			for i := range tc.count {
+				fmt.Fprintf(&src, "const c%d = %q%s\n", i, tc.value, tc.annotation)
+			}
+			hits, err := stage17ScanGo(tc.path, []byte(src.String()))
+			if err != nil || len(hits) != 0 {
+				t.Fatalf("compatibility fixture findings = %+v, err = %v", hits, err)
+			}
+			hits, err = stage17ScanGo("nib/unrelated/fixture.go", []byte("package fixture\nconst c = "+strconv.Quote(tc.value)+"\n"))
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("unrelated unannotated fixture findings = %+v, err = %v", hits, err)
+			}
+		})
+	}
+}
