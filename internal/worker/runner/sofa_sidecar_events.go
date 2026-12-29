@@ -3,10 +3,11 @@ package runner
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 // DaprSidecarEventSink is the sofa-owned publisher for automatic sidecar lifecycle events
@@ -15,12 +16,13 @@ import (
 // the lifetime-independent subscription.
 type DaprSidecarEventSink struct {
 	ClientProvider func() daprclient.Client
+	Brand          brand.Config
 }
 
 // NewDaprSidecarEventSink builds the production sidecar lifecycle emitter over the process Dapr
 // client provider shared with standalone and embedded workers.
-func NewDaprSidecarEventSink(provider func() daprclient.Client) DaprSidecarEventSink {
-	return DaprSidecarEventSink{ClientProvider: provider}
+func NewDaprSidecarEventSink(provider func() daprclient.Client, cfg brand.Config) DaprSidecarEventSink {
+	return DaprSidecarEventSink{ClientProvider: provider, Brand: cfg}
 }
 
 // EmitSidecarEvent publishes one sidecar lifecycle event on SidecarEventsTopic.
@@ -35,5 +37,9 @@ func (s DaprSidecarEventSink) EmitSidecarEvent(ctx context.Context, event Sideca
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
 	}
-	return client.PublishEvent(ctx, daprhost.PubSubComponentName, SidecarEventsTopic, event)
+	pubSubName := strings.TrimSpace(s.Brand.PubSubName)
+	if pubSubName == "" {
+		pubSubName = brand.DefaultSofa().PubSubName
+	}
+	return client.PublishEvent(ctx, pubSubName, SidecarEventsTopic, event)
 }

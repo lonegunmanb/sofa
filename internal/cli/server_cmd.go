@@ -1127,7 +1127,7 @@ func newEmbeddedNibWorkerWithPublisher(
 	publisher nibworker.WorkerShutdownPublisher,
 	nibClients ...*nibclient.Client,
 ) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
-	sidecarEvents := runner.NewDaprSidecarEventSink(cpClientProvider)
+	sidecarEvents := runner.NewDaprSidecarEventSink(cpClientProvider, brand.DefaultSofa())
 	executors, err := newEmbeddedSofaExecutors(
 		cfg,
 		env,
@@ -1141,7 +1141,7 @@ func newEmbeddedNibWorkerWithPublisher(
 		taskBlobStore = newTaskBlobStoreResolverWithProvider(nibClients[0], cpClientProvider)
 	}
 	runtimeOpts := workerRuntimeOptions{
-		AppID:                  "sofa-dev",
+		AppID:                  brand.DefaultSofa().AppName + "-dev",
 		DevMode:                true,
 		AllowHostSandbox:       cfg.AllowHostSandbox,
 		MaxConcurrency:         env.maxConc,
@@ -1211,7 +1211,7 @@ func newEmbeddedTaskWorkerWithShutdownPublisher(
 	}
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
-		appID = "sofa-worker-" + processID
+		appID = brand.DefaultSofa().AppName + "-worker-" + processID
 	}
 	taskBlobStore := opts.TaskBlobStore
 	if taskBlobStore == nil {
@@ -1804,7 +1804,7 @@ func newDevDaprHost(absStateDir string, srv *server.Server) (*daprhost.Manager, 
 	}
 	mgr, err := daprhost.NewManager(daprhost.Options{
 		StateDir:             filepath.Join(absStateDir, "dapr"),
-		AppID:                "sofa-dev",
+		AppID:                brand.DefaultSofa().AppName + "-dev",
 		AppPort:              internalPort,
 		NameResolutionDBPath: filepath.Join(absStateDir, "nameresolution.db"),
 	})
@@ -2336,7 +2336,7 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 			ProbeInterval:     probe,
 			DeadThreshold:     deadThreshold,
 			EventPublisher:    publisher,
-			PubSubName:        daprhost.PubSubComponentName,
+			PubSubName:        brand.DefaultSofa().PubSubName,
 			WorkerEventsTopic: brand.DefaultSofa().WorkerEventsTopic(),
 		})
 	})

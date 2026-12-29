@@ -46,7 +46,7 @@ func TestDefaultSofaReturnsIndependentValue(t *testing.T) {
 func TestWithDefaultsFillsEveryZeroField(t *testing.T) {
 	t.Parallel()
 
-	assertNibDefaults(t, brand.Config{}.WithDefaults(), brand.DefaultSofa(), brand.DefaultNib())
+	assertNibDefaults(t, brand.Config{}.WithDefaults(), brand.DefaultNib())
 }
 
 func TestWithDefaultsFillsWhitespaceOnlyFields(t *testing.T) {
@@ -61,7 +61,7 @@ func TestWithDefaultsFillsWhitespaceOnlyFields(t *testing.T) {
 		ToolPrefix:       "",
 		ContainerRootDir: "\t ",
 	}
-	assertNibDefaults(t, in.WithDefaults(), brand.DefaultSofa(), brand.DefaultNib())
+	assertNibDefaults(t, in.WithDefaults(), brand.DefaultNib())
 }
 
 func TestWithDefaultsPreservesOverrides(t *testing.T) {
@@ -75,18 +75,13 @@ func TestWithDefaultsPreservesOverrides(t *testing.T) {
 	if got.AppName != in.AppName || got.ToolPrefix != in.ToolPrefix {
 		t.Fatalf("overrides dropped: %#v", got)
 	}
-	old, want := brand.DefaultSofa(), brand.DefaultNib()
-	old.AppName, old.ToolPrefix = in.AppName, in.ToolPrefix
+	want := brand.DefaultNib()
 	want.AppName, want.ToolPrefix = in.AppName, in.ToolPrefix
-	assertNibDefaults(t, got, old, want)
+	assertNibDefaults(t, got, want)
 }
 
-func assertNibDefaults(t *testing.T, got, old, want brand.Config) {
+func assertNibDefaults(t *testing.T, got, want brand.Config) {
 	t.Helper()
-	if got == old {
-		// PENDING_IMPL: remove this branch once blank fields default to Nib.
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, want, got)
 }
 
@@ -103,6 +98,7 @@ func TestBrandDefaults281b(t *testing.T) {
 		AppName: "nib", PubSubName: "nib-pubsub", EventTopicPrefix: "nib",
 		EnvVarPrefix: "NIB_VAR_", PlanExtension: ".nibplan", ToolPrefix: "nib_", ContainerRootDir: "/.nib",
 	}, got)
+	require.Equal(t, got, (brand.Config{}).WithDefaults())
 	require.Equal(t, "nib.worker.events", got.WorkerEventsTopic())
 }
 
@@ -112,19 +108,14 @@ func TestBrandWorkerEventsTopic281b(t *testing.T) {
 		name                  string
 		cfg                   brand.Config
 		defaultedPrefix, want string
-		pending               bool
 	}{
-		{"sofa", brand.DefaultSofa(), "sofa", "sofa.worker.events", false},
-		{"zero", brand.Config{}, "nib", "nib.worker.events", true},
-		{"blank", brand.Config{EventTopicPrefix: " \t\n"}, "nib", "nib.worker.events", true},
-		{"custom_trimmed", brand.Config{AppName: "other", EventTopicPrefix: " \tResearch.V2\u00a0"}, " \tResearch.V2\u00a0", "Research.V2.worker.events", false},
+		{"sofa", brand.DefaultSofa(), "sofa", "sofa.worker.events"},
+		{"zero", brand.Config{}, "nib", "nib.worker.events"},
+		{"blank", brand.Config{EventTopicPrefix: " \t\n"}, "nib", "nib.worker.events"},
+		{"custom_trimmed", brand.Config{AppName: "other", EventTopicPrefix: " \tResearch.V2\u00a0"}, " \tResearch.V2\u00a0", "Research.V2.worker.events"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prefix, topic := tc.cfg.WithDefaults().EventTopicPrefix, tc.cfg.WorkerEventsTopic()
-			if tc.pending && prefix == "sofa" && topic == "sofa.worker.events" {
-				// PENDING_IMPL: remove this branch once blank prefixes default to Nib.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, tc.defaultedPrefix, prefix)
 			require.Equal(t, tc.want, topic)
 		})

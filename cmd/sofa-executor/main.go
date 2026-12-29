@@ -29,6 +29,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/grpcutf8"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -432,6 +433,7 @@ func newRuntimeExecutorHandlers() (map[string]executionHandler, map[string]sofae
 			Executor: &runner.SidecarExecutor{
 				Installer:    harnessinstaller.NewInstaller(),
 				StartTimeout: 2 * time.Minute,
+				Brand:        brand.DefaultSofa(),
 			},
 		},
 	}

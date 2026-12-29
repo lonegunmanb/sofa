@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 // SofaSidecarOpener adapts *SidecarExecutor to the substrate SidecarOpener SPI. The daemon keeps
@@ -21,14 +23,14 @@ func (ClosedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSess
 
 // NewSofaSidecarOpener returns the sofa sidecar opener adapter.
 func NewSofaSidecarOpener() *SofaSidecarOpener {
-	return &SofaSidecarOpener{Executor: &SidecarExecutor{}}
+	return &SofaSidecarOpener{Executor: &SidecarExecutor{Brand: brand.DefaultSofa()}}
 }
 
 // Open forks the recorded live session into a read-only sidecar session.
 func (o *SofaSidecarOpener) Open(ctx context.Context, rec LiveSessionRecord) (SidecarSessionHandle, error) {
 	executor := o.Executor
 	if executor == nil {
-		executor = &SidecarExecutor{}
+		executor = &SidecarExecutor{Brand: brand.DefaultSofa()}
 	}
 	sess, err := executor.Open(ctx, rec)
 	if err != nil {

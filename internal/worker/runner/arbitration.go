@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -549,7 +550,7 @@ func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReview
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
-		ContainerRoot:        "/.sofa",
+		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:      true,
 		Entrypoint:           "/.sofa/harness/sofa-harness-" + expert.Harness.Name,
 		WorkingDir:           ".",

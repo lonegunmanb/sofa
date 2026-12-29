@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibsandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
@@ -198,7 +199,7 @@ func BuildManagedContainerSpec(s SofaNodeContainerSpec) sandboxruntime.ManagedCo
 		WorkingDir:           s.WorkingDir,
 		Entrypoint:           s.Entrypoint,
 		WritablePaths:        s.WritablePaths,
-		ContainerRoot:        SofaContainerRoot,
+		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
 		PluginSocketDir:      s.PluginSocketDir,
 		ExtraPluginPorts:     append([]int(nil), s.ExtraPluginPorts...),
 		PublishPluginPort:    s.PublishPluginPort,
@@ -249,7 +250,7 @@ func sofaSystemMounts(s SofaNodeContainerSpec) []sandboxruntime.BindMount {
 func sofaNodeContainerMountOptions(qcReprosDir string) nibsandboxspec.NodeContainerMountOptions {
 	opts := nibsandboxspec.NodeContainerMountOptions{
 		RoleNames:     []string{NodeWorkRole, NodeQCRole},
-		RoleMountRoot: SofaContainerRoot,
+		RoleMountRoot: brand.DefaultSofa().ContainerRootDir,
 	}
 	if strings.TrimSpace(qcReprosDir) != "" {
 		opts.ExtraMounts = []nibsandboxspec.MountDescriptor{{

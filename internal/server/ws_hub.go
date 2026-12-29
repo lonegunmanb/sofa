@@ -18,7 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/brand"
-	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
@@ -717,7 +716,7 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 	for _, sub := range subs {
 		handler := sub.handle
 		if err := svc.AddTopicEventHandler(&common.Subscription{
-			PubsubName: daprhost.PubSubComponentName,
+			PubsubName: brand.DefaultSofa().PubSubName,
 			Topic:      sub.topic,
 			Route:      sub.route,
 		}, func(ctx context.Context, e *common.TopicEvent) (bool, error) {

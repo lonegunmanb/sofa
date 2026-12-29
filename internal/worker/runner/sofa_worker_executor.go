@@ -32,6 +32,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -2856,6 +2857,7 @@ func (e *SofaWorkerExecutor) resolveTaskSidecarOpener(proxy *llmProxyInfo, rpcEn
 		ContainerLauncher: container,
 		HostLauncher:      host,
 		Installer:         installer,
+		Brand:             brand.DefaultSofa(),
 	}}
 }
 

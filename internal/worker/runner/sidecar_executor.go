@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/sandbox"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -46,6 +47,8 @@ type SidecarExecutor struct {
 	Installer *harnessinstaller.Installer
 	// StartTimeout bounds the plugin handshake.
 	StartTimeout time.Duration
+	// Brand overrides the sofa product prefixes. Zero keeps sofa defaults.
+	Brand brand.Config
 
 	// HostOS selects the plugin transport of the host subprocess. Empty uses the current host OS.
 	HostOS string
@@ -176,7 +179,7 @@ func (e *SidecarExecutor) Open(ctx context.Context, rec LiveSessionRecord) (*Sid
 			ErrSidecarUnsupported, rec.HarnessName)
 	}
 
-	forkCfg := sidecarForkSessionConfig(rec, hostMode)
+	forkCfg := sidecarForkSessionConfig(rec, hostMode, e.containerRoot())
 	forked, err := opener.Open(ctx, forkCfg)
 	if err != nil {
 		_ = handle.Close()
@@ -269,7 +272,7 @@ func (e *SidecarExecutor) launchRequest(rec LiveSessionRecord, hostMode bool) Se
 	req.MountLayout = sandboxruntime.SessionMountLayout{
 		Sandbox:           sandbox,
 		HostOS:            e.hostOS(rec),
-		ContainerRoot:     "/.sofa",
+		ContainerRoot:     e.containerRoot(),
 		WorkingDir:        sandboxruntime.DefaultContainerWorkingDir,
 		HostWorkspaceDir:  rec.HostWorkspaceDir,
 		ReadOnlyWorkspace: true,
@@ -311,10 +314,19 @@ func (e *SidecarExecutor) hostOS(rec LiveSessionRecord) string {
 	return goruntime.GOOS
 }
 
+func (e *SidecarExecutor) containerRoot() string {
+	if e != nil {
+		if root := strings.TrimSpace(e.Brand.ContainerRootDir); root != "" {
+			return root
+		}
+	}
+	return brand.DefaultSofa().ContainerRootDir
+}
+
 // sidecarForkSessionConfig assembles the session config of the forked read-only sidecar. It shares
 // only credentials and harness options with the source session: tools, MCP servers, host tools and
 // skill activation are cleared, and the fork is pinned to its own session store.
-func sidecarForkSessionConfig(rec LiveSessionRecord, hostMode bool) harnessruntime.SessionConfig {
+func sidecarForkSessionConfig(rec LiveSessionRecord, hostMode bool, containerRoot string) harnessruntime.SessionConfig {
 	cfg := harnessruntime.SessionConfig{
 		ForkFromSessionID:  rec.SessionID,
 		Model:              rec.Model,
@@ -344,7 +356,10 @@ func sidecarForkSessionConfig(rec LiveSessionRecord, hostMode bool) harnessrunti
 	// The container sidecar mounts every source directory read-only and owns a single writable
 	// session store, so it needs no host tool hook.
 	cfg.WorkingDirectory = sandboxruntime.DefaultContainerWorkingDir
-	cfg.SessionStoreDirectory = "/.sofa/session-store"
+	if strings.TrimSpace(containerRoot) == "" {
+		containerRoot = brand.DefaultSofa().ContainerRootDir
+	}
+	cfg.SessionStoreDirectory = containerRoot + "/session-store"
 	cfg.PreToolUseHook = nil
 	return cfg
 }

@@ -24,7 +24,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 )
 
@@ -708,7 +708,7 @@ func (s *Server) initInternalService() error {
 	}
 	if s.cfg.WorkerShutdownHandler != nil {
 		if err := svc.AddTopicEventHandler(&common.Subscription{
-			PubsubName: daprhost.PubSubComponentName,
+			PubsubName: brand.DefaultSofa().PubSubName,
 			Topic:      registry.TopicWorkerShutdown,
 			Route:      "/pubsub/nib-worker-shutdown",
 		}, func(ctx context.Context, e *common.TopicEvent) (bool, error) {

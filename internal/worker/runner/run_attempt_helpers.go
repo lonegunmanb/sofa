@@ -15,6 +15,7 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -91,7 +92,7 @@ func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:           s.cfg.workSandbox,
 		HostOS:            s.cfg.hostOS,
-		ContainerRoot:     "/.sofa",
+		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + s.cfg.workHarness.Name,
 		WorkingDir:        ".",
@@ -445,7 +446,7 @@ func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harne
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
-		ContainerRoot:        "/.sofa",
+		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:      true,
 		Entrypoint:           "/.sofa/harness/sofa-harness-" + harness.Name,
 		WorkingDir:           ".",
@@ -606,7 +607,7 @@ func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMount
 	return sandboxruntime.SessionMountLayout{
 		Sandbox:           p.Sandbox,
 		HostOS:            p.HostOS,
-		ContainerRoot:     "/.sofa",
+		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
 		ForAgentSession:   true,
 		Entrypoint:        "/.sofa/harness/sofa-harness-" + p.Harness.Name,
 		WorkingDir:        ".",

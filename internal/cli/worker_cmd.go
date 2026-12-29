@@ -19,6 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -165,7 +166,7 @@ func startStandaloneWorker(
 		}
 	}
 	if appID == "" {
-		appID = "sofa-worker-" + processID
+		appID = brand.DefaultSofa().AppName + "-worker-" + processID
 	}
 
 	runtimeOpts := workerRuntimeOptions{
@@ -188,7 +189,7 @@ func startStandaloneWorker(
 		BlobStore:              blobStore,
 		TaskBlobStore:          newEnvTaskBlobStoreResolverWithProvider(os.LookupEnv, cpClientProvider),
 		SandboxEngine:          eng,
-		SidecarEventSink:       runner.NewDaprSidecarEventSink(cpClientProvider),
+		SidecarEventSink:       runner.NewDaprSidecarEventSink(cpClientProvider, brand.DefaultSofa()),
 		TempDir:                startup.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
 		Registry:               nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
@@ -632,7 +633,7 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	}
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
-		appID = "sofa-worker-" + processID
+		appID = brand.DefaultSofa().AppName + "-worker-" + processID
 	}
 	taskBlobStore := opts.TaskBlobStore
 	if taskBlobStore == nil {
@@ -720,6 +721,7 @@ func newSofaSidecarOpener(sessionLauncher runner.SessionLauncher) *runner.SofaSi
 	executor := &runner.SidecarExecutor{
 		Installer:    harnessinstaller.NewInstaller(),
 		StartTimeout: 2 * time.Minute,
+		Brand:        brand.DefaultSofa(),
 	}
 	if sessionLauncher != nil {
 		executor.ContainerLauncher = sessionLauncher
