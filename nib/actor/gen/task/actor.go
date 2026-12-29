@@ -411,6 +411,8 @@ type taskStatusChangedPayload struct {
 	Generation        uint64           `json:"generation"`
 	Attempt           uint64           `json:"attempt"`
 	Owner             model.OwnerRef   `json:"owner"`
+	RunID             string           `json:"run_id,omitempty"`
+	Service           string           `json:"service,omitempty"`
 	PrevStatus        model.TaskStatus `json:"prev_status"`
 	Status            model.TaskStatus `json:"status"`
 	TerminationReason string           `json:"termination_reason,omitempty"`
@@ -423,6 +425,8 @@ type taskDecisionRequestedPayload struct {
 	Generation  uint64         `json:"generation"`
 	Attempt     uint64         `json:"attempt"`
 	Owner       model.OwnerRef `json:"owner"`
+	RunID       string         `json:"run_id,omitempty"`
+	Service     string         `json:"service,omitempty"`
 	DecisionID  string         `json:"decision_id,omitempty"`
 	RequestedAt time.Time      `json:"requested_at"`
 }
@@ -431,6 +435,8 @@ type taskTerminalPayload struct {
 	TaskID     string                     `json:"task_id"`
 	Generation uint64                     `json:"generation"`
 	Owner      model.OwnerRef             `json:"owner"`
+	RunID      string                     `json:"run_id,omitempty"`
+	Service    string                     `json:"service,omitempty"`
 	Terminal   *tasktypes.TerminalReceipt `json:"terminal"`
 }
 
@@ -441,9 +447,13 @@ func (d *taskDeps) statusChangedEvent(dom *TaskDomain) (tasktypes.PendingEvent, 
 	}
 	prevStatus := dom.LastJournalStatus
 	dom.NextEventSeq++
+	runID, service := "", ""
+	if rec.Spec.Run != nil {
+		runID, service = rec.Spec.Run.RunID, rec.Spec.Run.Service
+	}
 	payload, _ := json.Marshal(taskStatusChangedPayload{
 		TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
-		Owner: rec.Spec.Owner, PrevStatus: prevStatus, Status: rec.Status,
+		Owner: rec.Spec.Owner, RunID: runID, Service: service, PrevStatus: prevStatus, Status: rec.Status,
 		TerminationReason: terminalReason(dom.Terminal), LastAttemptReason: rec.LastAttemptReason,
 		UpdatedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
 	})
@@ -469,9 +479,13 @@ func (d *taskDeps) decisionRequestedEvent(dom *TaskDomain, prevStatus model.Task
 			return tasktypes.PendingEvent{}, false
 		}
 		dom.LastJournalDecisionID = rec.PendingDecisionID
+		runID, service := "", ""
+		if rec.Spec.Run != nil {
+			runID, service = rec.Spec.Run.RunID, rec.Spec.Run.Service
+		}
 		payload, _ := json.Marshal(taskDecisionRequestedPayload{
 			TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
-			Owner: rec.Spec.Owner, DecisionID: rec.PendingDecisionID,
+			Owner: rec.Spec.Owner, RunID: runID, Service: service, DecisionID: rec.PendingDecisionID,
 			RequestedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
 		})
 		return tasktypes.PendingEvent{
@@ -487,9 +501,13 @@ func (d *taskDeps) decisionRequestedEvent(dom *TaskDomain, prevStatus model.Task
 	if prevStatus == model.TaskStatusWaitingHuman {
 		return tasktypes.PendingEvent{}, false
 	}
+	runID, service := "", ""
+	if rec.Spec.Run != nil {
+		runID, service = rec.Spec.Run.RunID, rec.Spec.Run.Service
+	}
 	payload, _ := json.Marshal(taskDecisionRequestedPayload{
 		TaskID: rec.TaskID, Generation: rec.Generation, Attempt: rec.Attempt,
-		Owner: rec.Spec.Owner, RequestedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
+		Owner: rec.Spec.Owner, RunID: runID, Service: service, RequestedAt: nonZeroUTC(rec.UpdatedAt, d.clock),
 	})
 	return tasktypes.PendingEvent{
 		EventID:         fmt.Sprintf("%s/decision_requested/%d/a%d", rec.TaskID, rec.Generation, rec.Attempt),
@@ -535,9 +553,13 @@ func (d *taskDeps) terminalEvent(dom *TaskDomain) (tasktypes.PendingEvent, bool)
 		return tasktypes.PendingEvent{}, false
 	}
 	dom.LastJournalTerminalKey = termKey
+	runID, service := "", ""
+	if dom.Task.Spec.Run != nil {
+		runID, service = dom.Task.Spec.Run.RunID, dom.Task.Spec.Run.Service
+	}
 	payload, _ := json.Marshal(taskTerminalPayload{
 		TaskID: dom.Terminal.TaskID, Generation: dom.Terminal.Generation,
-		Owner: dom.Task.Spec.Owner, Terminal: dom.Terminal,
+		Owner: dom.Task.Spec.Owner, RunID: runID, Service: service, Terminal: dom.Terminal,
 	})
 	return tasktypes.PendingEvent{
 		EventID:         fmt.Sprintf("%s/terminal/%d/%s", dom.Terminal.TaskID, dom.Terminal.Generation, dom.Terminal.Status),

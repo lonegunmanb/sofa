@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,16 +62,58 @@ func stage15RouterTask(t *testing.T, r *stage15Rig, taskID string, gen uint64) *
 
 func stage15WaitTask(t *testing.T, r *stage15Rig, taskID string, gen uint64, status model.TaskStatus) *task.GetTaskResp {
 	t.Helper()
-	var got *task.GetTaskResp
-	require.Eventually(t, func() bool {
-		resp, err := r.router.GetTask(context.Background(), &task.GetTaskReq{TaskID: taskID, Generation: gen})
-		if err != nil || resp == nil || !resp.Found || resp.Status != status {
-			return false
-		}
-		got = resp
-		return true
-	}, 10*time.Second, 10*time.Millisecond, "task %s did not reach %s", taskID, status)
+	got, ok := stage15PollTask(r, taskID, gen, status, 10*time.Second, 10*time.Millisecond)
+	require.True(t, ok, "task %s did not reach %s", taskID, status)
 	return got
+}
+
+func stage15PollTask(r *stage15Rig, taskID string, gen uint64, status model.TaskStatus, timeout, interval time.Duration) (*task.GetTaskResp, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		resp, err := r.router.GetTask(context.Background(), &task.GetTaskReq{TaskID: taskID, Generation: gen})
+		if err == nil && resp != nil && resp.Found && resp.Status == status {
+			return resp, true
+		}
+		if time.Now().After(deadline) {
+			return nil, false
+		}
+		time.Sleep(interval)
+	}
+}
+
+func TestStage15WaitTaskIsObservational(t *testing.T) {
+	r := newStage15Rig(t, stage15RigConfig{maxConcurrency: 1})
+	ctx := context.Background()
+	suspect, err := r.regAdapter.ReportSuspect(ctx, &registry.ReportSuspectReq{
+		ProcessID: r.w.ProcessID(), Reason: "fixture suspect",
+	})
+	require.NoError(t, err)
+	require.Equal(t, registry.StatusSuspect, suspect.Status)
+	owner := stage15Owner("run-wait-suspect", "node-a")
+	taskID := model.TaskID(owner, 1)
+	r.submitTaskHTTP(owner, taskID, 1)
+	before := stage15ProcessRecord(t, r, r.w.ProcessID())
+	require.Equal(t, registry.StatusSuspect, before.Status)
+
+	got, ok := stage15PollTask(r, taskID, 1, model.TaskStatusRunning, 80*time.Millisecond, 10*time.Millisecond)
+	require.False(t, ok)
+	require.Nil(t, got)
+	after := stage15ProcessRecord(t, r, r.w.ProcessID())
+	require.Equal(t, registry.StatusSuspect, after.Status)
+	require.Equal(t, before.LastHeartbeatAt, after.LastHeartbeatAt)
+}
+
+func stage15ProcessRecord(t *testing.T, r *stage15Rig, processID string) registry.ProcessRecord {
+	t.Helper()
+	resp, err := r.listProcessesErr()
+	require.NoError(t, err)
+	for _, proc := range resp.Processes {
+		if proc.ProcessID == processID {
+			return proc
+		}
+	}
+	t.Fatalf("process %s not found", processID)
+	return registry.ProcessRecord{}
 }
 
 func stage15WaitStarted(t *testing.T, ch <-chan struct{}) {
@@ -641,7 +684,16 @@ func TestStage15E2E_CrossTenantOwnerCollisionAndForgedLeaseCannotHijack(t *testi
 }
 
 func TestStage15E2E_FourFormalFortressesPresentAndWithinStateBudgets(t *testing.T) {
-	raw, err := os.ReadFile("../../verification/tla/generated/proofs.lock.json")
+	lockPath := filepath.Join("..", "..", "verification", "tla", "generated", "proofs.lock.json")
+	_, statErr := os.Stat(lockPath)
+	lockExists := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		require.NoError(t, statErr)
+	}
+	if !lockExists && shouldSkipMissingProofLock(stage15ModulePath(t), false) {
+		t.Skip("monorepo-only: proofs.lock.json absent in standalone nib module")
+	}
+	raw, err := os.ReadFile(lockPath)
 	require.NoError(t, err)
 	var lock struct {
 		Models map[string]struct {
@@ -672,5 +724,47 @@ func TestStage15E2E_FourFormalFortressesPresentAndWithinStateBudgets(t *testing.
 			require.False(t, strings.Contains(p, "\\"), "%s backslash path: %s", name, p)
 			require.False(t, strings.HasPrefix(p, "/"), "%s absolute path: %s", name, p)
 		}
+	}
+}
+
+func stage15ModulePath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	require.NoError(t, err)
+	for {
+		raw, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if err == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) == 2 && fields[0] == "module" {
+					return fields[1]
+				}
+			}
+			t.Fatalf("go.mod at %s has no module directive", dir)
+		}
+		parent := filepath.Dir(dir)
+		require.NotEqual(t, parent, dir, "go.mod not found above %s", dir)
+		dir = parent
+	}
+}
+
+func shouldSkipMissingProofLock(modulePath string, lockExists bool) bool {
+	return modulePath == "github.com/lonegunmanb/nib" && !lockExists
+}
+
+func TestStage15ProofLockPortabilityPredicate(t *testing.T) {
+	for _, tc := range []struct {
+		name, modulePath string
+		lockExists       bool
+		wantSkip         bool
+	}{
+		{"standalone nib missing lock", "github.com/lonegunmanb/nib", false, true},
+		{"standalone nib present lock", "github.com/lonegunmanb/nib", true, false},
+		{"monorepo missing lock", "github.com/lonegunmanb/sofa", false, false},
+		{"monorepo present lock", "github.com/lonegunmanb/sofa", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantSkip, shouldSkipMissingProofLock(tc.modulePath, tc.lockExists))
+		})
 	}
 }

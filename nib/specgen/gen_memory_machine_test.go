@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/specgen"
+	"golang.org/x/mod/modfile"
 )
 
 func checkFixture(t *testing.T, dir string) *specgen.ActorSpecIR {
@@ -422,7 +423,15 @@ func fixtureRepoRoot(t *testing.T) string {
 	if !ok {
 		t.Fatal("resolve test source path")
 	}
-	return filepath.Dir(filepath.Dir(filepath.Dir(file)))
+	for dir := filepath.Dir(file); ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatalf("go.mod not found above %s", file)
+		}
+	}
 }
 
 func writeStandaloneFixtureModule(t *testing.T, dir string) {
@@ -432,13 +441,10 @@ func writeStandaloneFixtureModule(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatalf("read repository go.mod: %v", err)
 	}
-	goMod := strings.Replace(string(rootGoMod), "module github.com/lonegunmanb/sofa", "module memoryvalid", 1)
-	goMod = strings.Replace(goMod,
-		"replace github.com/lonegunmanb/nib/sdk/go => ./nib/sdk/go",
-		"replace github.com/lonegunmanb/nib/sdk/go => "+filepath.Join(root, "nib", "sdk", "go"),
-		1,
-	)
-	goMod += "\nrequire github.com/lonegunmanb/sofa v0.0.0\n\nreplace github.com/lonegunmanb/sofa => " + root + "\n"
+	goMod, ok := standaloneFixtureGoMod(string(rootGoMod), root)
+	if !ok {
+		t.Fatal("repository go.mod has no module directive")
+	}
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
@@ -449,6 +455,48 @@ func writeStandaloneFixtureModule(t *testing.T, dir string) {
 	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSum, 0o600); err != nil {
 		t.Fatalf("write go.sum: %v", err)
 	}
+}
+
+func standaloneFixtureGoMod(rootGoMod, root string) (string, bool) {
+	modPath, ok := goModModulePath(rootGoMod)
+	if !ok {
+		return "", false
+	}
+	goMod := strings.Replace(rootGoMod, "module "+modPath, "module memoryvalid", 1)
+	sdkRel := "nib/sdk/go"
+	if _, err := os.Stat(filepath.Join(root, sdkRel)); err != nil {
+		sdkRel = "sdk/go"
+	}
+	sdkAbs := goModPathLiteral(filepath.Join(root, sdkRel))
+	rootAbs := goModPathLiteral(root)
+	lines := strings.Split(goMod, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "replace github.com/lonegunmanb/nib/sdk/go") {
+			lines[i] = "replace github.com/lonegunmanb/nib/sdk/go => " + sdkAbs
+		}
+	}
+	goMod = strings.Join(lines, "\n")
+	goMod += "\nrequire " + modPath + " v0.0.0\n\nreplace " + modPath + " => " + rootAbs + "\n"
+	return goMod, true
+}
+
+func goModPathLiteral(path string) string {
+	path = filepath.ToSlash(path)
+	if !strings.ContainsAny(path, " \t\"'`#") {
+		return path
+	}
+	path = strings.ReplaceAll(path, `"`, `\"`)
+	return `"` + path + `"`
+}
+
+func goModModulePath(raw string) (string, bool) {
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "module" {
+			return fields[1], true
+		}
+	}
+	return "", false
 }
 
 func writeMemoryFixturePackage(t *testing.T, specBody, harness string) (string, map[string][]byte) {
@@ -513,6 +561,52 @@ func TestGenerateGo_MemorySingleFlightWakeBehavior(t *testing.T) {
 	}
 	dir, _ := writeMemoryFixturePackage(t, string(base), memoryBehaviorHarness)
 	runGeneratedGoTest(t, dir)
+}
+
+func TestStandaloneFixtureGoModQuotesPathsWithSpaces(t *testing.T) {
+	for _, modPath := range []string{"github.com/lonegunmanb/nib", "github.com/lonegunmanb/sofa"} {
+		for _, sdkLayout := range []string{"sdk/go", "nib/sdk/go"} {
+			t.Run(modPath+"/"+sdkLayout, func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "my checkout")
+				if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(sdkLayout)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				rootGoMod := "module " + modPath + "\n\ngo 1.24\n\nrequire github.com/lonegunmanb/nib/sdk/go v0.0.0\n\nreplace github.com/lonegunmanb/nib/sdk/go => ./" + sdkLayout + "\n"
+				got, ok := standaloneFixtureGoMod(rootGoMod, root)
+				if !ok {
+					t.Fatal("standaloneFixtureGoMod returned ok=false")
+				}
+				parsed, err := modfile.Parse("go.mod", []byte(got), nil)
+				if err != nil {
+					t.Fatalf("parse generated go.mod: %v\n%s", err, got)
+				}
+				if parsed.Module == nil || parsed.Module.Mod.Path != "memoryvalid" {
+					t.Fatalf("module = %+v, want memoryvalid", parsed.Module)
+				}
+				wantSDK := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(sdkLayout)))
+				wantRoot := filepath.ToSlash(root)
+				assertLocalReplace(t, parsed, "github.com/lonegunmanb/nib/sdk/go", wantSDK)
+				assertLocalReplace(t, parsed, modPath, wantRoot)
+			})
+		}
+	}
+}
+
+func assertLocalReplace(t *testing.T, parsed *modfile.File, oldPath, wantPath string) {
+	t.Helper()
+	for _, rep := range parsed.Replace {
+		if rep.Old.Path != oldPath {
+			continue
+		}
+		if rep.New.Version != "" {
+			t.Fatalf("replace %s has version %q, want local path %q", oldPath, rep.New.Version, wantPath)
+		}
+		if got := filepath.ToSlash(rep.New.Path); got != wantPath {
+			t.Fatalf("replace %s => %q, want %q", oldPath, got, wantPath)
+		}
+		return
+	}
+	t.Fatalf("missing replace for %s in:\n%v", oldPath, parsed.Syntax)
 }
 
 // TestGenerateGo_MemoryWakeAliasAndInvalidTarget proves On-prefix wake aliases
