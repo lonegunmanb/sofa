@@ -182,6 +182,8 @@ type Options struct {
 	EventTypeAllowlist []string
 	SecretResolver     secrets.SecretResolver
 	HostHelpers        map[string]HostHelperRegistration
+	// HostHelperResolver optionally replaces the static HostHelpers lookup.
+	HostHelperResolver HostHelperResolver
 	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
 	TaskEventSink      TaskEventSink

@@ -28,6 +28,19 @@ type HostHelperRegistration struct {
 	Helper HostHelper
 }
 
+// HostHelperResolver resolves a helper registration for an assigned task.
+type HostHelperResolver interface {
+	Resolve(context.Context, executor.AssignedTask, string) (HostHelperRegistration, bool, error)
+}
+
+// StaticHostHelperResolver represents the legacy map of helper registrations.
+type StaticHostHelperResolver map[string]HostHelperRegistration
+
+// Resolve looks up a helper by name.
+func (StaticHostHelperResolver) Resolve(context.Context, executor.AssignedTask, string) (HostHelperRegistration, bool, error) {
+	return HostHelperRegistration{}, false, errExternalHostHelperPending
+}
+
 type hostHelperState struct {
 	mu       sync.Mutex
 	cached   map[string]executor.HostHelperResult
