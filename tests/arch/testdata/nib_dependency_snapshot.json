@@ -287,6 +287,12 @@
     "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/plugin/installer": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/harness/installer",
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/protocol": {
       "imports": []
     },

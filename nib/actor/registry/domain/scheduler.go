@@ -195,7 +195,7 @@ func rejectIneligibleCandidate(outcome *placementOutcome, proc regtypes.ProcessR
 	case req.RequireHostSandbox && !proc.AllowHostSandbox:
 		outcome.rejections.HostDisabled++
 		return true
-	case !supportsExecutor(proc, req.Executor):
+	case !supportsExecutor(proc, req.Executor, req.ExecutorSource):
 		// The executor capability is a hard filter that runs before any resource
 		// accounting: a worker that cannot run the named executor must never look
 		// like a capacity shortage.
@@ -331,7 +331,7 @@ func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim
 	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
 		return false
 	}
-	if !supportsExecutor(proc, claim.Executor) {
+	if !supportsExecutor(proc, claim.Executor, claim.ExecutorSource) {
 		return false
 	}
 	// A reservation only makes sense on a worker the queued claim could actually
@@ -436,6 +436,7 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
 	claim.RequireHostSandbox = req.RequireHostSandbox
 	claim.Executor = strings.TrimSpace(req.Executor)
+	claim.ExecutorSource = strings.TrimSpace(req.ExecutorSource)
 	claim.Tolerations = cloneStrings(req.Tolerations)
 	claim.TaskKind = normalizeTaskKind(req.TaskKind)
 	claim.LastAttemptAt = now
@@ -948,7 +949,7 @@ func removePendingClaim(state *State, leaseKey string) {
 // failure: only an explicit Release(ClaimKey), supersession by a newer
 // generation, or a successful grant removes it. The 30s retry cadence still
 // renews the reservation, but a slow caller no longer forfeits its FIFO position.
-func prunePendingClaims(state *State, pol Policy, now time.Time) {
+func prunePendingClaims(state *State, pol Policy, now time.Time) bool {
 	if len(state.PendingQueue) > 0 && len(state.Leases) > 0 {
 		removedDrain := false
 		kept := state.PendingQueue[:0]
@@ -968,28 +969,32 @@ func prunePendingClaims(state *State, pol Policy, now time.Time) {
 			ensureDrainReservation(state, drainEligibleClaim(state, pol.SchedulerAlg), now, pol.SchedulerAlg)
 		}
 	}
-	reconcileDrain(state, now, pol.SchedulerAlg)
+	return reconcileDrain(state, now, pol.SchedulerAlg)
 }
 
-// reconcileDrain keeps a reservation valid or retargets it atomically.
-func reconcileDrain(state *State, now time.Time, alg wontonsched.ScoringStrategy) {
+// reconcileDrain keeps a reservation valid or clears it when its target no
+// longer hosts the head claim. A lost target is cleared in this turn so the
+// control projection can commit the drain-cleared outcome with the waiter
+// intact, and the eligible alternate is reserved on the next retry. It reports
+// whether a reservation was cleared for an ineligible target.
+func reconcileDrain(state *State, now time.Time, _ wontonsched.ScoringStrategy) bool {
 	reservation := state.ActiveDrain
 	if reservation == nil {
-		return
-	}
-	if now.Sub(reservation.ReservedAt) >= regtypes.DefaultDrainReservationTTL {
-		state.ActiveDrain = nil
-		return
+		return false
 	}
 	claim := pendingClaimByKey(state, reservation.LeaseKey)
 	if claim == nil {
 		state.ActiveDrain = nil
-		return
+		return false
 	}
 	if proc, ok := state.Processes[reservation.TargetProcessID]; ok && hostsClaimOnEmpty(proc, claim) {
-		return
+		if now.Sub(reservation.ReservedAt) >= regtypes.DefaultDrainReservationTTL {
+			state.ActiveDrain = nil
+		}
+		return false
 	}
-	ensureDrainReservation(state, claim, now, alg)
+	state.ActiveDrain = nil
+	return true
 }
 
 // claimAttemptIsRecent reports whether the claim itself has issued a retry or
@@ -1029,6 +1034,15 @@ func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time
 	if current != nil && current.LeaseKey == claim.LeaseKey {
 		if proc, exists := state.Processes[current.TargetProcessID]; exists && hostsClaimOnEmpty(proc, claim) {
 			target, ok = proc, true
+		} else {
+			// The reserved target lost eligibility. Clear the reservation for
+			// this turn instead of switching targets in place: the control
+			// projection only tracks the holder/owner/generation, so a
+			// same-holder target switch would advance the domain DrainEpoch
+			// without a matching control transition. The next retry reserves
+			// the eligible alternate.
+			state.ActiveDrain = nil
+			return
 		}
 	}
 	if !ok {

@@ -186,6 +186,7 @@ func (s State) Clone() State {
 		proc.Devices = devicehealth.Clone(proc.Devices)
 		proc.Taints = cloneStrings(proc.Taints)
 		proc.SupportedExecutors = cloneStrings(proc.SupportedExecutors)
+		proc.AllowedExecutorSources = cloneStrings(proc.AllowedExecutorSources)
 		if proc.DeadAt != nil {
 			deadAt := *proc.DeadAt
 			proc.DeadAt = &deadAt

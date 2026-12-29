@@ -649,9 +649,16 @@ func isVerifiedCacheHitAny(cacheDir string, exeNames []string, targetOS, expecte
 	return filepath.Join(resolved, hitName), true
 }
 
-func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTotal int64, maxEntries int) error {
+// ExtractZipToDir extracts a ZIP archive into stagingDir with bounded per-file,
+// total-byte, and entry-count limits. Every entry is validated through
+// ValidateArchiveEntryPath and written through an os.Root so path traversal,
+// symlinks, and non-regular files are rejected.
+func ExtractZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTotal int64, maxEntries int) error {
 	if len(zr.File) > maxEntries {
 		return fmt.Errorf("archive entry count %d exceeds maximum %d", len(zr.File), maxEntries)
+	}
+	if maxSingle < 0 || maxTotal < 0 {
+		return fmt.Errorf("invalid archive extraction limits: single=%d total=%d", maxSingle, maxTotal)
 	}
 
 	root, err := os.OpenRoot(stagingDir)
@@ -664,7 +671,7 @@ func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTota
 	var totalBytes int64
 
 	for _, f := range zr.File {
-		relName, isDir, err := validateZipEntry(f)
+		relName, isDir, err := ValidateArchiveEntryPath(f.Name, f.Mode())
 		if err != nil {
 			return err
 		}
@@ -680,19 +687,14 @@ func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTota
 			}
 			continue
 		}
-
-		if parent := path.Dir(relName); parent != "." && parent != "" {
-			if err := root.MkdirAll(parent, 0o755); err != nil {
-				return fmt.Errorf("create extracted parent %q: %w", parent, err)
-			}
+		if totalBytes > maxTotal {
+			return fmt.Errorf("archive total uncompressed size exceeds maximum %d bytes", maxTotal)
 		}
-
-		perm := os.FileMode(0o644)
-		if f.Mode().Perm()&0o111 != 0 {
-			perm = 0o755
+		remaining := maxTotal - totalBytes
+		if err := validateZipEntrySize(f, maxSingle, remaining, maxTotal); err != nil {
+			return err
 		}
-
-		written, err := extractZipEntryFile(root, f, relName, perm, maxSingle)
+		written, err := extractZipRegularFile(root, f, relName, maxSingle, remaining)
 		if err != nil {
 			return err
 		}
@@ -704,32 +706,95 @@ func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTota
 	return nil
 }
 
-func extractZipEntryFile(root *os.Root, f *zip.File, destRel string, perm os.FileMode, maxSingle int64) (int64, error) {
+func validateZipEntrySize(f *zip.File, maxSingle, remaining, maxTotal int64) error {
+	if f.UncompressedSize64 > uint64(maxSingle) { //nolint:gosec // G115: maxSingle is validated non-negative before this comparison
+		return fmt.Errorf("archive entry %q exceeds maximum single file size %d bytes", f.Name, maxSingle)
+	}
+	if f.UncompressedSize64 > uint64(remaining) { //nolint:gosec // G115: remaining is derived from non-negative maxTotal and totalBytes
+		return fmt.Errorf("archive total uncompressed size exceeds maximum %d bytes", maxTotal)
+	}
+	return nil
+}
+
+func extractZipRegularFile(root *os.Root, f *zip.File, relName string, maxSingle, remaining int64) (int64, error) {
+	if parent := path.Dir(relName); parent != "." && parent != "" {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return 0, fmt.Errorf("create extracted parent %q: %w", parent, err)
+		}
+	}
+	perm := os.FileMode(0o644)
+	if f.Mode().Perm()&0o111 != 0 {
+		perm = 0o755
+	}
+	return extractZipEntryFile(root, f, relName, perm, maxSingle, remaining)
+}
+
+func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTotal int64, maxEntries int) error {
+	return ExtractZipToDir(stagingDir, zr, maxSingle, maxTotal, maxEntries)
+}
+
+func extractZipEntryFile(root *os.Root, f *zip.File, destRel string, perm os.FileMode, maxSingle, maxRemaining int64) (int64, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return 0, fmt.Errorf("open archive entry %q: %w", f.Name, err)
 	}
 	defer func() { _ = rc.Close() }()
+	return ExtractArchiveEntryFileBounded(root, rc, f.Name, destRel, perm, maxSingle, maxRemaining)
+}
 
+// ExtractArchiveEntryFile writes at most maxSingle bytes from r into root at
+// destRel with perm, returning the number of bytes written. Partial output is
+// removed on any write or size-limit failure.
+func ExtractArchiveEntryFile(root *os.Root, r io.Reader, entryName, destRel string, perm os.FileMode, maxSingle int64) (int64, error) {
+	return ExtractArchiveEntryFileBounded(root, r, entryName, destRel, perm, maxSingle, maxSingle)
+}
+
+// ExtractArchiveEntryFileBounded writes at most min(maxSingle, maxRemaining)
+// bytes from r into root at destRel with perm, returning the number of bytes
+// written. Partial output is removed on any write or size-limit failure.
+func ExtractArchiveEntryFileBounded(root *os.Root, r io.Reader, entryName, destRel string, perm os.FileMode, maxSingle, maxRemaining int64) (int64, error) {
+	if maxSingle < 0 || maxRemaining < 0 {
+		return 0, fmt.Errorf("invalid extraction limits for %q: single=%d remaining=%d", entryName, maxSingle, maxRemaining)
+	}
+	limit := maxSingle
+	if maxRemaining < limit {
+		limit = maxRemaining
+	}
 	out, err := root.OpenFile(destRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
 		return 0, fmt.Errorf("create extracted file %q: %w", destRel, err)
 	}
-	written, copyErr := io.Copy(out, io.LimitReader(rc, maxSingle+1))
+	written, copyErr := io.Copy(out, io.LimitReader(r, limit))
+	var probe [1]byte
+	extra, probeErr := 0, error(nil)
+	if copyErr == nil {
+		extra, probeErr = io.ReadFull(r, probe[:])
+	}
 	closeErr := out.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = root.Remove(destRel)
 		return 0, fmt.Errorf("write extracted file %q: %w", destRel, err)
 	}
-	if written > maxSingle {
+	if probeErr != nil && !errors.Is(probeErr, io.EOF) {
 		_ = root.Remove(destRel)
-		return 0, fmt.Errorf("archive entry %q exceeds maximum single file size %d bytes", f.Name, maxSingle)
+		return 0, fmt.Errorf("read archive entry %q: %w", entryName, probeErr)
+	}
+	if extra > 0 {
+		_ = root.Remove(destRel)
+		if limit == maxSingle {
+			return 0, fmt.Errorf("archive entry %q exceeds maximum single file size %d bytes", entryName, maxSingle)
+		}
+		return 0, fmt.Errorf("archive entry %q exceeds remaining total extraction budget of %d bytes", entryName, maxRemaining)
 	}
 	_ = root.Chmod(destRel, perm)
 	return written, nil
 }
 
-func validateZipEntry(f *zip.File) (string, bool, error) {
-	rawName := f.Name
+// ValidateArchiveEntryPath validates an archive entry name and mode, returning
+// the cleaned relative path, whether the entry is a directory, and any error.
+// Absolute paths, drive prefixes, backslashes, dot or empty segments, symlinks,
+// and non-regular file types are rejected.
+func ValidateArchiveEntryPath(rawName string, mode os.FileMode) (string, bool, error) {
 	if rawName == "" {
 		return "", false, fmt.Errorf("archive entry name must not be empty")
 	}
@@ -743,7 +808,6 @@ func validateZipEntry(f *zip.File) (string, bool, error) {
 		return "", false, fmt.Errorf("archive entry %q must not contain a drive prefix", rawName)
 	}
 
-	mode := f.Mode()
 	if mode&os.ModeSymlink != 0 {
 		return "", false, fmt.Errorf("archive entry %q is a symlink, which is forbidden", rawName)
 	}
