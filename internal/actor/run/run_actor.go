@@ -2249,6 +2249,20 @@ func isTerminalRunStatus(s RunStatus) bool {
 	return s == RunStatusSucceeded || s == RunStatusFailed || s == RunStatusDeleted
 }
 
+func isRunDeletingOrDeleted(status RunStatus) bool {
+	return status == RunStatusDeleting || status == RunStatusDeleted
+}
+
+func (a *RunActor) existingRunStatus(ctx context.Context) (RunStatus, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return "", false
+	}
+	return st.Status, true
+}
+
 func pausedStartRunResp(runID, reason string) *StartRunResp {
 	msg := "system is globally paused; resume the system before starting new runs"
 	if trimmed := strings.TrimSpace(reason); trimmed != "" {
@@ -4341,6 +4355,10 @@ func (a *RunActor) prepareReconcilePass(ctx context.Context, st persistedRunStat
 func (a *RunActor) failReconcileArchive(ctx context.Context, archErr error) *ReconcileResp {
 	a.mu.Lock()
 	st, _, _ := a.loadStateLocked(ctx)
+	if isRunDeletingOrDeleted(st.Status) {
+		a.mu.Unlock()
+		return &ReconcileResp{RunID: st.RunID, Status: st.Status}
+	}
 	st.Status = RunStatusFailed
 	st.ErrorMessage = archErr.Error()
 	_ = a.saveStateLockedPtr(ctx, &st)
@@ -4510,6 +4528,10 @@ func (a *RunActor) failReconcileRun(ctx context.Context, st persistedRunState, r
 	a.mu.Lock()
 	failed := st
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		if isRunDeletingOrDeleted(cur.Status) {
+			a.mu.Unlock()
+			return &ReconcileResp{RunID: cur.RunID, Status: cur.Status}
+		}
 		cur.Status = RunStatusFailed
 		cur.ErrorMessage = runErr.Error()
 		_ = a.saveStateLockedPtr(ctx, &cur)
@@ -4583,6 +4605,9 @@ func (a *RunActor) dispatchReconcileSideEffects(ctx context.Context, st persiste
 
 // publishReconcileProjections streams status, projection and topology changes of the pass.
 func (a *RunActor) publishReconcileProjections(ctx context.Context, req *ReconcileReq, st persistedRunState, prevStatus RunStatus, plan reconcilePlanResult) {
+	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
+		return
+	}
 	if plan.statusChanged || st.Status != prevStatus {
 		if req != nil && req.Reason == "operator-recovery" {
 			snapshot := st
@@ -4822,6 +4847,9 @@ func invalidateNibTaskIdentityLocked(rec *nodeStateRecord, generation uint64) {
 // applyReconcileDispatches fans out the pass' dispatches and folds the results in plan order.
 func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, st *persistedRunState, plan reconcilePlanResult) (int, bool, error) {
 	dispatchedNow := 0
+	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
+		return dispatchedNow, false, nil
+	}
 	if err := a.applyNibTerminalChecks(ctx, plan.nibTerminalChecks); err != nil {
 		return dispatchedNow, false, err
 	}
@@ -4857,24 +4885,10 @@ func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRun
 			}
 			continue
 		}
-		var res dispatchFoldResult
-		var cur persistedRunState
-		a.mu.Lock()
-		loaded, ok, lErr := a.loadStateLocked(ctx)
-		if lErr == nil && ok {
-			cur = loaded
-			res = foldDispatchOutcomeLocked(&cur, act, outcomes[i])
-			if res.invalidated && cur.Status == RunStatusRunning && !cur.ManualPaused {
-				// A confirmed tombstone/404 abandoned the dispatch identity. Re-plan once so an
-				// explicit resume submits the fresh generation in this same reconcile turn.
-				a.reconcileWake = true
-			}
-			_ = a.saveStateLockedPtr(ctx, &cur)
-			if res.failedRun {
-				*st = cur
-			}
+		res, cur, ok := a.foldOneDispatchOutcome(ctx, st, act, outcomes[i])
+		if !ok {
+			continue
 		}
-		a.mu.Unlock()
 		if res.changed != nil {
 			// Publish immediately after the unlock and before the failure early return, so a
 			// terminal dispatch failure is still streamed to the dashboard.
@@ -4893,6 +4907,37 @@ func (a *RunActor) foldReconcileDispatches(ctx context.Context, st *persistedRun
 		}
 	}
 	return dispatchedNow, false, nil
+}
+
+// foldOneDispatchOutcome folds one dispatch result under the actor lock. It reports false when
+// the run no longer exists or has entered delete, so a late dispatch reply can never mutate a
+// DELETING or DELETED tombstone.
+func (a *RunActor) foldOneDispatchOutcome(
+	ctx context.Context,
+	st *persistedRunState,
+	act dispatchNodeAction,
+	outcome dispatchCallOutcome,
+) (dispatchFoldResult, persistedRunState, bool) {
+	var res dispatchFoldResult
+	var cur persistedRunState
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	loaded, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || isRunDeletingOrDeleted(loaded.Status) {
+		return res, cur, false
+	}
+	cur = loaded
+	res = foldDispatchOutcomeLocked(&cur, act, outcome)
+	if res.invalidated && cur.Status == RunStatusRunning && !cur.ManualPaused {
+		// A confirmed tombstone/404 abandoned the dispatch identity. Re-plan once so an
+		// explicit resume submits the fresh generation in this same reconcile turn.
+		a.reconcileWake = true
+	}
+	_ = a.saveStateLockedPtr(ctx, &cur)
+	if res.failedRun {
+		*st = cur
+	}
+	return res, cur, true
 }
 
 // adoptReconcileTerminalOutcome adopts a settled nib task discovered by a rejected resume
@@ -4950,6 +4995,9 @@ func (a *RunActor) adoptReconcileTerminalOutcome(
 // exactly one enqueue iteration before returning.
 func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, plan *reconcilePlanResult, stopAfterFirst bool) (int, bool, error) {
 	enqueuedNow := 0
+	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
+		return enqueuedNow, false, nil
+	}
 	for _, enq := range plan.enqueues {
 		lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, st.RunID)
 		if pauseErr != nil {
@@ -4974,6 +5022,10 @@ func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunS
 		a.mu.Lock()
 		cur, ok, lErr := a.loadStateLocked(ctx)
 		if lErr == nil && ok {
+			if isRunDeletingOrDeleted(cur.Status) {
+				a.mu.Unlock()
+				continue
+			}
 			_, mergeHostExists := cur.Nodes[enq.mergeCanonAddr]
 			var enqueuedOne int
 			changed, enqueuedOne, failed = a.foldMergeEnqueueLocked(&cur, enq, resp, eErr, latestTip, loaded, plan)
@@ -5077,6 +5129,7 @@ func (a *RunActor) applyMergeEnqueueTicketLocked(cur *persistedRunState, mRec *n
 	case protocol.MergeEvTicketReworkRequired:
 		action, exhausted := applyMergeReworkLocked(
 			cur,
+			loaded,
 			mRec,
 			enq.sourceCanon,
 			enq.sourceEpoch,
@@ -5155,7 +5208,8 @@ func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persist
 			continue
 		}
 		a.mu.Lock()
-		if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
+		if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok && !isRunDeletingOrDeleted(cur.Status) &&
+			applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
 			a.invalidateAdvancedNodeEffectsLocked(cur.Nodes[advance.sourceCanon])
 			_ = a.saveStateLockedPtr(ctx, &cur)
 			a.reconcileWake = true
@@ -5168,6 +5222,9 @@ func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persist
 
 // applyReconcileFallbackAdvances replays every armed fallback advance.
 func (a *RunActor) applyReconcileFallbackAdvances(ctx context.Context, plan reconcilePlanResult) {
+	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
+		return
+	}
 	for _, advance := range plan.fallbackAdvances {
 		a.applyFallbackAdvance(ctx, advance)
 	}
@@ -5248,6 +5305,9 @@ func (a *RunActor) advanceFallbackTarget(ctx context.Context, advance fallbackAd
 
 // dispatchAfterChainSteps hands every planned after step to its out-of-turn dispatcher.
 func (a *RunActor) dispatchAfterChainSteps(ctx context.Context, plan reconcilePlanResult) error {
+	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
+		return nil
+	}
 	// After chain steps run outside the actor turn; the callback re-enters Reconcile. Each step
 	// acquires a durable scheduling admission lease before its worker side effect and releases it
 	// only after execute_action returns, so a pending Pause All commits after the in-flight step.
@@ -5293,6 +5353,9 @@ func (a *RunActor) reconcileLoopShouldContinue(ctx context.Context, plan reconci
 	a.mu.Lock()
 	latest, latestOK, _ := a.loadStateLocked(ctx)
 	wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && plan.mutated && len(plan.dispatches) == 0 && len(plan.enqueues) == 0)
+	if latestOK && isRunDeletingOrDeleted(latest.Status) {
+		wake = false
+	}
 	a.reconcileWake = false
 	a.mu.Unlock()
 	return latest, wake
@@ -7306,6 +7369,7 @@ func applyMergeCancelledLocked(rec *nodeStateRecord, source string, sourceEpoch 
 
 func applyMergeReworkLocked(
 	st *persistedRunState,
+	loaded *plan.LoadedArchive,
 	rec *nodeStateRecord,
 	source string,
 	sourceEpoch uint64,
@@ -7327,48 +7391,19 @@ func applyMergeReworkLocked(
 	if !transition.RequestSourceAdvance {
 		return nil, false
 	}
+	reworkBaseSHA, reworkBasedSource := mergeReworkBasePair(st, loaded, rec.CanonicalAddress, source, latestTip, targetSource)
 	if transition.IncrementReworkCount {
-		if rec.ReworkCounts == nil {
-			rec.ReworkCounts = make(map[string]int)
-		}
-		rec.ReworkCounts[source]++
-		if rec.ReworkCounts[source] > maxReworks {
-			_, failedTransition := applyMergeTrackTransition(
-				rec,
-				source,
-				sourceEpoch,
-				requestID,
-				protocol.MergeEvTicketFailed,
-				true,
-			)
-			if failedTransition.FailMergeNodeAndRun {
-				rec.Status = StatusFailed
-				rec.ErrorMessage = fmt.Sprintf("merge rework for %s exceeded max_reworks (%d)", source, maxReworks)
-				st.Status = RunStatusFailed
-				st.ErrorMessage = rec.ErrorMessage
-			}
+		if incrementMergeReworkCountLocked(st, rec, source, sourceEpoch, requestID, maxReworks) {
 			return nil, true
 		}
 		track.TargetSourceEpoch = sourceEpoch + 1
-		track.ReworkBaseSHA = strings.TrimSpace(latestTip)
-		track.ReworkBasedSource = strings.TrimSpace(targetSource)
+		track.ReworkBaseSHA = reworkBaseSHA
+		track.ReworkBasedSource = reworkBasedSource
 		track.ReworkReason = strings.TrimSpace(reason)
-		setMergeCandidateState(rec, source, track)
 	} else {
-		if track.TargetSourceEpoch == 0 {
-			track.TargetSourceEpoch = sourceEpoch + 1
-		}
-		if track.ReworkBaseSHA == "" {
-			track.ReworkBaseSHA = strings.TrimSpace(rec.LatestTargetSHA)
-		}
-		if track.ReworkBasedSource == "" {
-			track.ReworkBasedSource = strings.TrimSpace(rec.TargetBranch)
-		}
-		if track.ReworkReason == "" {
-			track.ReworkReason = strings.TrimSpace(reason)
-		}
-		setMergeCandidateState(rec, source, track)
+		track = updateExistingMergeReworkTrack(st, loaded, rec, track, source, sourceEpoch, reworkBaseSHA, reworkBasedSource, reason)
 	}
+	setMergeCandidateState(rec, source, track)
 	rec.ErrorMessage = ""
 	return &mergeReworkAdvanceAction{
 		mergeCanonAddr: rec.CanonicalAddress,
@@ -7378,6 +7413,71 @@ func applyMergeReworkLocked(
 		basedSource:    track.ReworkBasedSource,
 		reason:         track.ReworkReason,
 	}, false
+}
+
+func incrementMergeReworkCountLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	source string,
+	sourceEpoch uint64,
+	requestID string,
+	maxReworks int,
+) bool {
+	if rec.ReworkCounts == nil {
+		rec.ReworkCounts = make(map[string]int)
+	}
+	rec.ReworkCounts[source]++
+	if rec.ReworkCounts[source] <= maxReworks {
+		return false
+	}
+	_, failedTransition := applyMergeTrackTransition(
+		rec,
+		source,
+		sourceEpoch,
+		requestID,
+		protocol.MergeEvTicketFailed,
+		true,
+	)
+	if failedTransition.FailMergeNodeAndRun {
+		rec.Status = StatusFailed
+		rec.ErrorMessage = fmt.Sprintf("merge rework for %s exceeded max_reworks (%d)", source, maxReworks)
+		st.Status = RunStatusFailed
+		st.ErrorMessage = rec.ErrorMessage
+	}
+	return true
+}
+
+func updateExistingMergeReworkTrack(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	track MergeCandidateTrack,
+	source string,
+	sourceEpoch uint64,
+	reworkBaseSHA, reworkBasedSource, reason string,
+) MergeCandidateTrack {
+	if track.TargetSourceEpoch == 0 {
+		track.TargetSourceEpoch = sourceEpoch + 1
+	}
+	if mergeReworkSourcePreservesDeclaredBase(st, loaded, rec.CanonicalAddress, source) {
+		track.ReworkBaseSHA = reworkBaseSHA
+		track.ReworkBasedSource = reworkBasedSource
+	} else {
+		if reworkBaseSHA != "" {
+			track.ReworkBaseSHA = reworkBaseSHA
+		} else if track.ReworkBaseSHA == "" {
+			track.ReworkBaseSHA = strings.TrimSpace(rec.LatestTargetSHA)
+		}
+		if reworkBasedSource != "" {
+			track.ReworkBasedSource = reworkBasedSource
+		} else if track.ReworkBasedSource == "" {
+			track.ReworkBasedSource = strings.TrimSpace(rec.TargetBranch)
+		}
+	}
+	if track.ReworkReason == "" {
+		track.ReworkReason = strings.TrimSpace(reason)
+	}
+	return track
 }
 
 func finalizeMergedTracksLocked(st *persistedRunState) bool {
@@ -7894,6 +7994,9 @@ func (a *RunActor) publishBaseAnchors(ctx context.Context, actions []baseAnchorA
 	cur, exists, err := a.loadStateLocked(ctx)
 	if err != nil || !exists {
 		return err
+	}
+	if isRunDeletingOrDeleted(cur.Status) {
+		return nil
 	}
 	changed := false
 	for _, act := range published {
@@ -9642,6 +9745,7 @@ func applyMergeReworkNotice(
 	reason := nonEmptyString(notice.Result.FailureReport, notice.ErrorMessage, "merge source requires rework")
 	advanceAction, exhausted := applyMergeReworkLocked(
 		st,
+		loaded,
 		mRec,
 		notice.SourceNodeAddr,
 		notice.SourceEpoch,
@@ -12273,6 +12377,9 @@ func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.Lo
 			sliceParent = parent
 			affected = append(affected, suffix...)
 		}
+	}
+	if !forceClearBase[targetAddr] && loaded != nil && rerunTargetHasStaleMergeReworkBase(st, loaded.Plan, targetAddr) {
+		forceClearBase[targetAddr] = true
 	}
 	if msg := externalMergeRefusal(st, affected, nil); msg != "" {
 		return nil, nil, nil, &RerunNodeResp{
