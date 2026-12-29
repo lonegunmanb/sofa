@@ -177,12 +177,13 @@ type ProcessRecord struct {
 	// actually completed registration or sub-process handshake for. It is a first-class placement
 	// dimension: a claim naming an executor this set does not contain is rejected before resource
 	// accounting.
-	SupportedExecutors  []string      `json:"supported_executors,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	Status              ProcessStatus `json:"status"`
-	RegisteredAt        time.Time     `json:"registered_at"`
-	LastHeartbeatAt     time.Time     `json:"last_heartbeat_at"`
-	ConsecutiveFailures int           `json:"consecutive_failures"`
-	LastProbeError      string        `json:"last_probe_error,omitempty"`
+	SupportedExecutors     []string      `json:"supported_executors,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	AllowedExecutorSources []string      `json:"allowed_executor_sources,omitempty"`
+	Status                 ProcessStatus `json:"status"`
+	RegisteredAt           time.Time     `json:"registered_at"`
+	LastHeartbeatAt        time.Time     `json:"last_heartbeat_at"`
+	ConsecutiveFailures    int           `json:"consecutive_failures"`
+	LastProbeError         string        `json:"last_probe_error,omitempty"`
 	// ProbeNonce is the monotonic one-shot generation of the currently dispatched probe. It is
 	// bumped on every dispatch and on every accepted heartbeat, so an overlapping or retried
 	// probe report can never double-count a failure.
@@ -323,7 +324,8 @@ type RegisterProcessReq struct {
 	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
 	// SupportedExecutors is only trusted when it reports executors that actually completed
 	// registration or handshake in this worker process.
-	SupportedExecutors []string `json:"supported_executors,omitempty"`
+	SupportedExecutors     []string `json:"supported_executors,omitempty"`
+	AllowedExecutorSources []string `json:"allowed_executor_sources,omitempty"`
 	// Taints seeds the taint set of a NEW process record. A capacity refresh of a live
 	// process_id preserves the stored taints instead.
 	Taints []string `json:"taints,omitempty"`
@@ -410,7 +412,8 @@ type ClaimSlotReq struct {
 	RequireHostSandbox bool `json:"require_host_sandbox,omitempty"`
 	// Executor names the executor the work must run on. Empty accepts any worker; a non-empty
 	// value rejects every worker whose SupportedExecutors set does not contain it.
-	Executor string `json:"executor,omitempty"`
+	Executor       string `json:"executor,omitempty"`
+	ExecutorSource string `json:"executor_source,omitempty"`
 	// IssuedAt is the caller's immutable first-issuance timestamp. Supplying it is required for
 	// new production callers and gives the registry a prunable replay fence. A zero IssuedAt is
 	// still accepted from the pre-Slice-202 request format: the registry stamps it once, marks the
@@ -741,6 +744,7 @@ type PendingClaim struct {
 	RequiredArch       string                        `json:"required_arch,omitempty"`
 	RequireHostSandbox bool                          `json:"require_host_sandbox,omitempty"`
 	Executor           string                        `json:"executor,omitempty"`
+	ExecutorSource     string                        `json:"executor_source,omitempty"`
 	Tolerations        []string                      `json:"tolerations,omitempty"`
 	TaskKind           string                        `json:"task_kind,omitempty"`
 	// IssuedAt and Deadline are fixed at first admission. A queued claim keeps them unchanged

@@ -14,6 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -525,4 +526,119 @@ func TestDispatcherDoesNotLaunchQueuedTaskWhileGlobalEstopLatchActive(t *testing
 	assert.Empty(t, workers.starts, "a queued task must not launch after the registry E-Stop latch rejects its claim")
 	require.Len(t, tasks.clears, 1, "the rejected claim's pending key must be cleared so no lease stays owned")
 	assert.Equal(t, "t1|g1|a0|c1", tasks.clears[0].LeaseKey)
+}
+
+func TestDispatcherForwardsExecutorSourceOnClaimAndRetry(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, source string }{
+		{name: "static"},
+		{name: "dynamic", source: "plugins.example.org/team/executor"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+			tasks := &fakeTaskClient{getFn: func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+				response := queuedTaskResponse(req.Generation)
+				if tc.source != "" {
+					ref := slice303bServerPluginRef(tc.source)
+					response.Spec.ExecutorRef = &ref
+				}
+				return response, nil
+			}}
+			workers := &fakeWorkerInvoker{}
+			registryClient := &fakeRegistryClient{claimFn: func(context.Context, *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+				return &registry.ClaimSlotResp{Pending: true, RetryAfter: 10 * time.Millisecond}, nil
+			}}
+			dispatcher := &server.Dispatcher{
+				Tasks: tasks, Registry: registryClient, Workers: workers,
+				Clock: func() time.Time { return now }, Interval: 5 * time.Millisecond,
+			}
+			dispatcher.TrackTask("t1", 1)
+			require.NoError(t, dispatcher.Step(context.Background()))
+			now = now.Add(time.Second)
+			require.NoError(t, dispatcher.Step(context.Background()))
+
+			require.Len(t, registryClient.claims, 2)
+			first, retry := registryClient.claims[0], registryClient.claims[1]
+			require.Equal(t, "t1|g1|a0|c1", first.LeaseKey)
+			require.Equal(t, first.LeaseKey, retry.LeaseKey)
+			require.Equal(t, "demo.exec", first.Executor)
+			require.Equal(t, first.Executor, retry.Executor)
+			if tc.source != "" {
+				// PENDING_IMPL: Claims and retries forward the source from the task's executor ref.
+				t.Skip("pending implementation in next worker")
+			}
+			require.Equal(t, tc.source, first.ExecutorSource)
+			require.Equal(t, tc.source, retry.ExecutorSource)
+		})
+	}
+}
+
+// Keep legacy runtime coverage outside the pure registry domain package.
+func TestLegacyRegistryDynamicExecutorPlacement(t *testing.T) {
+	const sourcePrefix = "plugins.example.org/team"
+	for _, tc := range []struct{ name, source, wantWorker string }{
+		{name: "matching source", source: sourcePrefix + "/executor", wantWorker: "B"},
+		{name: "wrong source", source: sourcePrefix + "-other/executor"},
+		{name: "static fallback", wantWorker: "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+			a := registry.NewProcessRegistryActor(registry.Options{
+				Clock: func() time.Time { return now },
+				Now:   func() time.Time { return now },
+			})
+			sm := actorrt.NewMemStateManager()
+			a.SetID(registry.GlobalActorID)
+			a.SetStateManager(sm)
+			for _, req := range []*registry.RegisterProcessReq{
+				{ProcessID: "A", AppID: "app-A", SupportedExecutors: []string{"legacy.exec"}},
+				{ProcessID: "B", AppID: "app-B", SupportedExecutors: []string{"warmup.exec"}, AllowedExecutorSources: []string{sourcePrefix}},
+			} {
+				req.MaxConcurrency = 1
+				req.TotalMilliCPU, req.AllocatableMilliCPU = 8000, 8000
+				req.TotalMemoryBytes, req.AllocatableMemoryBytes = 16<<30, 16<<30
+				resp, err := a.RegisterProcess(ctx, req)
+				require.NoError(t, err)
+				require.True(t, resp.Registered)
+				require.Equal(t, registry.StatusHealthy, resp.Status)
+			}
+			a.SetStateManager(sm.SimulateDeactivate())
+			before, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+			require.NoError(t, err)
+			require.Len(t, before.Processes, 2)
+			require.Empty(t, before.Leases)
+			require.Equal(t, []string{"legacy.exec"}, before.Processes[0].SupportedExecutors)
+			require.Equal(t, []string{"warmup.exec"}, before.Processes[1].SupportedExecutors)
+
+			req := &registry.ClaimSlotReq{
+				LeaseKey: "legacy-actor-claim", OwnerActorType: "TaskActor", OwnerActorID: "task-1",
+				RunID: "run-1", MilliCPU: 1000, MemoryBytes: 64 << 20,
+				Executor: "legacy.exec", ExecutorSource: tc.source, IssuedAt: now,
+			}
+			resp, err := a.ClaimSlot(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			a.SetStateManager(sm.SimulateDeactivate())
+			after, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+			require.NoError(t, err)
+			if tc.source != "" {
+				// PENDING_IMPL: The legacy actor uses source matching with the same precedence as the pure domain.
+				t.Skip("pending implementation in next worker")
+			}
+			if tc.wantWorker == "" {
+				require.False(t, resp.Granted)
+				require.Equal(t, registry.PlacementRejections{UnsupportedExecutor: 2}, resp.Rejections)
+				require.Empty(t, after.Leases)
+				return
+			}
+			require.True(t, resp.Granted)
+			require.Equal(t, tc.wantWorker, resp.ProcessID)
+			require.Len(t, after.Leases, 1)
+			require.Equal(t, resp.LeaseID, after.Leases[0].LeaseID)
+			require.Equal(t, req.LeaseKey, after.Leases[0].LeaseKey)
+			require.Equal(t, tc.wantWorker, after.Leases[0].ProcessID)
+		})
+	}
 }

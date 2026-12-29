@@ -472,21 +472,23 @@ func validateParentTaskIDs(self string, ids []string) error {
 
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
 type TaskSpec struct {
-	TaskID              string           `json:"task_id"`
-	Owner               OwnerRef         `json:"owner"`
-	Executor            string           `json:"executor"`
-	Generation          uint64           `json:"generation"`
-	Priority            int32            `json:"priority"`
-	Resources           ResourceRequest  `json:"resources"`
-	Payload             json.RawMessage  `json:"payload"`
-	Inputs              []ArtifactRef    `json:"inputs,omitempty"`
-	SecretRefs          []SecretRef      `json:"secret_refs,omitempty"`
-	DependsOn           []TaskDependency `json:"depends_on,omitempty"`
-	RequeueOnWorkerLoss *bool            `json:"requeue_on_worker_loss,omitempty"`
-	Run                 *RunRef          `json:"run,omitempty"`
-	TaskKind            string           `json:"task_kind,omitempty"`
-	DisplayName         string           `json:"display_name,omitempty"`
-	ParentTaskIDs       []string         `json:"parent_task_ids,omitempty"`
+	TaskID              string               `json:"task_id"`
+	Owner               OwnerRef             `json:"owner"`
+	Executor            string               `json:"executor"`
+	ExecutorRef         *PluginRef           `json:"executor_ref,omitempty"`
+	HostHelperRefs      map[string]PluginRef `json:"host_helper_refs,omitempty"`
+	Generation          uint64               `json:"generation"`
+	Priority            int32                `json:"priority"`
+	Resources           ResourceRequest      `json:"resources"`
+	Payload             json.RawMessage      `json:"payload"`
+	Inputs              []ArtifactRef        `json:"inputs,omitempty"`
+	SecretRefs          []SecretRef          `json:"secret_refs,omitempty"`
+	DependsOn           []TaskDependency     `json:"depends_on,omitempty"`
+	RequeueOnWorkerLoss *bool                `json:"requeue_on_worker_loss,omitempty"`
+	Run                 *RunRef              `json:"run,omitempty"`
+	TaskKind            string               `json:"task_kind,omitempty"`
+	DisplayName         string               `json:"display_name,omitempty"`
+	ParentTaskIDs       []string             `json:"parent_task_ids,omitempty"`
 }
 
 const (

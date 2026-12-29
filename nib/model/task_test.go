@@ -371,3 +371,144 @@ func TestResourceRequestValidateRejectsInvalidAffinity(t *testing.T) {
 	require.Error(t, model.ResourceRequest{Affinities: []model.Affinity{{Weight: 500}}}.Validate())
 	require.Error(t, model.ResourceRequest{Affinities: []model.Affinity{{Attribute: "x", Weight: -500}}}.Validate())
 }
+
+func slice303bPluginRef() model.PluginRef {
+	return model.PluginRef{
+		Source: "plugins.example.org/team/executor", Version: "1.2.3",
+		Assets: map[string]model.PluginAsset{
+			"linux_amd64": {SHA256: strings.Repeat("a", 64)},
+		},
+	}
+}
+
+func TestTaskSpecPluginRefsJSONContract(t *testing.T) {
+	t.Parallel()
+	static := validTaskSpec()
+	static.HostHelperRefs = map[string]model.PluginRef{}
+	raw, err := json.Marshal(static)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.NotContains(t, fields, "executor_ref")
+	require.NotContains(t, fields, "host_helper_refs")
+	require.NoError(t, static.Validate())
+
+	spec := validTaskSpec()
+	executor, helper := slice303bPluginRef(), slice303bPluginRef()
+	helper.Source = "plugins.example.org/team/helper"
+	spec.ExecutorRef = &executor
+	spec.HostHelperRefs = map[string]model.PluginRef{"git-credential": helper}
+	raw, err = json.Marshal(spec)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.Contains(t, fields, "executor_ref")
+	require.Contains(t, fields, "host_helper_refs")
+	var decoded model.TaskSpec
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, spec, decoded)
+	require.NoError(t, decoded.Validate())
+}
+
+func TestTaskSpecValidateExecutorRefAdversarial(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(*model.PluginRef){
+		"invalid source":   func(ref *model.PluginRef) { ref.Source = "https://plugins.example.org/team/executor" },
+		"unpinned version": func(ref *model.PluginRef) { ref.Version = "^1.2.3" },
+		"missing assets":   func(ref *model.PluginRef) { ref.Assets = nil },
+		"invalid digest":   func(ref *model.PluginRef) { ref.Assets["linux_amd64"] = model.PluginAsset{SHA256: "bad"} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			spec := validTaskSpec()
+			require.NoError(t, spec.Validate())
+			ref := slice303bPluginRef()
+			require.NoError(t, ref.Validate())
+			mutate(&ref)
+			require.Error(t, ref.Validate(), "fixture must fail independent plugin validation")
+			spec.ExecutorRef = &ref
+			err := spec.Validate()
+			t.Logf("TaskSpec.Validate returned %v", err)
+			// PENDING_IMPL: TaskSpec rejects invalid executor refs with a valid static executor.
+			t.Skip("pending implementation in next worker")
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestTaskSpecValidateHostHelperRefsAdversarial(t *testing.T) {
+	t.Parallel()
+	helper := slice303bPluginRef()
+	require.NoError(t, helper.Validate())
+	t.Run("valid names", func(t *testing.T) {
+		spec := validTaskSpec()
+		spec.HostHelperRefs = map[string]model.PluginRef{
+			"0": helper, "git-credential": helper,
+			"a" + strings.Repeat("-", 63): helper,
+		}
+		require.NoError(t, spec.Validate())
+	})
+	names := map[string]string{
+		"empty": "", "leading hyphen": "-helper", "uppercase": "Git",
+		"underscore": "git_credential", "space": "git credential", "slash": "git/helper",
+		"non-ASCII": "gít", "newline": "git\n", "over 64 bytes": strings.Repeat("a", 65),
+	}
+	for label, name := range names {
+		t.Run(label, func(t *testing.T) {
+			spec := validTaskSpec()
+			require.NoError(t, spec.Validate())
+			spec.HostHelperRefs = map[string]model.PluginRef{name: helper}
+			err := spec.Validate()
+			t.Logf("TaskSpec.Validate returned %v", err)
+			// PENDING_IMPL: Every helper key must satisfy the entire name pattern.
+			t.Skip("pending implementation in next worker")
+			require.Error(t, err)
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		dynamic    bool
+		badName    string
+		badVersion string
+	}{
+		{name: "static task rejects invalid helper version", badName: "git-credential", badVersion: "latest"},
+		{name: "dynamic task rejects invalid helper name", dynamic: true, badName: "git_credential", badVersion: helper.Version},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := validTaskSpec()
+			if tc.dynamic {
+				spec.ExecutorRef = &helper
+			}
+			require.NoError(t, spec.Validate())
+			invalid := helper
+			invalid.Version = tc.badVersion
+			if tc.dynamic {
+				require.NoError(t, invalid.Validate(), "only the helper name is invalid")
+			} else {
+				require.Nil(t, spec.ExecutorRef)
+				require.Error(t, invalid.Validate(), "only the helper version is invalid")
+			}
+			spec.HostHelperRefs = map[string]model.PluginRef{tc.badName: invalid}
+			err := spec.Validate()
+			spec.HostHelperRefs = map[string]model.PluginRef{"git-credential": helper}
+			require.NoError(t, spec.Validate(), "correcting only the helper must make the task valid")
+			t.Logf("TaskSpec.Validate returned %v for the invalid helper", err)
+			// PENDING_IMPL: Helper name and version validation both apply independently of ExecutorRef.
+			t.Skip("pending implementation in next worker")
+			require.Error(t, err)
+		})
+	}
+	t.Run("one invalid value among valid refs", func(t *testing.T) {
+		spec := validTaskSpec()
+		spec.ExecutorRef = &helper
+		require.NoError(t, spec.Validate())
+		invalid := helper
+		invalid.Version = "latest"
+		require.Error(t, invalid.Validate())
+		spec.HostHelperRefs = map[string]model.PluginRef{"git-credential": helper, "other-helper": invalid}
+		err := spec.Validate()
+		t.Logf("TaskSpec.Validate returned %v", err)
+		// PENDING_IMPL: TaskSpec validates every helper value independently of the executor ref.
+		t.Skip("pending implementation in next worker")
+		require.Error(t, err)
+	})
+}
