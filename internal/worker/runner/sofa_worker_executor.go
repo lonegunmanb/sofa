@@ -2528,7 +2528,7 @@ func (e *SofaWorkerExecutor) baseSandboxEngine(gitAdapter git.Adapter) sandboxru
 	if e.SandboxEngine != nil {
 		return e.SandboxEngine
 	}
-	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
+	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter, Brand: brand.DefaultSofa()})
 	host := sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}))
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
 }

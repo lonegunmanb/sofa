@@ -94,8 +94,8 @@ func qc283aStageNearLimitFixture(t *testing.T, runtimeName, base string) *qc283a
 	f.params = st.nodeContainerStartParams(nil, nil, nil)
 	f.params.Sandbox = cfg.workSandbox
 	f.params.WritablePaths = writable
-	f.params.SofaRORootDir = roots.sofaRORoot
-	f.params.SofaRWRootDir = roots.sofaRWRoot
+	f.params.NibRORootDir = roots.sofaRORoot
+	f.params.NibRWRootDir = roots.sofaRWRoot
 	f.params.QCReprosDir = roots.qcReprosDir
 	return f
 }

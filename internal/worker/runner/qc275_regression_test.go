@@ -105,8 +105,8 @@ func (tc *qc275NerdctlCase) prepareRootsAndParams(t *testing.T) {
 	require.NoError(t, stageRunBundle(tc.st))
 	tc.staged = tc.st.nodeContainerStartParams(&harnessspec.HarnessConfig{Name: "qc"}, nil, nil)
 	tc.legacy = tc.staged
-	tc.legacy.SofaRORootDir = ""
-	tc.legacy.SofaRWRootDir = ""
+	tc.legacy.NibRORootDir = ""
+	tc.legacy.NibRWRootDir = ""
 	tc.legacy.BundleDir = tc.req.BundleDir
 	tc.legacy.ImportsDir = filepath.Join(tc.roots.execRoot, "imports")
 	tc.legacy.ArtifactsDir = filepath.Join(tc.roots.execRoot, "artifacts")
@@ -127,8 +127,8 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	legacyBytes := issue167RenderedMountBytes(t, tc.legacy, tc.workHarness, tc.qcHarness)
 	stagedBytes := issue167RenderedMountBytes(t, tc.staged, tc.workHarness, tc.qcHarness)
 	require.Equal(t, 3991, legacyBytes)
-	require.NotEmpty(t, tc.staged.SofaRORootDir)
-	require.NotEmpty(t, tc.staged.SofaRWRootDir)
+	require.NotEmpty(t, tc.staged.NibRORootDir)
+	require.NotEmpty(t, tc.staged.NibRWRootDir)
 	require.LessOrEqual(t, stagedBytes, 2100, "dual-root staged nerdctl layout must be far below the legacy 4096-byte ceiling")
 	require.Less(t, stagedBytes, legacyBytes)
 	require.LessOrEqualf(t, stagedBytes, sandboxspec.ContainerdMountLabelByteLimit,
@@ -145,8 +145,8 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 	require.Equal(t, stagedBytes, launcherBytes, "launcher rendered mount label must match the preflight budget")
 	require.LessOrEqual(t, launcherBytes, sandboxspec.ContainerdMountLabelByteLimit)
 	require.Len(t, tc.captured[0].SystemMounts, 2)
-	assert.Equal(t, tc.staged.SofaRORootDir, tc.captured[0].SystemMounts[0].Source)
-	assert.Equal(t, tc.staged.SofaRWRootDir, tc.captured[0].SystemMounts[1].Source)
+	assert.Equal(t, tc.staged.NibRORootDir, tc.captured[0].SystemMounts[0].Source)
+	assert.Equal(t, tc.staged.NibRWRootDir, tc.captured[0].SystemMounts[1].Source)
 	assert.Empty(t, tc.captured[0].PluginSocketDir, "dual-root mode owns the plugin socket inside the RW root")
 
 	aliasDir := tc.roots.mountSourceDir

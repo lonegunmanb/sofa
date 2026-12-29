@@ -16,9 +16,12 @@ func TestQCR1DualRootAliasAdjacentToMountsByDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		containerRoot string
+		roTarget      string
+		rwTarget      string
+		aliasRoot     string
 	}{
-		{name: "default container root omitted"},
-		{name: "explicit sofa container root", containerRoot: "/.sofa"},
+		{name: "default container root omitted", roTarget: "/.nib/ro", rwTarget: "/.nib/rw", aliasRoot: "generic"},
+		{name: "explicit sofa container root", containerRoot: "/.sofa", roTarget: ContainerSofaRORoot, rwTarget: ContainerSofaRWRoot, aliasRoot: "mounted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -30,8 +33,8 @@ func TestQCR1DualRootAliasAdjacentToMountsByDefault(t *testing.T) {
 				ContainerRoot:    tc.containerRoot,
 				DualRootLayout:   true,
 				SystemMounts: []BindMount{
-					{Source: filepath.Join(root, "ro"), Target: ContainerSofaRORoot, ReadOnly: true},
-					{Source: filepath.Join(root, "rw"), Target: ContainerSofaRWRoot},
+					{Source: filepath.Join(root, "ro"), Target: tc.roTarget, ReadOnly: true},
+					{Source: filepath.Join(root, "rw"), Target: tc.rwTarget},
 				},
 				ExtraSymlinks: map[string]string{
 					"reports":        "rw/reports",
@@ -45,7 +48,7 @@ func TestQCR1DualRootAliasAdjacentToMountsByDefault(t *testing.T) {
 			if len(layout.Args) != 2 {
 				t.Fatalf("unexpected startup args: %q", layout.Args)
 			}
-			parent := filepath.Join(root, "mounted")
+			parent := filepath.Join(root, tc.aliasRoot)
 			for _, rel := range []string{"rw/reports", "rw/review reports"} {
 				if err := os.MkdirAll(filepath.Join(parent, rel), 0o700); err != nil {
 					t.Fatal(err)

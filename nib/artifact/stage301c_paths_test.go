@@ -6,6 +6,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Probe 1: Explicit sofa, custom, and default lookups reuse the same spec.
@@ -21,10 +22,7 @@ func TestStage301cArtifactPathsAdversarial(t *testing.T) {
 		HostPathFor(brand.Config) string
 	}
 	resolver, ok := any(spec).(brandedPaths)
-	if !ok {
-		// PENDING_IMPL: ArtifactSpec exposes both configurable path methods.
-		t.Skip("pending implementation in next worker")
-	}
+	require.True(t, ok, "ArtifactSpec must expose ContainerPathFor and HostPathFor")
 	for _, tc := range []struct {
 		name                    string
 		cfg                     brand.Config

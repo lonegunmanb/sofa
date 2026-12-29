@@ -38,10 +38,6 @@ func TestStage301cPluginDirPrecedence(t *testing.T) {
 			require.NoError(t, err)
 			entry, err := os.ReadFile(prep.HostPath)
 			require.NoError(t, err)
-			// PENDING_IMPL: NIB_PLUGIN_DIR wins when both directories have the requested plugin.
-			if tc.want == "nib" && string(entry) == "sofa" {
-				t.Skip("pending implementation in next worker")
-			}
 			require.Equal(t, tc.want, string(entry))
 		})
 	}

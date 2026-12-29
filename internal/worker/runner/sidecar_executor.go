@@ -258,6 +258,7 @@ func (e *SidecarExecutor) launchRequest(rec LiveSessionRecord, hostMode bool) Se
 	if hostMode {
 		req.Sandbox = rec.Sandbox
 		req.MountLayout = sandboxruntime.SessionMountLayout{
+			Brand:            brand.DefaultSofa(),
 			Sandbox:          rec.Sandbox,
 			HostOS:           e.hostOS(rec),
 			HostWorkspaceDir: rec.HostWorkspaceDir,
@@ -270,6 +271,7 @@ func (e *SidecarExecutor) launchRequest(rec LiveSessionRecord, hostMode bool) Se
 	sandbox.ContainerNesting = nil
 	req.Sandbox = sandbox
 	req.MountLayout = sandboxruntime.SessionMountLayout{
+		Brand:             brand.DefaultSofa(),
 		Sandbox:           sandbox,
 		HostOS:            e.hostOS(rec),
 		ContainerRoot:     e.containerRoot(),

@@ -15,11 +15,14 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // GenericContainerSpec describes a detached container without a managed workspace.
 type GenericContainerSpec struct {
+	// Brand controls the generated container name. Zero defaults to the engine brand.
+	Brand            brand.Config
 	ContainerName    string
 	Backend          ContainerBackend
 	Image            string
@@ -67,7 +70,7 @@ func (e *PodmanEngine) StartGenericContainer(ctx context.Context, spec GenericCo
 	}
 	containerName := strings.TrimSpace(spec.ContainerName)
 	if containerName == "" {
-		containerName = "nib-ctr-" + uuid.NewString()[:12]
+		containerName = e.effectiveBrand(spec.Brand).AppName + "-ctr-" + uuid.NewString()[:12]
 	} else if err := validateGenericName(containerName, "container"); err != nil {
 		return GenericContainerResult{}, err
 	}

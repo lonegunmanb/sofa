@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -204,7 +205,7 @@ func TestRemoveContainerRetainsOwnershipAcrossFailedCleanup(t *testing.T) {
 	cfg := nestingSandboxConfig("podman", "podman")
 	layout := nestingLayout(cfg, ws, "sofa-qc-retry")
 	runner := &nestingToggleRunner{}
-	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner, Brand: brand.DefaultSofa()})
 
 	name, err := engine.StartDetached(context.Background(), layout)
 	require.NoError(t, err)

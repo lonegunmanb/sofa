@@ -548,6 +548,7 @@ func materializeDuoExpertRuntime(
 
 func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReviewExpert, workspaceDir string) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:                brand.DefaultSofa(),
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
 		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
@@ -1069,7 +1070,7 @@ func (r *WorkerRunner) publishApprovedE2(
 
 	var publishedArts []artifact.PublishedArtifact
 	if len(artifactDecls) > 0 {
-		validDecls, issues, valErr := artifact.Validate(artifactsDir, artifactDecls)
+		validDecls, issues, valErr := artifact.ValidateWithOptions(artifactsDir, artifactDecls, artifact.ValidationOptions{ArtifactsRoot: artifactsRoot})
 		if valErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: valErr.Error()}, valErr
 		}

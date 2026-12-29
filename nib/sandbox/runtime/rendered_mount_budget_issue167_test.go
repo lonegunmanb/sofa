@@ -87,7 +87,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 	}
 	layout, err := ManagedContainerLayout(spec)
 	require.NoError(t, err)
-	args, err := buildRunArgsWithNesting(layout, nestingSidecarName(layout.ContainerName), nil)
+	args, err := buildRunArgsWithNesting(layout, nestingSidecarNameFor(layout.brandConfig(), layout.ContainerName), nil)
 	require.NoError(t, err)
 
 	points := make([]issue167NerdctlMountPoint, 0, len(args)/2)
@@ -111,7 +111,7 @@ func TestIssue167_RenderedNestingMountLabelMatchesLauncherArgs(t *testing.T) {
 		points = append(points, point)
 	}
 
-	sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
+	sockVol, tmpVol := nestingVolumeNamesFor(layout.brandConfig(), layout.ContainerName)
 	byName := map[string]issue167NerdctlMountPoint{}
 	for _, point := range points {
 		if point.Type == "volume" {

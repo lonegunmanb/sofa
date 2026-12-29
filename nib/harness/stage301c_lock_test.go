@@ -29,10 +29,6 @@ func TestStage301cLockfileErrorsUseNeutralGuidance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.check()
 			require.ErrorContains(t, err, tc.want)
-			// PENDING_IMPL: Preserve diagnostic detail without a product-specific init command.
-			if strings.Contains(err.Error(), "sofa init --upgrade") {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NotContains(t, err.Error(), "sofa init")
 		})
 	}

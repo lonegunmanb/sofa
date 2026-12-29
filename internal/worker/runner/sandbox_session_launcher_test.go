@@ -510,7 +510,7 @@ func test288cOwned(t *testing.T) {
 			host.onExec = loopback288c(t, host, "")
 			if tcp {
 				req.MountLayout.ToolsDir = rpcTestDir(t, host.caps.ScratchDir, "tools")
-				req.GoTools = []plan.ToolSpec{{ID: "fixture-tool", Name: "fixture-tool", Kind: "go", Source: "type Input struct{}\nfunc Invoke(_ _sofacontext.Context, _ Input) (ToolResponse[any], error) { var out any; return ToolResponse[any]{Accepted: true, Output: &out}, nil }"}}
+				req.GoTools = []plan.ToolSpec{{ID: "fixture-tool", Name: "fixture-tool", Kind: "go", Source: "type Input struct{}\nfunc Invoke(_ _nibcontext.Context, _ Input) (ToolResponse[any], error) { var out any; return ToolResponse[any]{Accepted: true, Output: &out}, nil }"}}
 			}
 			h, err := l.Launch(ctx, req)
 			require.NoError(t, err)

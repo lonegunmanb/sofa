@@ -33,9 +33,9 @@ func stage301aSofaDualRootFixture(t *testing.T) (nodeContainerStartParams, strin
 	root := t.TempDir()
 	p := nodeContainerStartParams{
 		Sandbox: stage301aDockerSandbox(), HostOS: "linux", HostWorkspaceDir: root,
-		SofaRORootDir: filepath.Join(root, "sofa-ro"), SofaRWRootDir: filepath.Join(root, "sofa-rw"),
+		NibRORootDir: filepath.Join(root, "sofa-ro"), NibRWRootDir: filepath.Join(root, "sofa-rw"),
 	}
-	p.QCReprosDir = filepath.Join(p.SofaRWRootDir, "qc-repros")
+	p.QCReprosDir = filepath.Join(p.NibRWRootDir, "qc-repros")
 	qcHarness := filepath.Join(root, "qc-harness")
 	spec := newNodeContainerSpec(p, "", qcHarness, "", false, "", "")
 	return p, qcHarness, spec
@@ -82,8 +82,8 @@ func stage301aAssertSofaDualRootLaunch(t *testing.T) {
 	require.Contains(t, script, `dst="/.sofa/${p%%:*}"; src="${p#*:}"`)
 	require.Contains(t, script, `ln -sfn "$src" "$dst"`)
 	argv = argv[:len(argv)-3] // Do not confuse the script's alias with a bind mount.
-	stage301aRequireLaunchBind(t, argv, p.SofaRORootDir, "/.sofa/ro", true)
-	stage301aRequireLaunchBind(t, argv, p.SofaRWRootDir, "/.sofa/rw", false)
+	stage301aRequireLaunchBind(t, argv, p.NibRORootDir, "/.sofa/ro", true)
+	stage301aRequireLaunchBind(t, argv, p.NibRWRootDir, "/.sofa/rw", false)
 	stage301aRequireLaunchBind(t, argv, qcHarness, "/.sofa/harness/h0", true)
 	for _, arg := range argv {
 		require.NotContains(t, arg, "qc-repros", "repros must be reached through the RW root, without a standalone bind")

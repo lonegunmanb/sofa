@@ -46,17 +46,13 @@ func TestStage301cArchiveTempPrefixes(t *testing.T) {
 	cleanup()
 	require.NoFileExists(t, staged)
 
-	for _, tc := range []struct{ name, file, legacy, want string }{
-		{"publish", store.putPath, "sofa-art-", "nib-art-"},
-		{"stage", staged, "sofa-stage-", "nib-stage-"},
+	for _, tc := range []struct{ name, file, want string }{
+		{"publish", store.putPath, "nib-art-"},
+		{"stage", staged, "nib-stage-"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := filepath.Base(tc.file)
 			require.Equal(t, ".zip", filepath.Ext(base))
-			// PENDING_IMPL: Use the neutral prefix for the actual temporary ZIP.
-			if strings.HasPrefix(base, tc.legacy) {
-				t.Skip("pending implementation in next worker")
-			}
 			assert.True(t, strings.HasPrefix(base, tc.want), "archive %q must start with %q", base, tc.want)
 		})
 	}

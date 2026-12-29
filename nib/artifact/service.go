@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 const (
@@ -60,11 +61,13 @@ type ServiceOptions struct {
 	MaxSingleFileBytes int64
 	MaxTotalBytes      int64
 	MaxEntries         int
+	Brand              brand.Config
 }
 
 // Service packages, publishes, stages, and snapshots worker artifacts using a blob.Store.
 type Service struct {
 	store              blob.Store
+	brand              brand.Config
 	cacheDir           string
 	maxSingleFileBytes int64
 	maxTotalBytes      int64
@@ -75,6 +78,9 @@ type Service struct {
 
 // NewService creates an artifact Service backed by store and optional cache/size limits.
 func NewService(store blob.Store, opts ServiceOptions) *Service {
+	if opts.Brand == (brand.Config{}) {
+		opts.Brand = brand.DefaultNib()
+	}
 	if opts.MaxSingleFileBytes <= 0 {
 		opts.MaxSingleFileBytes = DefaultMaxSingleFileBytes
 	}
@@ -86,6 +92,7 @@ func NewService(store blob.Store, opts ServiceOptions) *Service {
 	}
 	return &Service{
 		store:              store,
+		brand:              opts.Brand,
 		cacheDir:           strings.TrimSpace(opts.CacheDir),
 		maxSingleFileBytes: opts.MaxSingleFileBytes,
 		maxTotalBytes:      opts.MaxTotalBytes,
@@ -145,7 +152,7 @@ func (s *Service) Publish(ctx context.Context, runID, artifactsDir string, valid
 			Name:          decl.Name,
 			Type:          decl.Type,
 			RelPath:       decl.Path,
-			ContainerPath: decl.ContainerPath(),
+			ContainerPath: decl.ContainerPathFor(s.brand),
 			BlobKey:       blobKey,
 			SHA256:        meta.SHA256,
 			SizeBytes:     meta.SizeBytes,
@@ -415,7 +422,7 @@ func (s *Service) packAndPut(ctx context.Context, root *os.Root, blobKey string,
 		return blob.ObjectMeta{}, fmt.Errorf("archive entry count %d exceeds maximum %d", len(entries), s.maxEntries)
 	}
 
-	tmpZip, err := os.CreateTemp("", "sofa-art-*.zip")
+	tmpZip, err := os.CreateTemp("", "nib-art-*.zip")
 	if err != nil {
 		return blob.ObjectMeta{}, fmt.Errorf("create temporary archive: %w", err)
 	}
@@ -514,7 +521,7 @@ func (s *Service) resolveVerifiedZip(ctx context.Context, blobKey, expectedSHA25
 		return "", nil, err
 	}
 	if s.cacheDir == "" {
-		tmpPath, err := s.fetchZipTemp(ctx, blobKey, expectedSHA256, "", "sofa-stage-*.zip", "create temp stage file")
+		tmpPath, err := s.fetchZipTemp(ctx, blobKey, expectedSHA256, "", "nib-stage-*.zip", "create temp stage file")
 		if err != nil {
 			return "", nil, err
 		}

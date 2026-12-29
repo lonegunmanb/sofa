@@ -90,6 +90,7 @@ func (s *runState) workSkillsRoots() (string, string) {
 
 func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:             brand.DefaultSofa(),
 		Sandbox:           s.cfg.workSandbox,
 		HostOS:            s.cfg.hostOS,
 		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
@@ -444,6 +445,7 @@ func prepareQCRoundSkills(req NodeExecutionRequest, p qcRoundParams, qc *workers
 
 func qcRoundMountLayout(req NodeExecutionRequest, p qcRoundParams, harness harnessspec.HarnessConfig, skills preparedSessionSkills) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:                brand.DefaultSofa(),
 		Sandbox:              p.QCSandbox,
 		HostOS:               p.HostOS,
 		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
@@ -605,6 +607,7 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 
 func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
+		Brand:             brand.DefaultSofa(),
 		Sandbox:           p.Sandbox,
 		HostOS:            p.HostOS,
 		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,

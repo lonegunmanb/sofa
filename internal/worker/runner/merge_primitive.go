@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
@@ -109,7 +110,7 @@ func mergeSandboxEngine(req MergeCandidateRequest) sandboxruntime.Engine {
 	if req.SandboxEngine != nil {
 		return req.SandboxEngine
 	}
-	return sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: req.GitAdapter})
+	return sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: req.GitAdapter, Brand: brand.DefaultSofa()})
 }
 
 func mergeHostOS(req MergeCandidateRequest) string {

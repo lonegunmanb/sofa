@@ -13,6 +13,7 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -265,7 +266,7 @@ func (e *SofaMergeTaskExecutor) mergeSandboxEngine(
 		rpcEngine := newSandboxRPCEngine(prep.manager, gitAdapter, false, sandboxRPCEngineOptions{})
 		return rpcEngine, combineRunCleanup(nil, rpcEngine, ctx)
 	}
-	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
+	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter, Brand: brand.DefaultSofa()})
 	host := sandboxruntime.NewHostEngine(sandbox.ApplySofaHostEnvPolicy(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}))
 	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container}), nil
 }

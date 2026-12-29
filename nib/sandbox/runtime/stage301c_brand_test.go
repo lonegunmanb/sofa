@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,10 +31,6 @@ func TestStage301cManagedDualRootsFollowBrand(t *testing.T) {
 				SystemMounts: []BindMount{{Source: ro, Target: tc.root + "/ro", ReadOnly: true}, {Source: rw, Target: tc.root + "/rw"}},
 			}
 			layout, err := ManagedContainerLayout(spec)
-			// PENDING_IMPL: The dual-root planner recognizes the configured namespace.
-			if tc.name != "explicit sofa" && err != nil && strings.Contains(err.Error(), "requires both read-only and read-write security roots") {
-				t.Skip("pending implementation in next worker")
-			}
 			require.NoError(t, err)
 			args, err := BuildRunArgs(layout)
 			require.NoError(t, err)
@@ -81,18 +78,11 @@ func stage301cCheckIsolatedNestingTLS(t *testing.T, setting, root, certPath stri
 		SystemMounts: []BindMount{{Source: ro, Target: root + "/ro", ReadOnly: true}, {Source: rw, Target: root + "/rw"}},
 	}
 	layout, err := ManagedContainerLayout(spec)
-	legacyLayout := root != "/.sofa" && err != nil
-	if legacyLayout {
-		require.ErrorContains(t, err, "requires both read-only and read-write security roots")
-		// Exercise the current launcher with its fixed bind destinations before skipping.
-		spec.SystemMounts[0].Target, spec.SystemMounts[1].Target = "/.sofa/ro", "/.sofa/rw"
-		layout, err = ManagedContainerLayout(spec)
-	}
 	require.NoError(t, err)
-	_, tmpVol := nestingVolumeNames(spec.ContainerName)
+	_, tmpVol := nestingVolumeNamesFor(brand.DefaultNib(), spec.ContainerName)
 	args, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
-		networkName: nestingNetworkName(spec.ContainerName), tmpVol: tmpVol,
-		sidecarIP: "172.18.0.9", tlsClientInSofaRO: true,
+		networkName: nestingNetworkNameFor(brand.DefaultNib(), spec.ContainerName), tmpVol: tmpVol,
+		sidecarIP: "172.18.0.9", tlsClientInNibRO: true,
 	})
 	require.NoError(t, err)
 	descriptors, err := ManagedContainerMountDescriptors(spec, "")
@@ -110,11 +100,6 @@ func stage301cCheckIsolatedNestingTLS(t *testing.T, setting, root, certPath stri
 		if value, ok := strings.CutPrefix(env, "DOCKER_CERT_PATH="); ok {
 			certPaths = append(certPaths, value)
 		}
-	}
-	// PENDING_IMPL: Recognize the expected branded binds and derive the TLS path from the RO bind.
-	if legacyLayout {
-		require.Equal(t, []string{"/.sofa/ro/engine-tls"}, certPaths)
-		t.Skip("pending implementation in next worker")
 	}
 	require.Equal(t, []string{certPath}, certPaths)
 	require.Equal(t, spec.SystemMounts[0].Target+"/engine-tls", certPaths[0])
@@ -140,10 +125,6 @@ func TestStage301cDetachedContainerName(t *testing.T) {
 				require.Equal(t, requested, name)
 				return
 			}
-			// PENDING_IMPL: The standalone launcher generates a nib-prefixed name.
-			if strings.HasPrefix(name, "sofa-") {
-				t.Skip("pending implementation in next worker")
-			}
 			requireGenericGeneratedName(t, "nib-", name)
 		})
 	}
@@ -152,31 +133,174 @@ func TestStage301cDetachedContainerName(t *testing.T) {
 func TestStage301cNestingResourceAndLogPrefixes(t *testing.T) {
 	t.Parallel()
 	const main = "nib-node-example"
-	sock, tmp := nestingVolumeNames(main)
+	sock, tmp := nestingVolumeNamesFor(brand.DefaultNib(), main)
 	for _, tc := range []struct{ label, value, suffix string }{
-		{"sidecar", nestingSidecarName(main), "-sc-"},
-		{"network", nestingNetworkName(main), "-net-"},
+		{"sidecar", nestingSidecarNameFor(brand.DefaultNib(), main), "-sc-"},
+		{"network", nestingNetworkNameFor(brand.DefaultNib(), main), "-net-"},
 		{"socket volume", sock, "-sock-"},
 		{"temp volume", tmp, "-tmp-"},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			require.Contains(t, tc.value, tc.suffix)
-			// PENDING_IMPL: Standalone nesting resources use the neutral product prefix.
-			if strings.HasPrefix(tc.value, "sofa"+tc.suffix) {
-				t.Skip("pending implementation in next worker")
-			}
 			assert.True(t, strings.HasPrefix(tc.value, "nib"+tc.suffix), "resource name = %q", tc.value)
 		})
 	}
 	t.Run("log prefix", func(t *testing.T) {
-		script := buildIsolatedSidecarScript(true, false, 300)
+		script := buildIsolatedSidecarScriptFor(brand.DefaultNib(), true, false, 300)
 		require.Contains(t, script, "timed out waiting for sidecar mTLS bundle")
 		require.Contains(t, script, "warning: failed to loop-mount")
-		// PENDING_IMPL: Sidecar startup diagnostics use the neutral prefix.
-		if strings.Contains(script, `echo "sofa:`) {
-			t.Skip("pending implementation in next worker")
-		}
 		assert.Contains(t, script, `echo "nib: timed out waiting`)
 		assert.Contains(t, script, `echo "nib: warning: failed to loop-mount`)
 	})
+}
+
+func TestStage301cBrandControlledNestingResourceLifecycle(t *testing.T) {
+	t.Parallel()
+	brandCases := []struct {
+		name    string
+		cfg     brand.Config
+		appName string
+	}{
+		{"default nib", brand.Config{}, "nib"},
+		{"explicit sofa", brand.DefaultSofa(), "sofa"},
+		{"custom app name", brand.Config{AppName: "acme"}, "acme"},
+	}
+	for _, brandCase := range brandCases {
+		for _, isolated := range []bool{false, true} {
+			name := brandCase.name + "/shared-namespace"
+			runtimeName := sandboxspec.PodmanRuntime
+			if isolated {
+				name = brandCase.name + "/isolated-kernel"
+				runtimeName = sandboxspec.KataRuntime
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				stage301cCheckBrandResourceLifecycle(t, brandCase.cfg, brandCase.appName, runtimeName, isolated, "")
+			})
+		}
+	}
+	t.Run("explicit main name kept", func(t *testing.T) {
+		t.Parallel()
+		stage301cCheckBrandResourceLifecycle(t, brand.DefaultSofa(), "sofa", sandboxspec.PodmanRuntime, false, "explicit-node")
+	})
+}
+
+func stage301cCheckBrandResourceLifecycle(t *testing.T, cfg brand.Config, appName, runtimeName string, isolated bool, requestedName string) {
+	t.Helper()
+	workspace := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(workspace, ".git"), 0o700))
+	spy := &genericCLISpy{reply: func(call genericCLICall) (string, error) {
+		if len(call.args) > 0 && call.args[0] == "inspect" {
+			return "172.18.0.9\n", nil
+		}
+		return "", nil
+	}}
+	engine := NewPodmanEngine(PodmanEngineOptions{Runner: spy, Brand: cfg, TLSTempRoot: t.TempDir()})
+	sandbox := dualRootTestSandbox(runtimeName)
+	sandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
+		Runtime: "docker", Image: sandboxspec.DefaultNestedDockerImage,
+		Privileged: true, StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+	}
+	layout := SessionMountLayout{
+		Sandbox: sandbox, HostOS: "linux", HostWorkspaceDir: workspace,
+		ContainerName: requestedName,
+	}
+	if isolated {
+		layout.NestingStorageVolume = "shared-images"
+	}
+	mainName, err := engine.StartDetached(t.Context(), layout)
+	require.NoError(t, err)
+	if requestedName != "" {
+		require.Equal(t, requestedName, mainName)
+	} else {
+		require.True(t, strings.HasPrefix(mainName, appName+"-"), "main name %q must use brand prefix %q", mainName, appName)
+	}
+	suffix := nestingSuffix(mainName)
+	sidecarName := appName + "-sc-" + suffix
+	tmpVol := appName + "-tmp-" + suffix
+	sockVol := appName + "-sock-" + suffix
+	networkName := appName + "-net-" + suffix
+
+	var sawSockCreate, sawTmpCreate, sawNetworkCreate, sawSidecarRun, sawMainRun, sawSidecarScript, sawMainNetwork bool
+	for _, call := range spy.calls {
+		if len(call.args) == 0 {
+			continue
+		}
+		switch call.args[0] {
+		case "volume":
+			if len(call.args) >= 3 && call.args[1] == "create" {
+				sawSockCreate = sawSockCreate || call.args[2] == sockVol
+				sawTmpCreate = sawTmpCreate || call.args[2] == tmpVol
+			}
+		case "network":
+			if len(call.args) >= 3 && call.args[1] == "create" && call.args[2] == networkName {
+				sawNetworkCreate = true
+			}
+		case "run":
+			names := genericFlagValues(call.args, "--name")
+			if len(names) != 1 {
+				continue
+			}
+			switch names[0] {
+			case sidecarName:
+				sawSidecarRun = true
+				if isolated {
+					joined := strings.Join(call.args, " ")
+					sawSidecarScript = strings.Contains(joined, appName+": timed out waiting for sidecar mTLS bundle") &&
+						strings.Contains(joined, appName+": warning: failed to loop-mount")
+				}
+			case mainName:
+				sawMainRun = true
+				if isolated {
+					sawMainNetwork = slices.Contains(call.args, "--network") && slices.Contains(call.args, networkName)
+				} else {
+					sawMainNetwork = slices.Contains(call.args, "--network=container:"+sidecarName)
+				}
+			}
+		}
+	}
+	require.True(t, sawSidecarRun, "sidecar run missing for %q", sidecarName)
+	require.True(t, sawMainRun, "main run missing for %q", mainName)
+	require.True(t, sawTmpCreate, "tmp volume %q was not created", tmpVol)
+	if isolated {
+		require.True(t, sawNetworkCreate, "network %q was not created", networkName)
+		require.True(t, sawSidecarScript, "isolated sidecar diagnostics must use %q prefix", appName)
+		require.False(t, sawSockCreate)
+	} else {
+		require.True(t, sawSockCreate, "socket volume %q was not created", sockVol)
+	}
+	require.True(t, sawMainNetwork, "main container network binding mismatch")
+
+	spy.calls = nil
+	require.NoError(t, engine.RemoveContainer(t.Context(), mainName))
+	var removedMain, removedSidecar, removedTmpVol, removedSockVol, removedNetwork, removedSharedImages bool
+	for _, call := range spy.calls {
+		if len(call.args) == 0 {
+			continue
+		}
+		switch call.args[0] {
+		case "rm":
+			removedMain = removedMain || slices.Contains(call.args, mainName)
+			removedSidecar = removedSidecar || slices.Contains(call.args, sidecarName)
+		case "volume":
+			if len(call.args) >= 3 && call.args[1] == "rm" {
+				removedTmpVol = removedTmpVol || slices.Contains(call.args, tmpVol)
+				removedSockVol = removedSockVol || slices.Contains(call.args, sockVol)
+				removedSharedImages = removedSharedImages || slices.Contains(call.args, "shared-images")
+			}
+		case "network":
+			if len(call.args) >= 3 && call.args[1] == "rm" && slices.Contains(call.args, networkName) {
+				removedNetwork = true
+			}
+		}
+	}
+	require.True(t, removedMain, "teardown must remove main container %q", mainName)
+	require.True(t, removedSidecar, "teardown must remove sidecar container %q", sidecarName)
+	require.True(t, removedTmpVol, "teardown must remove tmp volume %q", tmpVol)
+	if isolated {
+		require.True(t, removedNetwork, "teardown must remove network %q", networkName)
+		require.False(t, removedSharedImages, "teardown must not remove external image-store volume")
+	} else {
+		require.True(t, removedSockVol, "teardown must remove socket volume %q", sockVol)
+	}
 }

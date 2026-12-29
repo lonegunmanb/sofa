@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/scanner"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -109,32 +112,32 @@ func defaultCompilerCacheDir() string {
 func defaultCompilerCacheCandidates() []string {
 	var candidates []string
 	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
-		candidates = append(candidates, filepath.Join(base, "sofa", "tool-cache"))
+		candidates = append(candidates, filepath.Join(base, "nib", "tool-cache"))
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		candidates = append(candidates, filepath.Join(home, ".cache", "sofa", "tool-cache"))
+		candidates = append(candidates, filepath.Join(home, ".cache", "nib", "tool-cache"))
 	}
 	if accountID := os.Geteuid(); accountID >= 0 {
 		candidates = append(candidates, tempCompilerCacheDir(accountID))
 		candidates = append(candidates, tempCompilerCacheDirWithSuffix(accountID))
 	} else {
 		candidates = append(candidates,
-			filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-unknown-%d", os.Getpid())),
+			filepath.Join(os.TempDir(), fmt.Sprintf("nib-tool-cache-unknown-%d", os.Getpid())),
 		)
 	}
 	return slices.Compact(candidates)
 }
 
 func tempCompilerCacheDir(accountID int) string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d", accountID))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("nib-tool-cache-%d", accountID))
 }
 
 func tempCompilerCacheDirWithSuffix(accountID int) string {
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d-%d", accountID, os.Getpid()))
+		return filepath.Join(os.TempDir(), fmt.Sprintf("nib-tool-cache-%d-%d", accountID, os.Getpid()))
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("sofa-tool-cache-%d-%s", accountID, hex.EncodeToString(suffix[:])))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("nib-tool-cache-%d-%s", accountID, hex.EncodeToString(suffix[:])))
 }
 
 func normalizeGoVersion(raw string) string {
@@ -160,31 +163,94 @@ func defaultGoBuildFunc(ctx context.Context, dir string, env []string, args ...s
 	return nil
 }
 
+// legacyGoToolImports lists the aliases the historical wrapper injected. Existing stored inline
+// tools may still reference them without declaring an import, so each alias is re-injected only
+// when the user source actually uses it.
+var legacyGoToolImports = []struct {
+	alias string
+	path  string
+}{
+	{"_sofabytes", "bytes"},        // compat: legacy injected Go tool import alias
+	{"_sofacontext", "context"},    // compat: legacy injected Go tool import alias
+	{"_sofajson", "encoding/json"}, // compat: legacy injected Go tool import alias
+	{"_sofafmt", "fmt"},            // compat: legacy injected Go tool import alias
+	{"_sofaio", "io"},              // compat: legacy injected Go tool import alias
+	{"_sofaos", "os"},              // compat: legacy injected Go tool import alias
+	{"_sofapath", "path/filepath"}, // compat: legacy injected Go tool import alias
+	{"_sofasignal", "os/signal"},   // compat: legacy injected Go tool import alias
+	{"_sofastrings", "strings"},    // compat: legacy injected Go tool import alias
+	{"_sofasyscall", "syscall"},    // compat: legacy injected Go tool import alias
+}
+
 // GenerateGoToolWrapper wraps an inline go_tool source snippet into a standalone package main program.
 func GenerateGoToolWrapper(source string) string {
 	var b strings.Builder
 	b.WriteString(`package main
 
 import (
-	_sofabytes "bytes"
-	_sofacontext "context"
-	_sofajson "encoding/json"
-	_sofafmt "fmt"
-	_sofaio "io"
-	_sofaos "os"
-	_sofapath "path/filepath"
-	_sofasignal "os/signal"
-	_sofastrings "strings"
-	_sofasyscall "syscall"
-)
-
+	_nibbytes "bytes"
+	_nibcontext "context"
+	_nibjson "encoding/json"
+	_nibfmt "fmt"
+	_nibio "io"
+	_nibos "os"
+	_nibpath "path/filepath"
+	_nibsignal "os/signal"
+	_nibstrings "strings"
+	_nibsyscall "syscall"
 `)
+	writeLegacyGoToolImports(&b, source)
+	b.WriteString(")\n\n")
 	b.WriteString(source)
 	if !strings.HasSuffix(source, "\n") {
 		b.WriteByte('\n')
 	}
 	appendGoToolWrapperEpilogue(&b)
 	return b.String()
+}
+
+// writeLegacyGoToolImports re-injects the historical _sofa* aliases referenced by source without
+// an explicit import declaration, preserving compatibility with previously stored inline tools.
+func writeLegacyGoToolImports(b *strings.Builder, source string) {
+	used := goSourceIdentifiers(source)
+	declared := goSourceImportAliases(source)
+	for _, imp := range legacyGoToolImports {
+		if !used[imp.alias] || declared[imp.alias] {
+			continue
+		}
+		b.WriteString("\t" + imp.alias + " \"" + imp.path + "\"\n")
+	}
+}
+
+func goSourceIdentifiers(source string) map[string]bool {
+	identifiers := make(map[string]bool)
+	fset := token.NewFileSet()
+	file := fset.AddFile("tool-source.go", fset.Base(), len(source))
+	var s scanner.Scanner
+	s.Init(file, []byte(source), nil, 0)
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return identifiers
+		}
+		if tok == token.IDENT {
+			identifiers[lit] = true
+		}
+	}
+}
+
+func goSourceImportAliases(source string) map[string]bool {
+	aliases := make(map[string]bool)
+	file, err := parser.ParseFile(token.NewFileSet(), "tool-source.go", "package main\n"+source, parser.ImportsOnly)
+	if err != nil {
+		return aliases
+	}
+	for _, imp := range file.Imports {
+		if imp.Name != nil && imp.Name.Name != "" {
+			aliases[imp.Name.Name] = true
+		}
+	}
+	return aliases
 }
 
 func appendGoToolWrapperEpilogue(b *strings.Builder) {
@@ -208,75 +274,80 @@ type ToolResponse[T any] struct {
 }
 
 func appendGoToolWrapperMain(b *strings.Builder) {
+	// compat: legacy tool result environment variable fallback
 	b.WriteString(`
 func main() {
-	dec := _sofajson.NewDecoder(_sofaos.Stdin)
-	var raw _sofajson.RawMessage
+	dec := _nibjson.NewDecoder(_nibos.Stdin)
+	var raw _nibjson.RawMessage
 	if err := dec.Decode(&raw); err != nil {
-		_sofafmt.Fprintf(_sofaos.Stderr, "invalid JSON input: %v\n", err)
-		_sofaos.Exit(1)
+		_nibfmt.Fprintf(_nibos.Stderr, "invalid JSON input: %v\n", err)
+		_nibos.Exit(1)
 	}
 	var extra any
-	if err := dec.Decode(&extra); err != _sofaio.EOF {
-		_sofafmt.Fprintln(_sofaos.Stderr, "unexpected trailing tokens after JSON input")
-		_sofaos.Exit(1)
+	if err := dec.Decode(&extra); err != _nibio.EOF {
+		_nibfmt.Fprintln(_nibos.Stderr, "unexpected trailing tokens after JSON input")
+		_nibos.Exit(1)
 	}
-	trimmed := _sofabytes.TrimSpace(raw)
+	trimmed := _nibbytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		_sofafmt.Fprintln(_sofaos.Stderr, "stdin must contain a single JSON object")
-		_sofaos.Exit(1)
+		_nibfmt.Fprintln(_nibos.Stderr, "stdin must contain a single JSON object")
+		_nibos.Exit(1)
 	}
 
 	var input Input
-	objDec := _sofajson.NewDecoder(_sofabytes.NewReader(trimmed))
+	objDec := _nibjson.NewDecoder(_nibbytes.NewReader(trimmed))
 	objDec.DisallowUnknownFields()
 	if err := objDec.Decode(&input); err != nil {
-		_sofafmt.Fprintf(_sofaos.Stderr, "invalid input object: %v\n", err)
-		_sofaos.Exit(1)
+		_nibfmt.Fprintf(_nibos.Stderr, "invalid input object: %v\n", err)
+		_nibos.Exit(1)
 	}
 
-	ctx, stop := _sofasignal.NotifyContext(_sofacontext.Background(), _sofaos.Interrupt, _sofasyscall.SIGTERM)
+	ctx, stop := _nibsignal.NotifyContext(_nibcontext.Background(), _nibos.Interrupt, _nibsyscall.SIGTERM)
 	defer stop()
 
 	resp, err := Invoke(ctx, input)
 	if err != nil {
-		_sofafmt.Fprintf(_sofaos.Stderr, "invoke error: %v\n", err)
-		_sofaos.Exit(1)
+		_nibfmt.Fprintf(_nibos.Stderr, "invoke error: %v\n", err)
+		_nibos.Exit(1)
 	}
 
 	if resp.Accepted {
 		if len(resp.Issues) != 0 {
-			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must not contain issues")
-			_sofaos.Exit(1)
+			_nibfmt.Fprintln(_nibos.Stderr, "protocol error: accepted response must not contain issues")
+			_nibos.Exit(1)
 		}
 		if resp.Output == nil {
-			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: accepted response must include non-nil output")
-			_sofaos.Exit(1)
+			_nibfmt.Fprintln(_nibos.Stderr, "protocol error: accepted response must include non-nil output")
+			_nibos.Exit(1)
 		}
 	} else {
 		if resp.Output != nil {
-			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must not contain output")
-			_sofaos.Exit(1)
+			_nibfmt.Fprintln(_nibos.Stderr, "protocol error: rejected response must not contain output")
+			_nibos.Exit(1)
 		}
 		if len(resp.Issues) == 0 {
-			_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected response must contain at least one issue")
-			_sofaos.Exit(1)
+			_nibfmt.Fprintln(_nibos.Stderr, "protocol error: rejected response must contain at least one issue")
+			_nibos.Exit(1)
 		}
 		for _, issue := range resp.Issues {
-			if _sofastrings.TrimSpace(issue.Code) == "" || _sofastrings.TrimSpace(issue.Message) == "" {
-				_sofafmt.Fprintln(_sofaos.Stderr, "protocol error: rejected issue code and message must be non-empty")
-				_sofaos.Exit(1)
+			if _nibstrings.TrimSpace(issue.Code) == "" || _nibstrings.TrimSpace(issue.Message) == "" {
+				_nibfmt.Fprintln(_nibos.Stderr, "protocol error: rejected issue code and message must be non-empty")
+				_nibos.Exit(1)
 			}
 		}
 	}
 
-	if resultPath := _sofastrings.TrimSpace(_sofaos.Getenv("SOFA_TOOL_RESULT_PATH")); resultPath != "" {
+	resultPath := _nibstrings.TrimSpace(_nibos.Getenv("NIB_TOOL_RESULT_PATH"))
+	if resultPath == "" {
+		resultPath = _nibstrings.TrimSpace(_nibos.Getenv("SOFA_TOOL_RESULT_PATH"))
+	}
+	if resultPath != "" {
 		writeOutOfBandResult(resultPath, resp)
 		return
 	}
-	if err := _sofajson.NewEncoder(_sofaos.Stdout).Encode(resp); err != nil {
-		_sofafmt.Fprintf(_sofaos.Stderr, "encode response: %v\n", err)
-		_sofaos.Exit(1)
+	if err := _nibjson.NewEncoder(_nibos.Stdout).Encode(resp); err != nil {
+		_nibfmt.Fprintf(_nibos.Stderr, "encode response: %v\n", err)
+		_nibos.Exit(1)
 	}
 }
 `)
@@ -288,32 +359,32 @@ func appendGoToolWrapperOutOfBandResult(b *strings.Builder) {
 // payload never appears in stdout, and a same-directory rename guarantees the reader can never
 // observe a partially written file.
 func writeOutOfBandResult(resultPath string, resp any) {
-	tmp, err := _sofaos.CreateTemp(_sofapath.Dir(resultPath), "sofa-result-*.json")
+	tmp, err := _nibos.CreateTemp(_nibpath.Dir(resultPath), "nib-result-*.json")
 	if err != nil {
-		_sofafmt.Fprintf(_sofaos.Stderr, "create out-of-band result: %v\n", err)
-		_sofaos.Exit(1)
+		_nibfmt.Fprintf(_nibos.Stderr, "create out-of-band result: %v\n", err)
+		_nibos.Exit(1)
 	}
-	if err := _sofaos.Chmod(tmp.Name(), 0o644); err != nil {
+	if err := _nibos.Chmod(tmp.Name(), 0o644); err != nil {
 		_ = tmp.Close()
-		_ = _sofaos.Remove(tmp.Name())
-		_sofafmt.Fprintf(_sofaos.Stderr, "chmod out-of-band result: %v\n", err)
-		_sofaos.Exit(1)
+		_ = _nibos.Remove(tmp.Name())
+		_nibfmt.Fprintf(_nibos.Stderr, "chmod out-of-band result: %v\n", err)
+		_nibos.Exit(1)
 	}
-	if err := _sofajson.NewEncoder(tmp).Encode(resp); err != nil {
+	if err := _nibjson.NewEncoder(tmp).Encode(resp); err != nil {
 		_ = tmp.Close()
-		_ = _sofaos.Remove(tmp.Name())
-		_sofafmt.Fprintf(_sofaos.Stderr, "encode out-of-band result: %v\n", err)
-		_sofaos.Exit(1)
+		_ = _nibos.Remove(tmp.Name())
+		_nibfmt.Fprintf(_nibos.Stderr, "encode out-of-band result: %v\n", err)
+		_nibos.Exit(1)
 	}
 	if err := tmp.Close(); err != nil {
-		_ = _sofaos.Remove(tmp.Name())
-		_sofafmt.Fprintf(_sofaos.Stderr, "close out-of-band result: %v\n", err)
-		_sofaos.Exit(1)
+		_ = _nibos.Remove(tmp.Name())
+		_nibfmt.Fprintf(_nibos.Stderr, "close out-of-band result: %v\n", err)
+		_nibos.Exit(1)
 	}
-	if err := _sofaos.Rename(tmp.Name(), resultPath); err != nil {
-		_ = _sofaos.Remove(tmp.Name())
-		_sofafmt.Fprintf(_sofaos.Stderr, "publish out-of-band result: %v\n", err)
-		_sofaos.Exit(1)
+	if err := _nibos.Rename(tmp.Name(), resultPath); err != nil {
+		_ = _nibos.Remove(tmp.Name())
+		_nibfmt.Fprintf(_nibos.Stderr, "publish out-of-band result: %v\n", err)
+		_nibos.Exit(1)
 	}
 }
 `)
@@ -741,7 +812,7 @@ func (c *Compiler) buildIntoCache(
 	}
 	defer func() { _ = stagingRoot.Close() }()
 
-	goMod := fmt.Sprintf("module sofa.inline.tool\n\ngo %s\n", c.goVersion)
+	goMod := fmt.Sprintf("module nib.inline.tool\n\ngo %s\n", c.goVersion)
 	if err := writeTrustedFileInDir(stagingRoot, stagingDir, "go.mod", []byte(goMod), 0o600); err != nil {
 		return fmt.Errorf("write go.mod: %w", err)
 	}
@@ -953,7 +1024,7 @@ func (c *Compiler) lockForKey(key string) *sync.Mutex {
 
 func computeToolCacheKey(wrappedSource string, sortedDeps []string, targetOS, targetArch, goVersion string) string {
 	h := sha256.New()
-	_, _ = io.WriteString(h, "sofa-go-tool-cache-v1\x00")
+	_, _ = io.WriteString(h, "nib-go-tool-cache-v1\x00")
 	_, _ = io.WriteString(h, targetOS)
 	_, _ = io.WriteString(h, "\x00")
 	_, _ = io.WriteString(h, targetArch)

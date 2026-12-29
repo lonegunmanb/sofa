@@ -13,10 +13,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
 // GenericDinDSpec describes a DinD sidecar attached to a precreated network.
 type GenericDinDSpec struct {
+	// Brand controls generated sidecar names and diagnostics. Zero defaults to the engine brand.
+	Brand       brand.Config
 	SidecarName string
 	Backend     ContainerBackend
 	NetworkName string
@@ -62,6 +65,10 @@ func (e *PodmanEngine) StartSandboxDinDSidecar(ctx context.Context, spec Generic
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cfg := e.effectiveBrand(spec.Brand)
+	if strings.TrimSpace(spec.SidecarName) == "" {
+		spec.SidecarName = cfg.AppName + "-dind-" + uuid.NewString()[:12]
+	}
 	normalized, err := normalizeGenericDinDSpec(spec)
 	if err != nil {
 		return GenericDinDHandle{}, err
@@ -80,7 +87,7 @@ func (e *PodmanEngine) StartSandboxDinDSidecar(ctx context.Context, spec Generic
 		e.releaseGenericDinDAttempt(attempt)
 		return GenericDinDHandle{}, errors.New("DinD sidecar start was fenced before launch")
 	}
-	runArgs, err := buildGenericDinDSidecarRunArgs(normalized, bundle)
+	runArgs, err := buildGenericDinDSidecarRunArgs(normalized, bundle, cfg)
 	if err != nil {
 		e.abortGenericDinDStart(attempt, bundle.OuterHostDir)
 		return GenericDinDHandle{}, err
@@ -343,13 +350,13 @@ func isGenericPathWithin(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func buildGenericDinDSidecarRunArgs(spec GenericDinDSpec, bundle *SidecarTLSBundle) ([]string, error) {
+func buildGenericDinDSidecarRunArgs(spec GenericDinDSpec, bundle *SidecarTLSBundle, cfg brand.Config) ([]string, error) {
 	if bundle == nil || strings.TrimSpace(bundle.ServerHostDir) == "" {
 		return nil, errors.New("DinD sidecar TLS server directory is required")
 	}
 	serverTarget := NestingTLSServerDir(DefaultContainerRoot)
 	waitTicks := int(spec.StartupTimeout / (50 * time.Millisecond))
-	script := buildIsolatedSidecarScript(false, false, waitTicks)
+	script := buildIsolatedSidecarScriptFor(cfg, false, false, waitTicks)
 	args := []string{"run", "-d"}
 	if spec.Backend.OCIRuntime != "" {
 		args = append(args, "--runtime", spec.Backend.OCIRuntime)

@@ -94,10 +94,10 @@ type nodeContainerStartParams struct {
 	Expert2ToolsDir   string
 	Expert2StoreDir   string
 	Expert2ToolIPCDir string
-	// SofaRORootDir and SofaRWRootDir enable the dual security-domain root mount model when
+	// NibRORootDir and NibRWRootDir enable the dual security-domain root mount model when
 	// both are non-empty. They are the host roots of <execRoot>/sofa-ro and <execRoot>/sofa-rw.
-	SofaRORootDir string
-	SofaRWRootDir string
+	NibRORootDir string
+	NibRWRootDir string
 }
 
 // PluginPortForRole reports the container-side plugin listener of one harness role and the host
@@ -204,7 +204,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 
 		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
 	}
-	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
+	if strings.TrimSpace(p.NibRORootDir) != "" && strings.TrimSpace(p.NibRWRootDir) != "" {
 		target.HarnessMountByRole = harnessMountByRole
 		target.ContainerPluginDir = sandboxruntime.ContainerRWPluginDir
 		target.DualRoot = true
@@ -215,7 +215,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 }
 
 func validateNodeContainerMountBudget(p nodeContainerStartParams, engine sandboxruntime.Engine, harnessMountCount int) error {
-	if strings.TrimSpace(p.SofaRORootDir) != "" && strings.TrimSpace(p.SofaRWRootDir) != "" {
+	if strings.TrimSpace(p.NibRORootDir) != "" && strings.TrimSpace(p.NibRWRootDir) != "" {
 		budgetOpts := sandboxspec.DualRootMountBudgetOptions{
 			DistinctHarnesses:   harnessMountCount,
 			HasContainerNesting: p.Sandbox.ContainerNesting != nil,
@@ -322,8 +322,8 @@ func newNodeContainerSpec(
 		Expert2ToolsDir:        p.Expert2ToolsDir,
 		Expert2SessionStoreDir: p.Expert2StoreDir,
 		Expert2ToolIPCDir:      p.Expert2ToolIPCDir,
-		SofaRORootDir:          p.SofaRORootDir,
-		SofaRWRootDir:          p.SofaRWRootDir,
+		SofaRORootDir:          p.NibRORootDir,
+		SofaRWRootDir:          p.NibRWRootDir,
 	}
 	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
 		// The experts run concurrently with work/qc, so each needs its own loopback port.

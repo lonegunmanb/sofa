@@ -209,7 +209,7 @@ func (r *WorkerRunner) validateWorkArtifacts(ctx context.Context, st *runState) 
 	if len(st.artifactDecls) == 0 {
 		return NodeOutcome{}, loopNext, nil
 	}
-	_, artIssues, artErr := artifact.Validate(st.roots.artifactsDir, st.artifactDecls)
+	_, artIssues, artErr := artifact.ValidateWithOptions(st.roots.artifactsDir, st.artifactDecls, artifact.ValidationOptions{ArtifactsRoot: st.promptPathLayout().artifactsRoot})
 	if artErr != nil {
 		outcome, failErr := failedOutcome(artErr)
 		return outcome, loopReturn, failErr

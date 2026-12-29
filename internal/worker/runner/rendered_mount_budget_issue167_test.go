@@ -189,7 +189,7 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 		QCHarness:        &harnessspec.HarnessConfig{Name: "qc"},
 	}
 
-	// Default rootful store: src/** control fits at 3981 and the approved extra mount overflows.
+	// Default rootful store: src/** control fits at 3985 and the approved extra mount overflows.
 	defaultControlBytes := issue167RenderedMountBytes(t, params, workHarnessDir, qcHarnessDir)
 	require.Equal(t, 3996, defaultControlBytes, "default rootful named-volume backing paths and Driver=local must be charged")
 	defaultExpanded := params
@@ -197,7 +197,7 @@ func TestIssue167_RenderedMountBudgetCountsNerdctlNestingVolumes(t *testing.T) {
 	require.Equal(t, 4258, issue167RenderedMountBytes(t, defaultExpanded, workHarnessDir, qcHarnessDir))
 
 	// Configured nerdctl volume store: the two nesting backing paths add 152 bytes. An explicit
-	// empty static scope still fits at 3630, but approving src/** moves the rendered label to 4133.
+	// empty static scope still fits at 3634, but approving src/** moves the rendered label to 4137.
 	nerdctlTOML := filepath.Join(base, "nerdctl.toml")
 	require.NoError(t, os.WriteFile(nerdctlTOML, []byte(fmt.Sprintf(
 		"data_root = %q\nnamespace = %q\n",
@@ -583,8 +583,8 @@ func TestIssue167_DualRootKataDuoPrevEpochNestingBudget(t *testing.T) {
 		Expert2ToolsDir:   filepath.Join(sofaRO, "tools", NodeExpert2Role),
 		Expert2StoreDir:   filepath.Join(sofaRW, "session-store", NodeExpert2Role),
 		Expert2ToolIPCDir: filepath.Join(sofaRW, "tool-ipc", NodeExpert2Role),
-		SofaRORootDir:     sofaRO,
-		SofaRWRootDir:     sofaRW,
+		NibRORootDir:      sofaRO,
+		NibRWRootDir:      sofaRW,
 	}
 
 	baseBytes := issue167RenderedMountBytesWithExperts(t, params, workHarnessDir, workHarnessDir, expert1HarnessDir, expert2HarnessDir)

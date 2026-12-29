@@ -29,6 +29,11 @@ const (
 	DefaultMaxEntries = 20000
 
 	verifiedMarkerFile = ".verified.sha256"
+
+	// pluginDirEnv is the primary environment variable searched for local harness plugins.
+	pluginDirEnv = "NIB_PLUGIN_DIR"
+	// compat: legacy plugin search path
+	legacyPluginDirEnv = "SOFA_PLUGIN_DIR"
 )
 
 // Platform identifies a target harness plugin OS/architecture pair.
@@ -205,7 +210,10 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 	if dir := strings.TrimSpace(opts.PluginDir); dir != "" {
 		bases = append(bases, dir)
 	}
-	if envDir, ok := lookupEnv("SOFA_PLUGIN_DIR"); ok && strings.TrimSpace(envDir) != "" {
+	if envDir, ok := lookupEnv(pluginDirEnv); ok && strings.TrimSpace(envDir) != "" {
+		bases = append(bases, strings.TrimSpace(envDir))
+	}
+	if envDir, ok := lookupEnv(legacyPluginDirEnv); ok && strings.TrimSpace(envDir) != "" {
 		bases = append(bases, strings.TrimSpace(envDir))
 	}
 	if workDir := strings.TrimSpace(opts.WorkingDir); workDir != "" {

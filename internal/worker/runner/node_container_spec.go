@@ -192,6 +192,7 @@ func BuildSofaNodeContainerMounts(spec SofaNodeContainerSpec) []sandboxruntime.B
 // legacy per-subtree system mounts while the deduplicated harness slots remain separate.
 func BuildManagedContainerSpec(s SofaNodeContainerSpec) sandboxruntime.ManagedContainerSpec {
 	spec := sandboxruntime.ManagedContainerSpec{
+		Brand:                brand.DefaultSofa(),
 		ContainerName:        s.ContainerName,
 		Sandbox:              s.Sandbox,
 		HostOS:               s.HostOS,
@@ -278,14 +279,14 @@ func dualRootSystemMounts(s SofaNodeContainerSpec) []sandboxruntime.BindMount {
 	if strings.TrimSpace(s.SofaRORootDir) != "" {
 		mounts = append(mounts, sandboxruntime.BindMount{
 			Source:   s.SofaRORootDir,
-			Target:   sandboxruntime.ContainerSofaRORoot,
+			Target:   sandboxruntime.ContainerNibRORoot,
 			ReadOnly: true,
 		})
 	}
 	if strings.TrimSpace(s.SofaRWRootDir) != "" {
 		mounts = append(mounts, sandboxruntime.BindMount{
 			Source:   s.SofaRWRootDir,
-			Target:   sandboxruntime.ContainerSofaRWRoot,
+			Target:   sandboxruntime.ContainerNibRWRoot,
 			ReadOnly: false,
 		})
 	}
