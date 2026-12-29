@@ -1,11 +1,13 @@
 # `nib` — domain-agnostic distributed DAG substrate
 
-`nib` is the reusable half of `sofa`: a distributed, human-in-the-loop DAG workflow substrate built
-on `golden`, Dapr Actors and a zero-credential blob plane. It carries **no software-factory or
-research domain model**. Products such as `sofa` and `r42` keep their own HCL blocks, schemas and
-node executors and import `nib/...` for everything else.
+`nib` is the reusable substrate extracted from `sofa`: a distributed, human-in-the-loop task and
+DAG work-plane built on Dapr Actors, a zero-credential blob plane, and a domain-agnostic worker. It
+carries **no software-factory or research domain model**. Products such as `sofa` and `r42` keep
+their own HCL blocks, schemas, planners and node executors and share `nib` for everything else.
 
-Import path: `github.com/lonegunmanb/sofa/nib/...`.
+- **Current monorepo import path:** `github.com/lonegunmanb/sofa/nib/...`
+- **Standalone extraction path:** `github.com/lonegunmanb/nib/...` (the `nib/` tree is already
+  self-contained; `go run ./scripts/verify-nib-standalone.go` proves it can be cut out as one module)
 
 ## Dependency firewall
 
@@ -15,17 +17,19 @@ Import path: `github.com/lonegunmanb/sofa/nib/...`.
 
 ```bash
 go run ./cmd/nibboundary ./nib/...
-go list -deps ./nib/examples/minimal_domain | grep 'sofa/internal' # must print nothing
+go list -deps ./nib/examples/checkpoint_failover | grep 'sofa/internal' # must print nothing
 ```
 
 `[NIB002]` additionally forbids HCL/DAG libraries inside `nib/`, and `[NIB003]` locks the physical
 standalone boundary: `nib/**` may import only `github.com/lonegunmanb/sofa/nib/...` from the sofa
 module (never `sofa/internal`, `sofa/cmd`, `sofa/tools`, or `sofa/pkg`). The AgentHarness wire
-contract lives in `nib/proto/nib/harness/v2/harness.proto` (`nib.harness.v2`), with independent
-thin-forwarder SDKs in `nib/sdk/{go,python,typescript}` (`nib/sdk/go` has its own `go.mod`) and the
-black-box verifier in `nib/harness/verify`. A downstream module depends on `nib` exactly as an
-external consumer would, and `nib/` can be split into its own repository without touching a single
-import inside it.
+contract lives in `nib/proto/nib/harness/v2/harness.proto` (`nib.harness.v2`), mirrored by the
+TypeScript SDK copy in `nib/sdk/typescript/proto/nib/harness/v2/harness.proto`; both use
+`option go_package = "github.com/lonegunmanb/nib/sdk/go/harnessv2;harnessv2"`. Independent
+thin-forwarder SDKs live in `nib/sdk/{go,python,typescript}` (`nib/sdk/go` has its own `go.mod`) and
+the black-box verifier in `nib/harness/verify`. The executor plugin wire contract lives in
+`nib/proto/nib/executor/v1/executor.proto` (`nib.executor.v1`, generated Go package
+`nib/pkg/nibexecutor/v1`).
 
 ## Layer map
 
@@ -33,13 +37,13 @@ import inside it.
 
 | Layer | Packages | Responsibility |
 | :--- | :--- | :--- |
-| **L0 infrastructure** | `brand`, `protocol`, `redact`, `blob` (+ `presigned`, `s3`), `daprhost`, `actor/relay`, `actorrt`, `actorspec`, `specgen`, `sched`, `sysinfo`, `devicehealth`, `spec`, `config`, `module`, `variableschema`, `gitx` | Product prefixes, wire types, secret scrubbing, local/S3/presigned blob stores, Dapr host, model-driven actor runtime, multidimensional/GPU/taint scheduler, hardware probing, shared HCL spec primitives, Git branch identities |
-| **L1 execution & tools** | `plan`, `checkpoint`, `artifact`, `sandbox/*`, `harness/*`, `provider`, `mcp/*`, `tool/*`, `hcloverride` | `.sofaplan` archives, blob checkpoint envelopes, artifact packing/import, multi-runtime sandboxes, plugin harness runtime/installers, model providers, MCP surfaces, out-of-band tool IPC |
-| **L2 cluster & session** | `actor/registry`, `session`, `worker/executor`, `worker/daemon` | `ProcessRegistryActor` slot scheduling, generic session gates/diary/watchdog/recovery, the worker execution SPI, the worker daemon (leases, heartbeat, self-fence, pause, sidecar, logs) |
-| **L3 orchestration & control plane** | `actor/node`, `actor/run`, `actor/mcpjournal`, `server`, `mcpserver` | `NodeActor` epoch fences, checkpoints, decisions/interjections and cooperative pause; `RunActor` DAG advance, dynamic expansion, `after` chains, reminders and promotion; the REST/WS/MCP control-plane shell |
+| **L0 foundation** | `brand`, `model`, `protocol`, `redact`, `blob` (+ `presigned`, `s3`), `checkpoint`, `daprhost`, `actor/relay`, `actorrt`, `actorspec`, `specgen`, `sched`, `sysinfo`, `devicehealth`, `spec`, `grpcutf8`, `internal/jsoncodec` | Product prefixes, zero-dependency task/plugin/run models, cross-actor handoff protocol, secret scrubbing, content-verified local/S3/presigned blob storage, checkpoint envelopes, Dapr host management, model-driven actor runtime and codegen frontend, multidimensional/GPU/taint scheduler, hardware probing, shared spec primitives, protobuf UTF-8 sanitization |
+| **L1 execution & tools** | `artifact`, `sandbox/spec`, `sandbox/runtime`, `harness` (+ `installer`, `runtime`, `spec`, `verify`), `provider`, `mcp`, `tool/gotool`, `tool/runtime`, `llmproxy`, `turnrt`, `plugin/installer`, `pkg/nibexecutor/v1`, `contracts/*` | Artifact specs/pins, multi-runtime sandboxes (Podman/Docker/nerdctl/katacontainer/gvisor, dual-root mounts, RSA-4096 sidecar mTLS, Git adapter seam), AgentHarness runtime/installers/verifier, model-provider retry policy, MCP config model, Go-tool compilation/caching and out-of-band tool IPC, per-attempt LLM proxy, controlled state-machine runtime, versioned plugin trust/cache, generated executor gRPC types, and formal actor/TurnGate/WorkerState specs |
+| **L2 cluster & session** | `actor/registry` (+ `domain`), `actor/task` (+ `domain`), `actor/depgate` (+ `domain`, `runtime`), `actor/gen/{registry,task}`, `session` (+ `gen/turngate`), `worker`, `worker/executor` (+ `container`, `grpccontrol`, `process`), `worker/gen/workerstate`, `worker/daemon`, `worker/secrets`, `client` | Generated `ProcessRegistryActor` and `TaskActor` with their pure domains, dependency gate, session gate/diary/watchdog/redaction, standalone `TaskWorker`, unified `TaskExecutor` SPI, generated `TaskWorker` state machine, log archival and secret resolution, typed Go HTTP/WebSocket client |
+| **L3 control plane & entrypoints** | `server`, `webui`, `web`, `cmd/nib`, `examples/checkpoint_failover` | Standalone HTTP/WebSocket work-plane server and actor host assembly, embedded Vue 3 UI, the `nib server` / `nib worker` / `nib wait` / `nib harness verify` CLI, and the real three-process checkpoint/failover example |
 
-`nib/examples/minimal_domain` is a complete L0→L3 assembly in one process; see
-[`examples/minimal_domain`](./examples/minimal_domain).
+`nib/examples/checkpoint_failover` is the canonical standalone reference; see
+[`examples/checkpoint_failover`](./examples/checkpoint_failover).
 
 ## AgentHarness plugins and TurnGate (Stage 14)
 
@@ -56,8 +60,8 @@ and locks the standalone boundary:
   `verification/tla/generated/proofs.lock.json`. Regression coverage lives in
   `nib/session/turn_gate_regression_test.go` and runs with `-tags with_tla`; never pass `--force`
   for routine verification.
-- **Five-plugin acceptance:** `nib/harness/verify` provides phase-1 static audit and phase-2
-  mock-LLM chaos verification (`go run ./cmd/nib harness verify <plugin>`), unified in
+- **Plugin acceptance:** `nib/harness/verify` provides phase-1 static audit and phase-2 mock-LLM
+  chaos verification (`go run ./nib/cmd/nib harness verify <plugin>`), unified in
   `nib/harness/verify/all_plugins_verify_test.go`.
 - **Boundary gates:** `go run ./cmd/nibboundary ./nib/...` enforces `[NIB001]`–`[NIB003]`;
   `go run ./cmd/hookspurity ./internal/... ./nib/...` enforces pure domain packages.
@@ -68,76 +72,341 @@ A product supplies its domain; `nib` supplies orchestration. The seams below are
 
 | Seam | Package | What a product provides |
 | :--- | :--- | :--- |
-| `brand.Config` | `nib/brand` | `AppName`, `PubSubName`, `EnvVarPrefix`, `PlanExtension`, `ToolPrefix`, container root, branch namespaces (`brand.DefaultSofa()` is only a default). |
-| HCL blocks / planner | `golden` + `nib/plan` | Custom `golden.RegisterBlock` types and a planner that freezes them into `plan.Plan`/`NodeSpec` inside a `.sofaplan` (or product-suffixed) archive. |
-| `executor.NodeExecutor` | `nib/worker/executor` | `ExecuteNode(ctx, ExecuteNodeRequest, ExecutionEnv) (ExecuteNodeResult, error)`: run one epoch of one node, raise `DecisionRequest`, yield on `ExecutionEnv.PauseRequested`, write checkpoints/artifacts. |
-| `daprhost.NewActorStateManager` | `nib/daprhost` | Bind each actor to a daprhost-managed Dapr client. Pass `nil` to select `actorrt.MemHarness`, which is what the E2E example does. |
-| `executor.NodeControlPlane` | `nib/worker/executor` | Epoch-fenced worker→actor callbacks: checkpoint lifecycle, interjection drain, branch registration, board messages. A Dapr stub exists for distributed workers; `miniControlPlane` shows the in-process form. |
-| `node.WorkerDispatcher` | `nib/actor/node` | Route `start_node` / `abort_node` / `pause_node` to the selected worker app (Dapr service invocation in production). |
-| `node.RunNotifier` | `nib/actor/node` | Deliver `NodeEventNotification` to the owning `RunActor` and return the `protocol.AckVerdict` driving the node outbox. |
-| `run.RunHooks` | `nib/actor/run` | Evaluate product HCL at Apply time: `EvalReadyWorker`, `EvalAfterChain`, dynamic expansion, outputs, domain callbacks. Embed `run.NoopRunHooks` and override only what the DSL needs. |
-| `run.NodeController` / `run.MergeController` | `nib/actor/run` | Talk to node/merge hosts (Dapr client stubs in distributed mode). |
-| `executor.GitAdapter` | `nib/worker/executor` | The host Git boundary. A non-Git product may return opaque commit tokens and implement `AnchorBranchAtCommit` as a no-op, exactly like `stubGitAdapter`. |
-| `artifact.Service` / `blob.Store` | `nib/artifact`, `nib/blob` | Artifact publication and checkpoint/plan storage. `LocalStore` runs everything in memory/on disk; S3/presigned stores keep workers credential-free. |
-| `server.Backend` | `nib/server` | The REST/WS shell's view of Run/Node/decision/config state. Implement it over local actors (`miniBackend`) or use `server.NewDaprBackend` for real Actors. |
-| `daemon.Options` reporters | `nib/worker/daemon` | `NodeResultReporter`, registry client, blob store, sidecar manager. Owns lease release, logs, pause flags and `NodeOutcome` delivery. |
+| `brand.Config` | `nib/brand` | `AppName`, `PubSubName`, `EventTopicPrefix`, `EnvVarPrefix`, `PlanExtension`, `ToolPrefix`, `ContainerRootDir`. Zero values default to `brand.DefaultNib()`; `sofa` injects `brand.DefaultSofa()`, and `r42` defines its own brand without forking `nib/brand`. |
+| `model.TaskSpec` / `OwnerRef` | `nib/model` | Pure-Go task description submitted to `nib server`: owner namespace, executor name, optional pinned `ExecutorRef` / `HostHelperRefs` (`PluginRef`) modeled and validated by the contract (`ExecutorRef.Source` is forwarded as `ExecutorSource` for registry matching; runtime resolution and activation are deferred to Stage 18 Track B), resources, payload, inputs, secret refs, dependencies and run metadata. |
+| `executor.TaskExecutor` | `nib/worker/executor` | `Execute(ctx, AssignedTask, Runtime) (Outcome, error)`; optional `InteractiveExecutor` for side-channel streams. `Runtime` exposes checkpoints, artifacts, events, decisions, secrets, sandbox and host helpers. External executors speak `nib.executor.v1` (`nib/pkg/nibexecutor/v1`) and are launched with `--executor-plugin`. |
+| `daprhost.NewActorStateManager` / `daprhost.Options` | `nib/daprhost` | Bind each actor to a managed Dapr client, or launch an embedded `daprd` + `scheduler`. Pass `nil` to select `actorrt.MemHarness` in tests. |
+| `registry.Options` / `ProcessRegistryActor` | `nib/actor/gen/registry`, `nib/actor/registry` | Slot scheduling (wontonsched dimensions/GPU/taints), liveness and drain, durable outbox, and dynamic executor-source matching (`AllowedExecutorSources` / `ExecutorSource`). |
+| `task` DTOs / `TaskActor` | `nib/actor/task`, `nib/actor/gen/task` | Task submission, checkpoints, decisions/interjections, pause/resume/cancel, terminal receipts, artifact pins and dependency transitions. |
+| `worker.Options` / `TaskWorker` | `nib/worker` | Standalone worker runtime: lease/heartbeat, executor registry, sandbox policy, secret resolution, host-helper dispatch, blob/checkpoint/artifact wiring and graceful shutdown. |
+| `sandboxruntime.GitAdapter` | `nib/sandbox/runtime` | The host Git boundary. A non-Git product may return opaque commit tokens and implement `AnchorBranchAtCommit` as a no-op; `sofa` supplies the real Git adapter through its host helper/executor plugin. |
+| `artifact.Service` / `blob.Store` / `checkpoint` | `nib/artifact`, `nib/blob`, `nib/checkpoint` | Artifact packing/pinning, content-verified blob storage (local, S3, presigned) and two-phase checkpoint envelopes. |
+| `server` client seams | `nib/server` | `TaskClient`, `TaskDepsClient`, `DepGateClient`, `RegistryClient`, `WorkerInvoker` and `WorkerInteractInvoker`; the server assembles `TaskActor`/`ProcessRegistryActor` and serves REST/WS plus `nib/webui`. |
+| `client.Client` | `nib/client` | Typed Go HTTP/WebSocket SDK for `nib server` (submit/query/wait tasks, decisions, events and WS watches). |
+| `harness/runtime` | `nib/harness/runtime` | Host-side AgentHarness session bridge, `hashicorp/go-plugin` AutoMTLS gRPC client, container/exec/host runners and per-attempt LLM proxy. |
+| `plugin/installer` | `nib/plugin/installer` | Library seam for versioned plugin trust policy, normalized source path-segment allowlist, SHA-256 cache and verified extraction for pinned `model.PluginRef` releases (not yet wired into the static `nib worker` CLI). |
+
+## Shared `nib` cluster (`sofa` + `r42`)
+
+The intended production shape is one shared, product-neutral `nib` cluster: start `nib server` and
+one or more `nib worker` processes first, then let each upper control plane (`sofa`, `r42`, ...)
+register work onto the same pool. `nib` owns scheduling, retries, checkpoints, artifacts, events,
+decisions and the WebUI; the control planes own their HCL schemas, planners, domain models and
+executor plugins.
+
+### 1. Start one cluster (shared discovery, scheduler and blob plane)
+
+A `nib server` and a `nib worker` form one cluster only when they share the same Dapr discovery
+state: the same external Dapr scheduler (`--external-scheduler`) and the same name-resolution
+SQLite database (`--name-resolution-db`). The server and worker must also share the blob store
+(`--blob-dir`) when they run on the same host, because each process has its own `--state-dir`.
+The dual-mode integration test (`tests/integration/sofa_dual_mode_test.go`) is the canonical
+reference for this one-host topology: it starts one shared scheduler with
+`daprhost.NewManager(daprhost.Options{AppID: "dual-mode-scheduler", AppPort: 0, ...})`, passes
+`SchedulerAddress()` to both processes, and points both at the same name-resolution DB and blob
+directory. For a multi-host deployment, use an external Dapr control plane and shared storage;
+`--redis-host` adds shared Pub/Sub but does not replace the shared scheduler/discovery DB.
+
+Shared setup (run once). Start ONE shared Dapr scheduler separately (for example via
+`nib/daprhost` as in the dual-mode test, or your external Dapr control plane), then use the same
+three exported environment variables in both server and worker shells:
+
+```bash
+# Build the CLI once (or use `go run ./nib/cmd/nib ...`).
+go build -o /tmp/nib ./nib/cmd/nib
+
+# Override NIB_SCHEDULER_ADDR if the shared scheduler is not on the default example port.
+export NIB_SCHEDULER_ADDR="${NIB_SCHEDULER_ADDR:-127.0.0.1:50001}"
+export NIB_NR_DB="$PWD/.nib-cluster/nameresolution.db"
+export NIB_BLOB_DIR="$PWD/.nib-cluster/blobs"
+
+mkdir -p "$PWD/.nib-cluster"
+cat > "$PWD/.nib-cluster/principals.json" <<'JSON'
+[
+  {"id": "sofa-controller", "token": "sofa-nib-token", "role": "controller", "namespaces": ["sofa"]},
+  {"id": "r42-controller",  "token": "r42-nib-token",  "role": "controller", "namespaces": ["r42"]},
+  {"id": "cluster-reader",  "token": "reader-token",   "role": "readonly",   "namespaces": ["*"]}
+]
+JSON
+```
+
+Shell A — shared control plane (leave running). Export the same `NIB_SCHEDULER_ADDR`, `NIB_NR_DB`
+and `NIB_BLOB_DIR` in this shell:
+
+```bash
+/tmp/nib server \
+  --listen 127.0.0.1:8080 \
+  --state-dir "$PWD/.nib-cluster/server" \
+  --app-id nib-server \
+  --auth-principals-file "$PWD/.nib-cluster/principals.json" \
+  --external-scheduler "$NIB_SCHEDULER_ADDR" \
+  --name-resolution-db "$NIB_NR_DB" \
+  --blob-dir "$NIB_BLOB_DIR"
+```
+
+Shell B — domain-agnostic worker (start after Shell A is listening). Export the same
+`NIB_SCHEDULER_ADDR`, `NIB_NR_DB` and `NIB_BLOB_DIR`, and use a distinct `--state-dir`:
+
+```bash
+/tmp/nib worker \
+  --id worker-1 \
+  --app-id nib-worker-1 \
+  --state-dir "$PWD/.nib-cluster/worker-1" \
+  --external-scheduler "$NIB_SCHEDULER_ADDR" \
+  --name-resolution-db "$NIB_NR_DB" \
+  --blob-dir "$NIB_BLOB_DIR" \
+  --allow-host-sandbox \
+  --executor-plugin /path/to/sofa-executor \
+  --executor-plugin /path/to/r42-executor \
+  --host-helper-plugin git-credential=/path/to/sofa-executor \
+  --host-helper-legacy-git-scope \
+  --secret-allowed-namespaces sofa,r42
+```
+
+- `--executor-plugin` is repeatable/comma-separated (env `NIB_WORKER_EXECUTOR_PLUGINS`) and
+  launches each configured local `nib.executor.v1` binary at worker startup. Each plugin performs
+  the handshake and advertises the exact executor names it serves; the worker registers those
+  names and dispatches a task by its `TaskSpec.Executor` name. One process is launched per
+  configured binary per worker; the CLI does not create a separate process per tenant namespace.
+- `--host-helper-plugin <name>=<binary>` is repeatable/comma-separated (env
+  `NIB_WORKER_HOST_HELPER_PLUGINS`) and registers static trusted host helpers. The helper name
+  must match `^[a-z0-9][a-z0-9-]{0,63}$`; a task requests it through its host-helper secret refs,
+  and the host invokes `<binary> host-helper <name>` without allowing arbitrary arguments.
+- `--host-helper-legacy-git-scope` is only for existing `sofa` `TokenRef` / `SSHKeyRef` Git
+  credential refs that still use the legacy `git_cred_helper` secret scope. New helpers use the
+  default `host_helper` scope.
+- `--secret-allowed-namespaces sofa,r42` authorizes host secret resolution for those
+  `Owner.Namespace` values; `--secret-shared-sources` opts specific host secret sources into
+  cross-namespace sharing.
+- `--allow-host-sandbox` advertises host-mode sandbox capability. It is required when tasks use
+  `sandbox.runtime = "host"` (the `sofa` dual-mode workflow does); omit it for clusters that only
+  run container sandboxes.
+- `--server-url` / `--server-token` are optional distributed blob-presigning settings; they are
+  not how a worker joins the cluster. A worker joins through the shared Dapr scheduler and
+  name-resolution DB. For multi-host deployments, also configure shared Pub/Sub with
+  `--redis-host` (and optional `--redis-password`, `--redis-tls`) on both server and workers, or
+  use an external Dapr control plane. `--dev` permits tokenless loopback only.
+
+### 2. Namespace authentication and isolation
+
+`nib server --api-token` creates the legacy wildcard admin principal (`namespaces: ["*"]`). For a
+shared cluster, use `--auth-principals-file` (env `NIB_AUTH_PRINCIPALS_FILE`) with JSON principals:
+
+```json
+[
+  {"id": "sofa-controller", "token": "...", "role": "controller", "namespaces": ["sofa"]},
+  {"id": "r42-controller",  "token": "...", "role": "controller", "namespaces": ["r42"]},
+  {"id": "cluster-reader",  "token": "...", "role": "readonly",   "namespaces": ["*"]}
+]
+```
+
+Roles are `admin`, `controller` and `readonly`. The `namespaces` allowlist is enforced against
+`TaskSpec.Owner.Namespace` on REST/WebSocket operations, so `sofa` tokens can only submit and read
+`sofa` tasks while `r42` tokens are confined to `r42` tasks. Workers join the shared control plane
+through the shared Dapr scheduler/discovery state and resolve secrets only for namespaces allowed
+by `--secret-allowed-namespaces`. The same namespace is also the unit for sandbox policies and
+blob key enforcement.
+
+### 3. How `sofa` and `r42` share one pool
+
+1. **Start `nib` first:** `nib server` uses `brand.DefaultNib()` for any zero-value brand
+   (`AppName: "nib"`, `PubSubName: "nib-pubsub"`, `EventTopicPrefix: "nib"`, `EnvVarPrefix:
+   "NIB_VAR_"`, `PlanExtension: ".nibplan"`, `ToolPrefix: "nib_"`, `ContainerRootDir: "/.nib"`).
+   `sofa` explicitly injects `brand.DefaultSofa()` at its own boundaries and `r42` injects its own
+   `brand.Config`, so neither product renames the other's Dapr components, pubsub topics, env
+   prefixes or container roots.
+2. **Submit `model.TaskSpec`s:** both control planes submit to the same `nib server` (via
+   `nib/client` or REST/WS), setting `Owner.Namespace` to `"sofa"` or `"r42"`, `Executor` to the
+   product executor name, and optional `ExecutorRef` / `HostHelperRefs`. Product HCL,
+   `.sofaplan`/`.r42plan` archives and DAG planning remain in the control planes; only the neutral
+   task contract crosses the boundary.
+3. **Join `sofa` with its own namespace-scoped `NIB_API_TOKEN`:** run `sofa server --nib-endpoint
+   http://127.0.0.1:8080` with `NIB_API_TOKEN` set to the `sofa-controller` principal's token and
+   point `--blob-dir` at the shared blob directory when `sofa` and `nib` are co-located:
+
+   ```bash
+   export NIB_API_TOKEN="sofa-nib-token"   # token for the sofa-controller principal above
+   export SOFA_API_TOKEN="sofa-api-token"
+   /tmp/sofa server --dev \
+     --listen 127.0.0.1:8090 \
+     --state-dir "$PWD/.sofa-state" \
+     --blob-dir "$NIB_BLOB_DIR" \
+     --api-token "$SOFA_API_TOKEN" \
+     --nib-endpoint http://127.0.0.1:8080
+   ```
+
+   `sofa` does not launch a local worker in `--nib-endpoint` mode; its tasks run on the shared
+   `nib worker` pool.
+4. **Submit `r42` work with its own principal:** `r42` talks to the same `nib server` with the
+   `r42-controller` token and sets `Owner.Namespace = "r42"`. Map `R42_NIB_TOKEN` to that
+   principal's token before running the example:
+
+   ```bash
+   export R42_NIB_TOKEN="r42-nib-token"
+   ```
+
+   Then submit with `nib/client`:
+
+   ```go
+   c := client.New("http://127.0.0.1:8080", os.Getenv("R42_NIB_TOKEN"))
+   resp, err := c.SubmitTask(ctx, model.TaskSpec{
+       TaskID:     "r42-demo-1",
+       Owner:      model.OwnerRef{Namespace: "r42", Kind: "r42.node", ID: "run-demo"},
+       Executor:   "r42.demo.v1",
+       Generation: 1,
+       Payload:    json.RawMessage(`{}`),
+   }, client.SubmitTaskOptions{})
+   ```
+
+   `nib/client` fills the submit window (`issued_at`/`submit_deadline`) automatically. The
+   `r42-controller` principal cannot submit `sofa` tasks, and the `sofa-controller` principal
+   cannot submit `r42` tasks.
+5. **Route by advertised executor name:** `ProcessRegistryActor` matches the task's `Executor`
+   (and optional `ExecutorSource` against a worker's `AllowedExecutorSources`) against the
+   executor names advertised by each worker's `--executor-plugin` handshakes. A `sofa` task lands
+   only on a worker advertising the `sofa` executor; an `r42` task likewise. The current CLI
+   launches the configured local plugin binaries and dispatches by advertised executor name.
+6. **Use the neutral client surface:** both products can use `nib/client` (Go) or the REST/WS API
+   for task submission, decisions, artifact downloads, event watches and worker projections.
+   `nib server` embeds `nib/webui` for cluster-wide observation, filtered by namespace.
+
+### 4. Versioned plugin selection: current contract vs. deferred wiring
+
+The current `nib worker` CLI is the static launcher described above. It does **not** yet consume
+`TaskSpec.ExecutorRef` or `TaskSpec.HostHelperRefs` to select, pin, download, verify, or launch a
+versioned plugin binary, and it does not spawn one plugin process per `(tenant namespace, executor)`
+identity. `nib/model.PluginRef` and `nib/plugin/installer` define the immutable cross-platform
+`(source, version, os_arch -> sha256)` model, normalized source allowlist, and verified cache, and
+`TaskSpec.ExecutorRef.Source` is forwarded as `ExecutorSource` for registry-side source matching.
+The following remain deferred to Stage 18 Track B (`303a`–`305`) and must not be assumed by
+operators today:
+
+- runtime version resolution or pinned `ExecutorRef` binary selection by the worker;
+- dynamic activation of `HostHelperRefs` (only static `--host-helper-plugin` registrations are
+  invoked today);
+- per-namespace plugin process pools and source-aware runtime wiring;
+- cryptographic plugin signing (current trust is the source allowlist plus mandatory SHA-256).
+
+Use `--executor-plugin` with local binaries and `--host-helper-plugin` with static helpers for
+working commands today.
+
+The static routing contract is directly testable: launch one worker with two local fixture
+executors advertising distinct names (for example `sofa.demo.v1` and `r42.demo.v1`), then submit a
+task from each namespace with the corresponding `TaskSpec.Executor`. The worker advertises both
+names and dispatches each task to the matching fixture; existing coverage for multiple advertised
+executors lives in `nib/cmd/nib/worker_cmd_schema_test.go` and `nib/worker/worker_test.go`.
 
 ## Minimal assembly
 
-`nib/examples/minimal_domain` is the canonical reference. It registers a two-label
-`research "brief" "daily"` `golden` block, builds a `.miniplan` archive, and wires:
+`nib/examples/checkpoint_failover` is the canonical reference. It registers the pure-compute
+`nib.demo.v1` built-in executor, submits through the independent Go client, and runs a real
+three-process topology (`nib server` plus two `nib worker` processes) that survives a real
+`SIGKILL` of the lease-holding worker, resumes from the last verified checkpoint on the second
+worker, and preserves the terminal receipt and artifact across a server restart:
 
 ```text
-nib/brand (mini-research / MINI_VAR_ / .miniplan)
-  -> nib/plan .miniplan archive
-  -> nib/daprhost actor state-manager seam (nil client -> actorrt.MemHarness)
-  -> nib/actor/gen/registry ProcessRegistryActor (slot claim)
-  -> nib/actor/node NodeActor + nib/actor/run RunActor
-  -> nib/worker/daemon WorkerDaemon + custom executor.NodeExecutor
-  -> nib/artifact report.md -> nib/blob checkpoint/artifact blobs
-  -> nib/server REST: POST /api/v1/runs, decisions, board messages, pause/resume, artifact content
+nib/cmd/nib server + nib/cmd/nib worker (x2)
+  -> nib/client submit + nib/model.TaskSpec
+  -> nib/actor/gen/task TaskActor + nib/actor/gen/registry ProcessRegistryActor
+  -> nib/worker TaskWorker + nib/worker/executor TaskExecutor (nib.demo.v1)
+  -> nib/blob + nib/checkpoint + nib/artifact (presigned, SHA-256 verified)
+  -> nib/server REST/WS + nib/webui
 ```
 
-The end-to-end test runs the whole loop with **zero external services**:
+The end-to-end test runs the whole loop with **zero external services** beyond pinned Dapr
+binaries:
 
 ```bash
-go test ./nib/examples/minimal_domain/... -v -count=1
+go test ./nib/examples/checkpoint_failover/... -v -count=1
 ```
 
-It observes `.miniplan` upload → registry slot dispatch → custom executor → `WAITING_HUMAN` decision
-→ REST answer → board interjection → cooperative pause → resume → blob checkpoint → published
-artifact → evaluated output → `SUCCEEDED`, and asserts that no example file imports a forbidden
-`sofa/internal`, `sofa/cmd` or `sofa/tools` package.
+The CLI entrypoints are `nib server`, `nib worker`, `nib wait <task_id>` and
+`nib harness verify <plugin>` under `nib/cmd/nib` (for example,
+`go run ./nib/cmd/nib harness verify /path/to/plugin`).
 
-## Adopting `nib` from `r42`
+## Adopting `nib` from `r42` (or `sofa`)
 
-1. `go get github.com/lonegunmanb/sofa`
-2. Define your own `brand.Config` (for `r42`, e.g. `AppName: "r42"`, your plan suffix, env prefix and
-   branch namespaces). Do not fork `nib/brand`; pass the value into every seam that accepts one.
-3. Keep `research`, `collection_qc`, `closed_research`, `starlark` and `markitdown` blocks in `r42`:
-   register them with `golden.RegisterBlock` and plan them into `nib/plan` nodes.
-4. Implement `executor.NodeExecutor` as `r42NodeExecutor` (Collection → Research → Final QC,
-   evidence/quote ledgers, `ask human`). Use `nib/blob` + `nib/checkpoint` instead of Git if research
-   workspaces are blob-only, or implement `executor.GitAdapter` when a repository is required.
-5. Embed `run.NoopRunHooks` and override `BuildEvalContext`, `EvalReadyWorker`, `EvalAfterChain`,
-   `EvalPlanOutputs` and any dynamic/merge hooks your DSL uses.
+1. Depend on `github.com/lonegunmanb/sofa` today (or `github.com/lonegunmanb/nib` after extraction).
+2. Define your own `brand.Config` (for `r42`, e.g. `AppName: "r42"`, your plan suffix, env prefix,
+   tool prefix and container root). Do not fork `nib/brand`; pass the value into every seam that
+   accepts one. `sofa` passes `brand.DefaultSofa()`.
+3. Keep HCL blocks and planning in the product. Convert planned work into `model.TaskSpec` values
+   (owner namespace, executor, resources, payload, inputs, secret refs, dependencies, optional
+   pinned plugin refs) and submit them to `nib server` with `nib/client` or the REST API.
+4. Implement `executor.TaskExecutor` (and `InteractiveExecutor` when real-time interaction is
+   needed) as your product executor, build it as a standalone `nib.executor.v1` plugin binary, and
+   register it with `--executor-plugin`. Implement the host-helper subcommand for Git/credential
+   access and register it with `--host-helper-plugin <name>=<binary>`. For non-Git products,
+   implement `sandboxruntime.GitAdapter` with opaque commit tokens or a no-op anchor.
+5. Use `nib/blob` + `nib/checkpoint` + `nib/artifact` for storage and verification, and
+   `nib/worker.Options`/`nib/worker` when embedding the worker in-process.
 6. Choose a deployment shape:
-   - **single process / tests:** local blob store, in-process registry, run/node actors and the fake
-     dispatcher from `minimal_domain`;
-   - **distributed:** `nib/daprhost` + `ProcessRegistryActor` + Dapr service invocation for the daemon
-     and `server.NewDaprBackend` for the control plane. The SPI implementations do not change.
-7. Expose the control plane with `nib/server` (and `nib/mcpserver` if you need MCP). Product-only
-   routes are mounted through the server's extension hooks.
+   - **single process / tests:** `actorrt.MemHarness`, local blob store, in-process `nib/server` and
+     `nib/worker`;
+   - **shared cluster:** `nib server` + one or more `nib worker` processes sharing a Dapr
+     scheduler/discovery backend (the three-process `nib server` + two `nib worker`
+     checkpoint/failover topology in `nib/examples/checkpoint_failover` is a real example),
+     Redis pubsub for multi-host, namespace-scoped bearer principals, and product executor
+     plugins.
+7. Embed `nib/server` (and `nib/webui` if needed) for the control plane, mounting product-only
+   routes through its extension hooks.
 
 ## Verification
 
 ```bash
 gofmt -w nib/...
 go test ./nib/... -count=1
-go test ./nib/examples/minimal_domain/... -v -count=1
+go test ./nib/examples/checkpoint_failover/... -v -count=1
 go run ./cmd/nibboundary ./nib/...
 go run ./cmd/hookspurity ./internal/... ./nib/...
+go test -race ./tests/arch/... -v -run TestStage17NibPurity
 go test -tags with_tla -race ./nib/session/... -run TestTurnGateRegression
 bash scripts/verify-tla.sh
+go run ./scripts/verify-nib-standalone.go -skip-web
+go run ./scripts/verify-nib-standalone.go
 go run ./scripts/check-go-quality.go
 ```
+
+`scripts/verify-nib-standalone.go` copies `nib/` into a temporary standalone module
+`github.com/lonegunmanb/nib`, rewrites Go imports and `proto/nib/executor/v1/executor.proto`'s
+`go_package`, asserts every standalone `.proto` file has zero `sofa/` import paths, builds
+`./cmd/nib`, and runs every package with `-race` and zero skip filters. On success it prints the
+one-click extraction release checklist.
+
+## One-click extraction release checklist
+
+`nib/` stays in the monorepo until the cutover; root `go.mod` remains
+`module github.com/lonegunmanb/sofa`.
+
+1. Run `go run ./scripts/verify-nib-standalone.go -keep-temp` (without `-skip-web`) until green.
+   The gate prints the same checklist and proves the temporary standalone module builds offline
+   with `GOPROXY=off`, `GOWORK=off`, and `GOTOOLCHAIN=local`. Because `-keep-temp` retains the
+   temporary tree, the gate prints `kept temporary directory <baseDir> (standalone module
+   <tmpDir>)`; use that emitted `<tmpDir>` path as the prepared standalone source tree. The
+   retained temporary module is the prepared source tree: copy its prepared files rather than
+   regenerating the rewrites by hand.
+2. Prepare the standalone source tree `github.com/lonegunmanb/nib` from that retained `<tmpDir>`:
+   - Copy the gate-prepared root `go.mod`/`go.sum` (module renamed to `github.com/lonegunmanb/nib`,
+     sofa-only dependencies removed, `sdk/go` required and locally replaced) and the rewritten
+     `nib/` files into the standalone root; keep `sdk/go/go.mod` as a nested module.
+   - The gate has already applied the Go import rewrites (`github.com/lonegunmanb/sofa/nib/...` ->
+     `github.com/lonegunmanb/nib/...`) and rewritten
+     `proto/nib/executor/v1/executor.proto`'s `go_package` to
+     `github.com/lonegunmanb/nib/pkg/nibexecutor/v1;nibexecutorv1`. If you must regenerate the
+     tree manually, apply those same rewrites before tagging.
+3. Publish the nested Go SDK tag FIRST:
+   `git tag sdk/go/vX.Y.Z && git push origin sdk/go/vX.Y.Z`.
+4. Pin the root module's SDK requirement to the published nested tag BEFORE tagging the root:
+   `go mod edit -require=github.com/lonegunmanb/nib/sdk/go@vX.Y.Z` (or edit `go.mod` to
+   `require github.com/lonegunmanb/nib/sdk/go vX.Y.Z`). A local
+   `replace github.com/lonegunmanb/nib/sdk/go => ./sdk/go` may remain for local builds; downstream
+   consumers ignore replace directives and resolve `sdk/go vX.Y.Z` from the module proxy.
+5. Publish the root module tag SECOND:
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+6. Optionally publish matching `nib-harness-sdk` (Python) and `@nib/harness-sdk` (npm) packages at
+   the same `vX.Y.Z` version.
+7. In `sofa` and `r42`: update `go.mod` to `require github.com/lonegunmanb/nib vX.Y.Z` (plus
+   `github.com/lonegunmanb/nib/sdk/go vX.Y.Z` where needed) and rewrite
+   `github.com/lonegunmanb/sofa/nib/...` imports to `github.com/lonegunmanb/nib/...`.
+8. Re-run `go run ./scripts/verify-nib-standalone.go` and `go run ./scripts/check-go-quality.go`
+   downstream before cutting the release.
