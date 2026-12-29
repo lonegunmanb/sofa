@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -32,9 +36,12 @@ import (
 	"github.com/lonegunmanb/sofa/nib/plugin/installer"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/executor/process"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 const (
+	versionedLaunchFile    = "303c-launch-observer"
+	versionedStartedFile   = "303c-child-started"
 	versionedFixtureSource = "github.com/example/executor"
 	versionedFixtureBinary = "nib-303c-fixture.exe"
 	versionedWatchdog      = 12 * time.Second
@@ -44,7 +51,13 @@ const (
 // Use the installed fixture basename to keep this entry separate from TestMain.
 func init() {
 	endpoint := os.Getenv("NIB_EXECUTOR_ENDPOINT")
-	if endpoint == "" || filepath.Base(os.Args[0]) != versionedFixtureBinary {
+	if filepath.Base(os.Args[0]) != versionedFixtureBinary {
+		return
+	}
+	if endpoint == "" {
+		if len(os.Args) > 1 && os.Args[1] == "host-helper" {
+			os.Exit(serveVersionedHostHelperFixture())
+		}
 		return
 	}
 	if err := serveVersionedPIDFixture(endpoint); err != nil {
@@ -64,18 +77,85 @@ func serveVersionedPIDFixture(endpoint string) error {
 		return err
 	}
 	server := grpc.NewServer()
-	pluginpb.RegisterExecutorPluginServer(server, versionedPIDFixture{})
+	observer, err := dialVersionedLaunchObserver()
+	if err != nil {
+		return err
+	}
+	if observer != nil {
+		defer func() { _ = observer.Close() }()
+	}
+	pluginpb.RegisterExecutorPluginServer(server, versionedPIDFixture{observer: observer})
 	cancel := context.AfterFunc(ctx, server.Stop)
 	defer cancel()
 	return server.Serve(listener)
 }
 
-type versionedPIDFixture struct {
-	pluginpb.UnimplementedExecutorPluginServer
+// A marker beside the disposable cached executable configures its launch observer.
+func dialVersionedLaunchObserver() (net.Conn, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(self)
+	address, err := os.ReadFile(filepath.Join(dir, versionedLaunchFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, versionedStartedFile), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		return nil, err
+	}
+	if len(address) == 0 {
+		return nil, nil
+	}
+	return connectHostHelperFixture(string(address), "")
 }
 
-func (versionedPIDFixture) Handshake(_ context.Context, req *pluginpb.HandshakeRequest) (*pluginpb.HandshakeResponse, error) {
+func serveVersionedHostHelperFixture() int {
+	in := bufio.NewReader(os.Stdin)
+	var req hostHelperFixtureRequest
+	line, err := in.ReadBytes(byte(10))
+	if err != nil || json.Unmarshal(line, &req) != nil ||
+		!slices.Equal(os.Args[1:], []string{"host-helper", helperTestName}) ||
+		req.Helper != helperTestName || req.SecretName != "fixture-secret" ||
+		req.SecretScope != model.SecretScopeHostHelper || req.Secret != helperTestSecret {
+		_, _ = fmt.Fprintln(os.Stderr, "fixture: incorrect argv or host helper request")
+		return 2
+	}
+	return serveHostHelperFixtureReply(in, req.Parameters)
+}
+
+type versionedPIDFixture struct {
+	pluginpb.UnimplementedExecutorPluginServer
+	observer net.Conn
+}
+
+func (f versionedPIDFixture) Handshake(_ context.Context, req *pluginpb.HandshakeRequest) (*pluginpb.HandshakeResponse, error) {
+	if f.observer != nil {
+		if err := versionedHandshakeBarrier(f.observer); err != nil {
+			return nil, err
+		}
+	}
 	return &pluginpb.HandshakeResponse{PluginName: "303c-fixture", PluginVersion: "1.0.0", ProtocolVersion: req.GetProtocolVersion(), SupportedExecutors: []string{"test.exec"}}, nil
+}
+
+func versionedHandshakeBarrier(observer net.Conn) error {
+	if err := observer.SetDeadline(time.Now().Add(versionedWatchdog)); err != nil {
+		return err
+	}
+	if _, err := observer.Write([]byte{'H'}); err != nil {
+		return err
+	}
+	var instruction [1]byte
+	if _, err := io.ReadFull(observer, instruction[:]); err != nil {
+		return err
+	}
+	if instruction[0] != 'A' {
+		return status.Error(codes.FailedPrecondition, "fixture rejected handshake")
+	}
+	return nil
 }
 
 func (versionedPIDFixture) Execute(req *pluginpb.ExecuteRequest, stream pluginpb.ExecutorPlugin_ExecuteServer) error {
@@ -95,8 +175,8 @@ func (versionedPIDFixture) Execute(req *pluginpb.ExecuteRequest, stream pluginpb
 		// A dedicated connection outlives the Execute RPC. EOF at the test end
 		// observes process exit even if the pool drops its handle without killing it.
 		go func() {
-			defer conn.Close()
 			_, _ = io.Copy(io.Discard, conn)
+			_ = conn.Close()
 			os.Exit(0) // test cleanup also reaps a fixture leaked by a failed assertion
 		}()
 	}
@@ -223,11 +303,16 @@ func TestVersionedResolverProcessFixture(t *testing.T) {
 
 func TestVersionedResolversAdversarial(t *testing.T) {
 	// Probe 1: shutdown with idle and leased processes; /ping during Acquire.
-	// Probe 2: identical release across tenants; full pool and idle LRU victim.
+	// Probe 2: tenant, source and digest keys; in-flight capacity and idle LRU.
 	// Probe 3: real PID and connection EOF; fake clock for TTL.
-	// Probe 4: injected fetch failure and replay of the exact lease.
+	// Probe 4: fetch and handshake failures, pre-commit rollback, E-Stop, and replay.
 	// Probe 5: verified disk cache, executor gRPC, and worker HTTP JSON.
 	t.Run("tenant PID isolation", testVersionedTenantIsolation)
+	t.Run("source and digest isolation", testVersionedSourceDigestIsolation)
+	t.Run("capacity while starting", testVersionedConcurrentStartCapacity)
+	t.Run("failed handshake rollback", testVersionedHandshakeRollback)
+	t.Run("rollback with acquired lease", testVersionedPrecommitRollback)
+	t.Run("E-Stop during handshake", testVersionedEmergencyDuringHandshake)
 	t.Run("LRU and active holds", testVersionedLRU)
 	t.Run("idle TTL", testVersionedIdleTTL)
 	t.Run("acquire rollback", testVersionedAcquireRollback)
@@ -500,12 +585,20 @@ func TestVersionedWorkerReleasesPoolLeaseWhenRunTaskExits(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			awaitVersioned(t, entered, "execution start fence")
 			act := onlyVersionedActive(t, w)
+			running, releaseProbe := acquireVersioned(t, pool, "tenant-a", &ref)
+			pid, _ := observeVersionedProcess(t, running, "tenant-a")
+			releaseProbe()
 			requireVersionedPoolFull(t, pool, &other)
 			unblock()
 			awaitVersioned(t, act.done, "runTask cleanup")
 			require.Zero(t, w.ActiveTasks())
 			if acceptExecution {
-				require.Equal(t, 1, tasks.completeCount())
+				tasks.mu.Lock()
+				completions := append([]*task.CompleteTaskReq(nil), tasks.completes...)
+				tasks.mu.Unlock()
+				require.Len(t, completions, 1)
+				require.Equal(t, model.TaskStatusSucceeded, completions[0].Status)
+				require.Equal(t, strconv.Itoa(pid), completions[0].OutcomeDigest)
 			} else {
 				require.Zero(t, tasks.completeCount())
 			}
@@ -660,25 +753,35 @@ func TestVersionedHostHelperTrustUsesHelperAndSource(t *testing.T) {
 func TestVersionedHostHelperUsesFixedSubcommand(t *testing.T) {
 	body := versionedFixtureBytes(t)
 	ref := versionedRef(t, "1.0.0", body)
-	cache := versionedCache(t, versionedBinaryFetcher(body))
+	var downloads atomic.Int32
+	cache := versionedCache(t, func(ctx context.Context, ref model.PluginRef, asset model.PluginAsset) (io.ReadCloser, error) {
+		downloads.Add(1)
+		return versionedBinaryFetcher(body)(ctx, ref, asset)
+	})
+	cache.Policy.AllowedSources = nil
 	resolver := NewVersionedHostHelperResolver(VersionedHostHelperOptions{Cache: cache, AllowedSources: map[string][]string{helperTestName: {ref.Source}}})
+	w := newTestWorkerWithOptions(t, &fakeRegistry{}, &fakeTasks{}, nil, func(o *Options) {
+		o.HostHelperResolver = resolver
+		o.SecretResolver = hostHelperResolver(helperTestSecret)
+	})
 	req := versionedStartRequest(nil)
+	req.Spec.Owner.Namespace = "sofa"
 	req.Spec.HostHelperRefs = map[string]model.PluginRef{helperTestName: ref}
-	registration, ok, err := resolver.Resolve(t.Context(), assignedTaskFromReq(req, req.ProcessID, "worker-app"), helperTestName)
+	req.Spec.SecretRefs = []model.SecretRef{{Name: "fixture-secret", Source: "SOFA_GIT_TOKEN", Scope: model.SecretScopeHostHelper}}
+	resolved, err := w.resolveSecrets(t.Context(), req)
+	require.NoError(t, err)
+	t.Cleanup(resolved.Clear)
+	require.Contains(t, resolved.ValuesForScope(model.SecretScopeHostHelper), "fixture-secret")
+	rt := newTaskRuntime(w, &activeTask{ctx: t.Context(), assign: assignedTaskFromReq(req, req.ProcessID, w.AppID()), secrets: resolved})
+	t.Cleanup(rt.closeHostHelper)
+	result, err := rt.PrepareHostHelper(t.Context(), executor.HostHelperRequest{
+		Helper: helperTestName, SecretName: "fixture-secret", SecretScope: model.SecretScopeHostHelper,
+		Parameters: map[string]string{"args": "opaque data; not argv"},
+	})
 	versionedPending(t, err)
 	require.NoError(t, err)
-	require.True(t, ok)
-	helper := registration.Helper
-	if helper == nil {
-		helper = &ExternalHostHelper{Binary: registration.ExternalBinary}
-	}
-	_, request := hostHelperFixture(t, "")
-	request.Parameters["args"] = "opaque data; not argv"
-	result, cleanup, err := helper.Prepare(t.Context(), request, helperTestSecret)
-	require.NoError(t, err)
-	require.NotNil(t, cleanup)
-	defer cleanup()
 	require.Equal(t, []string{"SOFA_FIXTURE_READY=left=right"}, result.Env)
+	require.EqualValues(t, 1, downloads.Load())
 }
 
 func TestVersionedWorkerDefaultDoesNotFallBackToBuiltinForPinnedExecutor(t *testing.T) {
@@ -692,4 +795,352 @@ func TestVersionedWorkerDefaultDoesNotFallBackToBuiltinForPinnedExecutor(t *test
 	}
 	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
 	require.Zero(t, w.ActiveTasks())
+}
+
+func testVersionedSourceDigestIsolation(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	otherBody := append(bytes.Clone(body), []byte("303c second executable digest")...)
+	original := versionedRef(t, "1.0.0", body)
+	secondSource := original
+	secondSource.Source = "github.com/example/another-executor"
+	secondDigest := versionedRef(t, original.Version, otherBody)
+	asset, err := secondDigest.AssetForPlatform(runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	cache := versionedCache(t, func(_ context.Context, _ model.PluginRef, requested model.PluginAsset) (io.ReadCloser, error) {
+		if requested.SHA256 == asset.SHA256 {
+			return io.NopCloser(bytes.NewReader(otherBody)), nil
+		}
+		return io.NopCloser(bytes.NewReader(body)), nil
+	})
+	pool := versionedPool(t, cache, 3, time.Hour, nil)
+	pins := []*model.PluginRef{&original, &secondSource, &secondDigest}
+	pids := make([]int, 0, len(pins))
+	for _, pin := range pins {
+		exec, _ := acquireVersioned(t, pool, "tenant-a", pin)
+		pid, _ := observeVersionedProcess(t, exec, "tenant-a")
+		require.NotContains(t, pids, pid, "distinct verified keys must keep distinct live children")
+		pids = append(pids, pid)
+	}
+	for i, pin := range pins {
+		exec, _ := acquireVersioned(t, pool, "tenant-a", pin)
+		pid, _ := observeVersionedProcess(t, exec, "tenant-a")
+		require.Equal(t, pids[i], pid, "an exact pin must reuse its own child")
+	}
+}
+
+func TestVersionedExecutorAcquireRevalidatesWarmCache(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	ref := versionedRef(t, "1.0.0", body)
+	cache := versionedCache(t, versionedBinaryFetcher(body))
+	binary, err := cache.Ensure(t.Context(), ref, runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	pool := versionedPool(t, cache, 1, time.Hour, nil)
+	exec, _ := acquireVersioned(t, pool, "tenant-a", &ref)
+	_, _ = observeVersionedProcess(t, exec, "tenant-a")
+	// Replace the path atomically: in-place writes to the running executable can fail with ETXTBSY.
+	replacement := filepath.Join(filepath.Dir(binary), "replacement")
+	require.NoError(t, os.WriteFile(replacement, []byte("changed cached fixture"), 0o755))
+	require.NoError(t, os.Rename(replacement, binary))
+	got, release, err := pool.Acquire(t.Context(), "tenant-a", &ref)
+	if release != nil {
+		defer release()
+	}
+	require.ErrorContains(t, err, "sha256 mismatch")
+	require.Nil(t, got)
+	require.Nil(t, release)
+}
+
+func versionedLaunchProbe(t *testing.T, cache *installer.CacheStore, ref model.PluginRef, address string) string {
+	t.Helper()
+	binary, err := cache.Ensure(t.Context(), ref, runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	dir := filepath.Dir(binary)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, versionedLaunchFile), []byte(address), 0o600))
+	return filepath.Join(dir, versionedStartedFile)
+}
+
+func observeVersionedHandshake(t *testing.T, listener *net.TCPListener) net.Conn {
+	t.Helper()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(versionedWatchdog)))
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(versionedWatchdog)))
+	var marker [1]byte
+	_, err = io.ReadFull(conn, marker[:])
+	require.NoError(t, err)
+	require.Equal(t, byte('H'), marker[0])
+	return conn
+}
+
+func replyVersionedHandshake(t *testing.T, conn net.Conn, verdict byte) {
+	t.Helper()
+	_, err := conn.Write([]byte{verdict})
+	require.NoError(t, err)
+}
+
+func testVersionedConcurrentStartCapacity(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	a, b := versionedRef(t, "1.0.0", body), versionedRef(t, "2.0.0", body)
+	cache := versionedCache(t, versionedBinaryFetcher(body))
+	pool := versionedPool(t, cache, 1, time.Hour, nil)
+	listener := listenHostHelperFixture(t)
+	aStarted := versionedLaunchProbe(t, cache, a, listener.Addr().String())
+	bStarted := versionedLaunchProbe(t, cache, b, "")
+	type acquisition struct {
+		exec    executor.TaskExecutor
+		release func()
+		err     error
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), versionedWatchdog)
+	defer cancel()
+	first := make(chan acquisition, 1)
+	admission := pool.CanAdmit(&a)
+	go func() {
+		exec, release, err := pool.Acquire(ctx, "tenant-a", &a)
+		first <- acquisition{exec, release, err}
+	}()
+	if errors.Is(admission, errVersionedResolversPending) {
+		got := awaitVersioned(t, first, "pending acquisition")
+		require.NoFileExists(t, aStarted)
+		versionedPending(t, got.err)
+		t.Fatal("admission is still pending")
+	}
+	require.NoError(t, admission)
+	handshake := observeVersionedHandshake(t, listener)
+	assertNoVersionedLaunch(t, bStarted)
+	requireVersionedPoolFull(t, pool, &b)
+	assertNoVersionedLaunch(t, bStarted)
+	replyVersionedHandshake(t, handshake, 'A')
+	got := awaitVersioned(t, first, "first acquisition")
+	require.NotNil(t, got.release)
+	release := sync.OnceFunc(got.release)
+	defer release()
+	require.NoError(t, got.err)
+	require.NotNil(t, got.exec)
+	requireVersionedPoolFull(t, pool, &b)
+	assertNoVersionedLaunch(t, bStarted)
+	release()
+	exec, _ := acquireVersioned(t, pool, "tenant-a", &b)
+	pid, _ := observeVersionedProcess(t, exec, "tenant-a")
+	marker, err := os.ReadFile(bStarted)
+	require.NoError(t, err)
+	require.Equal(t, strconv.Itoa(pid), string(marker))
+	requireVersionedProcessExit(t, handshake)
+}
+
+func assertNoVersionedLaunch(t *testing.T, marker string) {
+	t.Helper()
+	_, err := os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist, "a second process launched above capacity")
+}
+
+func testVersionedHandshakeRollback(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	ref := versionedRef(t, "1.0.0", body)
+	cache := versionedCache(t, versionedBinaryFetcher(body))
+	pool := versionedPool(t, cache, 1, time.Hour, nil)
+	listener := listenHostHelperFixture(t)
+	marker := versionedLaunchProbe(t, cache, ref, listener.Addr().String())
+	tasks := newVersionedCompletingTasks()
+	w := newVersionedWorker(t, &fakeRegistry{}, tasks, pool, []string{ref.Source})
+	req := versionedStartRequest(&ref)
+	response := beginVersionedHandshakeDispatch(t, w, pool, req, marker)
+	failed := observeVersionedHandshake(t, listener)
+	replyVersionedHandshake(t, failed, 'R')
+	rejected := awaitVersioned(t, response, "failed handshake dispatch")
+	require.GreaterOrEqual(t, rejected.Code, 400, rejected.Body.String())
+	requireVersionedProcessExit(t, failed)
+	requireVersionedDispatchSettled(t, w, &tasks.fakeTasks)
+
+	retry := postVersionedAsync(t, w.Handler(), "/start_task", req)
+	healthy := observeVersionedHandshake(t, listener)
+	replyVersionedHandshake(t, healthy, 'A')
+	requireVersionedDispatchSucceeded(t, retry, tasks, req)
+}
+
+func testVersionedPrecommitRollback(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	ref, other := versionedRef(t, "1.0.0", body), versionedRef(t, "2.0.0", body)
+	pool := versionedPool(t, versionedCache(t, versionedBinaryFetcher(body)), 1, time.Hour, nil)
+	registryClient, tasks := &fakeRegistry{}, &fakeTasks{}
+	w := newVersionedWorker(t, registryClient, tasks, pool, []string{ref.Source})
+	req := versionedStartRequest(&ref)
+	handle, duplicate, err := w.beginStartReserve(req)
+	if admission := pool.CanAdmit(&ref); errors.Is(admission, errVersionedResolversPending) {
+		require.ErrorIs(t, err, ErrUnsupportedExecutor)
+		requireVersionedDispatchSettled(t, w, tasks)
+		versionedPending(t, admission)
+	}
+	require.NoError(t, err)
+	require.Nil(t, duplicate)
+	require.NotNil(t, handle)
+	require.Equal(t, 1, w.ActiveTasks())
+	exec, release := acquireVersioned(t, pool, req.Spec.Owner.Namespace, &ref)
+	_, child := observeVersionedProcess(t, exec, req.Spec.Owner.Namespace)
+	handle.exec, handle.execRelease = exec, release
+	requireVersionedPoolFull(t, pool, &other)
+	w.rollbackStartReserve(req.ProcessID, handle.key, handle, nil, nil, nil)
+	awaitVersioned(t, handle.done, "pre-commit rollback cleanup")
+	requireVersionedDispatchSettled(t, w, tasks)
+	next, _ := acquireVersioned(t, pool, req.Spec.Owner.Namespace, &other)
+	_, _ = observeVersionedProcess(t, next, req.Spec.Owner.Namespace)
+	requireVersionedProcessExit(t, child)
+}
+
+type versionedCompletingTasks struct {
+	fakeTasks
+	completed chan task.CompleteTaskReq
+}
+
+func newVersionedCompletingTasks() *versionedCompletingTasks {
+	return &versionedCompletingTasks{completed: make(chan task.CompleteTaskReq, 2)}
+}
+
+func (f *versionedCompletingTasks) CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error) {
+	resp, err := f.fakeTasks.CompleteTask(ctx, req)
+	select {
+	case f.completed <- *req:
+	default:
+	}
+	return resp, err
+}
+
+func requireVersionedDispatchSettled(t *testing.T, w *TaskWorker, tasks *fakeTasks) {
+	t.Helper()
+	require.Zero(t, w.ActiveTasks())
+	require.Empty(t, tasks.startSnapshot())
+	require.Zero(t, tasks.completeCount())
+}
+
+func requireVersionedDispatchSucceeded(t *testing.T, response <-chan *httptest.ResponseRecorder, tasks *versionedCompletingTasks, req StartTaskReq) {
+	t.Helper()
+	rec := awaitVersioned(t, response, "healthy dispatch")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var ack StartTaskResp
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ack))
+	require.True(t, ack.Accepted)
+	require.False(t, ack.Duplicate)
+	done := awaitVersioned(t, tasks.completed, "healthy task completion")
+	require.Equal(t, req.TaskID, done.TaskID)
+	require.Equal(t, req.LeaseID, done.LeaseID)
+	require.Equal(t, model.TaskStatusSucceeded, done.Status)
+	pid, err := strconv.Atoi(done.OutcomeDigest)
+	require.NoError(t, err)
+	require.Positive(t, pid)
+	require.Len(t, tasks.startSnapshot(), 1)
+}
+
+func beginVersionedHandshakeDispatch(t *testing.T, w *TaskWorker, pool *VersionedExecutorResolver, req StartTaskReq, marker string) <-chan *httptest.ResponseRecorder {
+	t.Helper()
+	admissionErr := pool.CanAdmit(req.Spec.ExecutorRef)
+	response := postVersionedAsync(t, w.Handler(), "/start_task", req)
+	if errors.Is(admissionErr, errVersionedResolversPending) {
+		rec := awaitVersioned(t, response, "baseline pinned dispatch")
+		require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+		require.Zero(t, w.ActiveTasks())
+		assertNoVersionedLaunch(t, marker)
+		versionedPending(t, admissionErr)
+	}
+	require.NoError(t, admissionErr)
+	return response
+}
+
+func testVersionedEmergencyDuringHandshake(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	ref := versionedRef(t, "1.0.0", body)
+	cache := versionedCache(t, versionedBinaryFetcher(body))
+	pool := versionedPool(t, cache, 1, time.Hour, nil)
+	listener := listenHostHelperFixture(t)
+	marker := versionedLaunchProbe(t, cache, ref, listener.Addr().String())
+	tasks := newVersionedCompletingTasks()
+	w := newTestWorkerWithOptions(t, &fakeRegistry{}, tasks, nil, func(o *Options) {
+		o.VersionedExecutors = pool
+		o.AllowedExecutorSources = []string{ref.Source}
+		o.EmergencyHarnessKiller = func(context.Context) int { return 0 }
+	})
+	req := versionedStartRequest(&ref)
+	stale := beginVersionedHandshakeDispatch(t, w, pool, req, marker)
+	child := observeVersionedHandshake(t, listener)
+	require.Equal(t, 1, w.ActiveTasks())
+	const stopGeneration = 7
+	stop := postVersionedAsync(t, w.Handler(), "/emergency_stop", EmergencyStopReq{Generation: stopGeneration})
+	rec := awaitVersioned(t, stop, "E-Stop while handshake is blocked")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var stopped EmergencyStopResp
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stopped))
+	require.True(t, stopped.Accepted)
+	require.Equal(t, []string{req.TaskID}, stopped.KilledTaskIDs)
+	// Allow a valid handshake reply if the child has not already been killed by E-Stop.
+	_, _ = child.Write([]byte{'A'})
+	staleResponse := awaitVersioned(t, stale, "fenced dispatch")
+	require.GreaterOrEqual(t, staleResponse.Code, 400, staleResponse.Body.String())
+	requireVersionedProcessExit(t, child)
+	requireVersionedDispatchSettled(t, w, &tasks.fakeTasks)
+
+	require.NoError(t, w.applyHeartbeatResponse(t.Context(), &registry.HeartbeatResp{EmergencyStopGeneration: stopGeneration}))
+	fresh := versionedStartRequest(&ref)
+	fresh.LeaseID, fresh.LeaseKey = "fresh-lease", "fresh-lease-key"
+	response := postVersionedAsync(t, w.Handler(), "/start_task", fresh)
+	next := observeVersionedHandshake(t, listener)
+	replyVersionedHandshake(t, next, 'A')
+	requireVersionedDispatchSucceeded(t, response, tasks, fresh)
+}
+
+func TestVersionedWorkerConfiguredPinDenialHasNoStartupSideEffects(t *testing.T) {
+	body := versionedFixtureBytes(t)
+	valid := versionedRef(t, "1.0.0", body)
+	missing, forbidden := valid, valid
+	asset, err := valid.AssetForPlatform(runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	missing.Assets = map[string]model.PluginAsset{"other_other": asset}
+	forbidden.Source = "github.com/denied/executor"
+	var fetches, secretCalls, builtinCalls atomic.Int32
+	cache := versionedCache(t, func(ctx context.Context, ref model.PluginRef, asset model.PluginAsset) (io.ReadCloser, error) {
+		fetches.Add(1)
+		return versionedBinaryFetcher(body)(ctx, ref, asset)
+	})
+	pool := versionedPool(t, cache, 1, time.Hour, nil)
+	tasks := newVersionedCompletingTasks()
+	builtin := testExec(func(context.Context, executor.AssignedTask, executor.Runtime) (executor.Outcome, error) {
+		builtinCalls.Add(1)
+		return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
+	})
+	w := newTestWorkerWithOptions(t, &fakeRegistry{}, tasks, builtin, func(o *Options) {
+		o.VersionedExecutors = pool
+		o.AllowedExecutorSources = []string{valid.Source}
+		o.SecretResolver = interactResolverFunc(func(context.Context, model.OwnerRef, []model.SecretRef) (*secrets.ResolvedSecrets, error) {
+			secretCalls.Add(1)
+			return secrets.NewEmpty(), nil
+		})
+	})
+	var replies []*httptest.ResponseRecorder
+	for _, denied := range []*model.PluginRef{&missing, &forbidden} {
+		require.NoError(t, denied.Validate())
+		req := versionedStartRequest(denied)
+		req.TaskID, req.Spec.TaskID = denied.Source+"/denied", denied.Source+"/denied"
+		req.LeaseID, req.LeaseKey = req.TaskID, req.TaskID
+		rec := postJSON(t, w.Handler(), "/start_task", req)
+		replies = append(replies, rec)
+		if !errors.Is(pool.CanAdmit(&valid), errVersionedResolversPending) {
+			requireVersionedDispatchSettled(t, w, &tasks.fakeTasks)
+			require.Zero(t, fetches.Load())
+			require.Zero(t, secretCalls.Load())
+			require.Zero(t, builtinCalls.Load())
+		}
+	}
+	if admissionErr := pool.CanAdmit(&valid); errors.Is(admissionErr, errVersionedResolversPending) {
+		require.Equal(t, http.StatusOK, replies[0].Code, replies[0].Body.String())
+		require.Positive(t, secretCalls.Load(), "the pre-feature worker enters builtin admission")
+		versionedPending(t, admissionErr)
+	}
+	for _, rec := range replies {
+		require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "UNSUPPORTED_EXECUTOR")
+	}
+	req := versionedStartRequest(&valid)
+	requireVersionedDispatchSucceeded(t, postVersionedAsync(t, w.Handler(), "/start_task", req), tasks, req)
+	require.EqualValues(t, 1, fetches.Load())
+	require.EqualValues(t, 1, secretCalls.Load())
+	require.Zero(t, builtinCalls.Load())
 }

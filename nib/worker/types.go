@@ -358,6 +358,8 @@ type activeTask struct {
 	allocatedDevices   []model.AllocatedDevice
 	sandboxes          *taskSandboxManager
 	exec               executor.TaskExecutor
+	execRelease        func()
+	execReleaseOnce    sync.Once
 
 	interactWG  sync.WaitGroup
 	interactMu  sync.Mutex
@@ -404,6 +406,13 @@ func (a *activeTask) drainDecisions() []executor.Decision {
 	out := append([]executor.Decision(nil), a.decisions...)
 	a.decisions = nil
 	return out
+}
+
+func (a *activeTask) releaseExec() {
+	if a == nil || a.execRelease == nil {
+		return
+	}
+	a.execReleaseOnce.Do(a.execRelease)
 }
 
 func (a *activeTask) clearSecrets() {
