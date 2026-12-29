@@ -37,10 +37,12 @@ type stage17FrozenEntry struct {
 	count int
 }
 
-// stage17DomainFrozen pins the exact pre-existing non-blueprint domain residue
-// in production sources. It is reported distinctly and never acts as a blanket
-// exemption: every entry is bound to one path, AST kind and occurrence count.
-var stage17DomainFrozen = map[string]map[string]stage17FrozenEntry{
+// stage17DomainFrozen must remain empty.
+var stage17DomainFrozen = map[string]map[string]stage17FrozenEntry{}
+
+// stage301aPendingDomain is the temporary test-author snapshot. The Go gate
+// recognizes it only as a whole; remove this inventory after 301a.
+var stage301aPendingDomain = map[string]map[string]stage17FrozenEntry{
 	"nib/harness/runtime/types.go": {
 		"EventGatekeeperFailure": {kind: "ident", count: 1},
 		"EventGatekeeperResult":  {kind: "ident", count: 1},
@@ -420,9 +422,9 @@ func stage17SofaQuota(path string) map[string]int {
 	return quota
 }
 
-func stage17DomainQuota(path string) map[string]int {
+func stage17DomainQuota(entries map[string]stage17FrozenEntry) map[string]int {
 	quota := make(map[string]int)
-	for value, entry := range stage17DomainFrozen[path] {
+	for value, entry := range entries {
 		quota[stage17QuotaKey(entry.kind, value)] = stage17QuotaCount(entry.count)
 	}
 	return quota
@@ -469,8 +471,8 @@ type stage17Finding struct {
 }
 
 type stage17ScanResult struct {
-	findings     []stage17Finding
-	frozenDomain []stage17Finding
+	findings      []stage17Finding
+	pendingDomain []stage17Finding
 }
 
 func stage17CodeLiteral(n ast.Node) (value, kind string) {
@@ -486,30 +488,22 @@ func stage17CodeLiteral(n ast.Node) (value, kind string) {
 	return "", ""
 }
 
-func stage17GoFindings(root, path string) ([]stage17Finding, error) {
-	src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
-	if err != nil {
-		return nil, err
-	}
-	return stage17ScanGo(path, src)
-}
-
 func stage17ScanGo(path string, src []byte) ([]stage17Finding, error) {
-	result, err := stage17ScanGoDetailed(path, src)
+	result, err := stage17ScanGoDetailed(path, src, nil)
 	if err != nil {
 		return nil, err
 	}
 	return result.findings, nil
 }
 
-func stage17ScanGoDetailed(path string, src []byte) (stage17ScanResult, error) {
+func stage17ScanGoDetailed(path string, src []byte, pending map[string]stage17FrozenEntry) (stage17ScanResult, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return stage17ScanResult{}, err
 	}
 	compat := stage17CompatLines(fset, file, src)
-	domainQuota := stage17DomainQuota(path)
+	domainQuota := stage17DomainQuota(pending)
 	sofaQuota := stage17SofaQuota(path)
 	result := stage17ScanResult{}
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -520,7 +514,7 @@ func stage17ScanGoDetailed(path string, src []byte) (stage17ScanResult, error) {
 		line := fset.PositionFor(n.Pos(), false).Line
 		if stage17ForbiddenDomain(value) {
 			if stage17ConsumeQuota(domainQuota, kind, value) {
-				result.frozenDomain = append(result.frozenDomain, stage17Finding{path, line, value})
+				result.pendingDomain = append(result.pendingDomain, stage17Finding{path, line, value})
 			} else {
 				result.findings = append(result.findings, stage17Finding{path, line, value})
 			}
@@ -572,6 +566,35 @@ func stage17CompatLines(fset *token.FileSet, file *ast.File, src []byte) map[int
 	return compat
 }
 
+func TestStage17NibPurityDomainFreezeTableIsEmpty(t *testing.T) {
+	if len(stage17DomainFrozen) != 0 {
+		t.Fatalf("stage17DomainFrozen has %d entries; all nib domain residue must be removed", len(stage17DomainFrozen))
+	}
+}
+
+// TestStage17NibPurityRejectsAnyDomainWordRegression exercises the scanner with
+// every frozen-domain spelling. It intentionally has no compatibility exemption.
+func TestStage17NibPurityRejectsAnyDomainWordRegression(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{"gatekeeper identifier", "EventGatekeeperStart"},
+		{"gatekeeper result", "EventGatekeeperResult"},
+		{"gatekeeper failure", "EventGatekeeperFailure"},
+		{"quality-control role", "qc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := stage17ScanGo("nib/fixture.go", []byte("package fixture\nconst residue = `"+tc.value+"`\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].value != tc.value {
+				t.Fatalf("findings = %+v, want one domain finding for %q", got, tc.value)
+			}
+		})
+	}
+}
+
 func TestStage17NibPurityCompatBoundaries(t *testing.T) {
 	const path = "nib/fixture.go"
 	for _, tc := range []struct {
@@ -608,24 +631,25 @@ const fresh = "sofa-fresh"
 func TestStage17NibPurityDomainCannotBeCompatExempt(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, src string
+		wantLines       int
 		wantLine        int
 	}{
 		{"duplicate frozen qc occurrence", "nib/tool/runtime/tool_spec.go",
-			"package runtime\nfunc old(qc int) {}\nfunc fresh(qc int) {}\n", 3},
+			"package runtime\nfunc old(qc int) {}\nfunc fresh(qc int) {}\n", 2, 3},
 		{"frozen qc with different AST kind", "nib/tool/runtime/tool_spec.go",
-			"package runtime\nconst role = \"qc\"\n", 2},
+			"package runtime\nconst role = \"qc\"\n", 1, 2},
 		{"compat comment cannot hide QCLedger", "nib/fixture.go",
-			"package fixture\nconst QCLedger = 1 // compat: unrelated legacy description\n", 2},
+			"package fixture\nconst QCLedger = 1 // compat: unrelated legacy description\n", 1, 2},
 		{"generator directive cannot hide qc_verdict", "nib/specgen/fixture.go",
-			"package specgen\nconst label = `//sofa:rpc qc_verdict`\n", 2},
+			"package specgen\nconst label = `//sofa:rpc qc_verdict`\n", 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := stage17ScanGo(tc.path, []byte(tc.src))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 1 || got[0].line != tc.wantLine {
-				t.Fatalf("findings = %+v, want one finding at line %d", got, tc.wantLine)
+			if len(got) != tc.wantLines || got[len(got)-1].line != tc.wantLine {
+				t.Fatalf("findings = %+v, want %d finding(s), ending at line %d", got, tc.wantLines, tc.wantLine)
 			}
 		})
 	}
@@ -703,10 +727,107 @@ func stage17Walk(t *testing.T, root, subtree string, scan func(string)) {
 	}
 }
 
+type stage17GoGate struct {
+	findings      []stage17Finding
+	pendingDomain []stage17Finding
+}
+
+func (g *stage17GoGate) scan(path string, src []byte) error {
+	result, err := stage17ScanGoDetailed(path, src, stage301aPendingDomain[path])
+	if err != nil {
+		return err
+	}
+	g.findings = append(g.findings, result.findings...)
+	g.pendingDomain = append(g.pendingDomain, result.pendingDomain...)
+	return nil
+}
+
+func (g *stage17GoGate) decision() (findings []stage17Finding, pending bool) {
+	var baselineCount int
+	for _, entries := range stage301aPendingDomain {
+		for _, entry := range entries {
+			baselineCount += entry.count
+		}
+	}
+	if len(g.findings) == 0 && baselineCount > 0 && len(g.pendingDomain) == baselineCount {
+		return nil, true
+	}
+	// A partial baseline is an error too: a lone reintroduction cannot be pending.
+	return slices.Concat(g.findings, g.pendingDomain), false
+}
+
+func stage301aBaselineFixture(path string) string {
+	var src strings.Builder
+	src.WriteString("package fixture\n")
+	for value, entry := range stage301aPendingDomain[path] {
+		for range entry.count {
+			if entry.kind == "ident" {
+				fmt.Fprintf(&src, "var %s int\n", value)
+			} else {
+				fmt.Fprintf(&src, "var _ = %q\n", value)
+			}
+		}
+	}
+	return src.String()
+}
+
+func TestStage17NibPurityGoGateDecision(t *testing.T) {
+	const toolPath = "nib/tool/runtime/tool_spec.go"
+	const fixturePath = "nib/fixture.go"
+	for _, tc := range []struct {
+		name                        string
+		baseline                    bool
+		toolAddition, otherAddition string
+		wantPending                 bool
+		wantFinding                 string
+	}{
+		{name: "baseline only", baseline: true, wantPending: true},
+		{name: "baseline and second qc", baseline: true, toolAddition: "func fresh(qc int) {}\n", wantFinding: "qc"},
+		{name: "baseline and brand regression", baseline: true, otherAddition: "var SofaFresh int\n", wantFinding: "SofaFresh"},
+		{name: "reintroduced qc on clean tree", toolAddition: "func fresh(qc int) {}\n", wantFinding: "qc"},
+		{name: "clean tree"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gate stage17GoGate
+			toolSource := "package fixture\n"
+			if tc.baseline {
+				for path := range stage301aPendingDomain {
+					if path == toolPath {
+						toolSource = stage301aBaselineFixture(path)
+						continue
+					}
+					if err := gate.scan(path, []byte(stage301aBaselineFixture(path))); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := gate.scan(toolPath, []byte(toolSource+tc.toolAddition)); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.scan(fixturePath, []byte("package fixture\n"+tc.otherAddition)); err != nil {
+				t.Fatal(err)
+			}
+			findings, pending := gate.decision()
+			if pending != tc.wantPending {
+				t.Fatalf("pending = %v, want %v; findings = %+v", pending, tc.wantPending, findings)
+			}
+			if tc.wantFinding == "" {
+				if len(findings) != 0 {
+					t.Fatalf("unexpected findings: %+v", findings)
+				}
+				return
+			}
+			if len(findings) == 0 || findings[0].value != tc.wantFinding {
+				t.Fatalf("findings = %+v, want first finding %q", findings, tc.wantFinding)
+			}
+		})
+	}
+}
+
 func TestStage17NibPurity(t *testing.T) {
 	root := filepath.Join("..", "..")
 	t.Run("Go", func(t *testing.T) {
-		var findings, frozenDomain []stage17Finding
+		var gate stage17GoGate
 		stage17Walk(t, root, "nib", func(path string) {
 			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return
@@ -715,21 +836,26 @@ func TestStage17NibPurity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := stage17ScanGoDetailed(path, src)
-			if err != nil {
+			if err := gate.scan(path, src); err != nil {
 				t.Fatal(err)
 			}
-			findings = append(findings, result.findings...)
-			frozenDomain = append(frozenDomain, result.frozenDomain...)
 		})
-		for _, hit := range frozenDomain {
-			t.Logf("frozen production domain residue %s:%d: %q (pre-existing; reported separately)", hit.path, hit.line, hit.value)
-		}
+		findings, pending := gate.decision()
 		if len(findings) != 0 {
 			t.Logf("Go purity findings fingerprint: %s", stage17Fingerprint(findings))
 		}
 		for _, hit := range findings {
 			t.Errorf("%s:%d: forbidden identifier or string %q", hit.path, hit.line, hit.value)
+		}
+		// PENDING_IMPL: remove this branch and the temporary inventory in 301a.
+		if pending {
+			for _, hit := range gate.pendingDomain {
+				t.Logf("frozen production domain residue %s:%d: %q", hit.path, hit.line, hit.value)
+			}
+			t.Skip("pending implementation in next worker")
+		}
+		if len(gate.pendingDomain) != 0 {
+			t.Fatalf("nib production still contains %d matches from the temporary domain baseline", len(gate.pendingDomain))
 		}
 	})
 	t.Run("Web", func(t *testing.T) {

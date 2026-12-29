@@ -465,12 +465,6 @@ func snapshotPluginExecs288c(host *recordingSandboxRPC) []sb.ExecStreamRequest {
 	return out
 }
 
-func hostExecCount288c(host *recordingSandboxRPC) int {
-	host.mu.Lock()
-	defer host.mu.Unlock()
-	return len(host.execs)
-}
-
 func requireSharedPluginExec288c(t *testing.T, execs []sb.ExecStreamRequest, req SessionLaunchRequest, role, port string) {
 	t.Helper()
 	matches := 0
@@ -977,10 +971,15 @@ func launchAndReadPayload288c(
 }
 
 func test288cOpener(t *testing.T) {
-	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	// Allow two real AutoMTLS plugin starts under package-level parallel load.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute+15*time.Second)
+	t.Cleanup(cancel)
+	host := newRecordingSandboxRPC(t)
 	req, l := request288c(t, host, true)
-	root := rpcTestDir(t, "/tmp", filepath.Base(t.TempDir()), "288c-opener")
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(root)) })
+	req.StartTimeout = time.Minute
+	root, err := os.MkdirTemp("/tmp", "288c-opener-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
 	t.Setenv("TMPDIR", root) //nolint:tmgocheck // POSIX short UDS path fixture redirects os.TempDir via TMPDIR
 	host.forwarded = map[uint32]uint32{19500: port288c(t)}
 	host.onExec = loopback288c(t, host, "")
@@ -1302,7 +1301,7 @@ func wireReceiver288c(t *testing.T) (string, <-chan wire288c) {
 }
 
 func test288cExternal(t *testing.T) {
-	ctx, host := context288c(t), newRecordingSandboxRPC(t)
+	host := newRecordingSandboxRPC(t)
 	origPrepareNodeHarnessDir := prepareNodeHarnessDir
 	prepareNodeHarnessDir = dispatchRPCPrepareNodeHarnessDir
 	t.Cleanup(func() { prepareNodeHarnessDir = origPrepareNodeHarnessDir })
@@ -1328,23 +1327,34 @@ func test288cExternal(t *testing.T) {
 	req.PluginResolveOpts.PluginDir = plugins
 	canaryLog := rpcContainerCLICanary(t)
 	task := worker288cTask(t, req, "288c-external")
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
+	// Let the executor's own plugin startup timeout surface before the test deadline.
+	runCtx, cancelRun := context.WithTimeout(t.Context(), 90*time.Second)
 	runDone := make(chan struct{})
+	var outcome sb.Outcome
+	var runErr error
 	go func() {
 		defer close(runDone)
-		_, _ = executor.Execute(runCtx, task, runtime)
+		outcome, runErr = executor.Execute(runCtx, task, runtime)
 	}()
 	t.Cleanup(func() {
 		cancelRun()
 		select {
 		case <-runDone:
-		case <-time.After(5 * time.Second):
+		case <-time.After(15 * time.Second):
+			t.Error("executor did not stop after cancellation")
 		}
 	})
-	require.Eventually(t, func() bool { return hostExecCount288c(host) > 0 }, 5*time.Second, 10*time.Millisecond)
-	require.Eventually(t, func() bool { return len(events) > 0 }, 5*time.Second, 10*time.Millisecond)
-	require.NotEmpty(t, events)
+	select {
+	case event, ok := <-events:
+		require.True(t, ok, "wire receiver stopped before OpenSession")
+		require.Equal(t, "open", event.Kind)
+		require.Equal(t, mainID288c, event.ID)
+	case <-runDone:
+		t.Fatalf("executor exited before OpenSession: status=%s message=%q error=%v", outcome.Status, outcome.ErrorMessage, runErr)
+	case <-runCtx.Done():
+		t.Fatalf("waiting for OpenSession: %v", runCtx.Err())
+	}
+	require.NotEmpty(t, snapshotPluginExecs288c(host))
 	require.NoFileExists(t, canaryLog)
 	require.NotEmpty(t, rpcContainerCLICanary(t))
 }
