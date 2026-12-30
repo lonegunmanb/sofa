@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis/analysistest"
@@ -31,7 +32,7 @@ func TestHooksPurity_GeneratedAdapterAdversarial(t *testing.T) {
 		{42, `\[HP004\].*time\.Now`},
 	}
 	clockWants := []adapterWant{{6, `\[HP004\].*time\.Now`}}
-	for _, tc := range []struct {
+	fixtures := []struct {
 		name  string
 		pkg   string
 		files []string
@@ -42,23 +43,36 @@ func TestHooksPurity_GeneratedAdapterAdversarial(t *testing.T) {
 		{"internal worker adapter outside domain roots", "sofa/internal/worker/gen/admission", []string{"effects.go", "logic.go"}, clockWants},
 		{"nib worker", "sofa/nib/worker/gen/workerstate", []string{"logic.go"}, clockWants},
 		{"nib session", "sofa/nib/session/gen/turngate", []string{"logic.go"}, clockWants},
-	} {
+	}
+	const purePkg = "sofa/nib/actor/gen/pureadapter"
+	const outsidePkg = "sofa/nib/worker/workerstate"
+
+	patterns := make([]string, 0, len(fixtures)+2)
+	patterns = append(patterns, purePkg, outsidePkg)
+	for _, tc := range fixtures {
+		patterns = append(patterns, tc.pkg)
+	}
+	batch := runAdapterFixtures(t, patterns...)
+
+	for _, tc := range fixtures {
 		t.Run(tc.name, func(t *testing.T) {
-			checkAdapterDiagnostics(t, tc.pkg, tc.wants, tc.files...)
+			checkAdapterDiagnostics(t, batch, tc.pkg, tc.wants, tc.files...)
 		})
 	}
 	t.Run("pure logic", func(t *testing.T) {
-		const pkg = "sofa/nib/actor/gen/pureadapter"
-		reports := runAdapterFixture(t, pkg, "logic.go")
+		reports := checkAdapterResult(t, batch, purePkg, "logic.go")
 		if len(reports) != 0 {
 			t.Fatalf("pure logic produced analysistest errors: %v", reports)
 		}
-		if matchesMissingAdapterWants(pkg, reports, actorWants) {
+		if matchesMissingAdapterWants(purePkg, reports, actorWants) {
 			t.Fatal("pure logic with no want comments reproduced the missing-diagnostic baseline")
 		}
 	})
 	t.Run("effectful logic outside generated tree", func(t *testing.T) {
-		analysistest.Run(t, analysistest.TestData(), hookspurity.Analyzer, "sofa/nib/worker/workerstate")
+		reports := checkAdapterResult(t, batch, outsidePkg, "logic.go")
+		if len(reports) != 0 {
+			t.Fatalf("effectful logic outside generated tree produced analysistest errors: %v", reports)
+		}
 	})
 }
 
@@ -92,9 +106,65 @@ func (r *adapterReports) Errorf(format string, args ...any) {
 	*r = append(*r, fmt.Sprintf(format, args...))
 }
 
-func checkAdapterDiagnostics(t *testing.T, pkg string, wants []adapterWant, wantFiles ...string) {
+type adapterBatch struct {
+	results map[string]*analysistest.Result
+	reports map[string]adapterReports
+}
+
+func runAdapterFixtures(t *testing.T, pkgs ...string) adapterBatch {
 	t.Helper()
-	reports := runAdapterFixture(t, pkg, wantFiles...)
+	var reports adapterReports
+	results := analysistest.Run(&reports, analysistest.TestData(), hookspurity.Analyzer, pkgs...)
+	if len(results) != len(pkgs) {
+		t.Fatalf("got %d analysis results for %d packages, want one each: %v", len(results), len(pkgs), reports)
+	}
+	batch := adapterBatch{
+		results: make(map[string]*analysistest.Result, len(results)),
+		reports: make(map[string]adapterReports, len(pkgs)),
+	}
+	for _, result := range results {
+		if result.Action == nil || result.Action.Package == nil {
+			t.Fatalf("analysis result missing package metadata: %v", reports)
+		}
+		pkg := result.Action.Package.PkgPath
+		if _, exists := batch.results[pkg]; exists {
+			t.Fatalf("duplicate analysis result for %s: %v", pkg, reports)
+		}
+		batch.results[pkg] = result
+	}
+	for _, pkg := range pkgs {
+		if _, ok := batch.results[pkg]; !ok {
+			t.Fatalf("missing analysis result for %s: %v", pkg, reports)
+		}
+	}
+	for _, report := range reports {
+		pkg := adapterReportPackage(report, pkgs)
+		if pkg == "" {
+			t.Fatalf("unattributed analysistest error: %s", report)
+		}
+		batch.reports[pkg] = append(batch.reports[pkg], report)
+	}
+	return batch
+}
+
+func adapterReportPackage(report string, pkgs []string) string {
+	for _, pkg := range pkgs {
+		if strings.HasPrefix(report, pkg+"/") {
+			return pkg
+		}
+	}
+	return ""
+}
+
+func runAdapterFixture(t *testing.T, pkg string, wantFiles ...string) adapterReports {
+	t.Helper()
+	batch := runAdapterFixtures(t, pkg)
+	return checkAdapterResult(t, batch, pkg, wantFiles...)
+}
+
+func checkAdapterDiagnostics(t *testing.T, batch adapterBatch, pkg string, wants []adapterWant, wantFiles ...string) {
+	t.Helper()
+	reports := checkAdapterResult(t, batch, pkg, wantFiles...)
 	for _, report := range reports {
 		t.Error(report)
 	}
@@ -113,14 +183,13 @@ func missingAdapterReports(pkg string, wants []adapterWant) adapterReports {
 	return reports
 }
 
-func runAdapterFixture(t *testing.T, pkg string, wantFiles ...string) adapterReports {
+func checkAdapterResult(t *testing.T, batch adapterBatch, pkg string, wantFiles ...string) adapterReports {
 	t.Helper()
-	var reports adapterReports
-	results := analysistest.Run(&reports, analysistest.TestData(), hookspurity.Analyzer, pkg)
-	if len(results) != 1 {
-		t.Fatalf("%s: got %d analysis results, want one: %v", pkg, len(results), reports)
+	result, ok := batch.results[pkg]
+	if !ok {
+		t.Fatalf("%s: missing analysis result", pkg)
 	}
-	action := results[0].Action
+	action := result.Action
 	if action.Err != nil {
 		t.Fatalf("analyzing %s: %v", pkg, action.Err)
 	}
@@ -138,5 +207,5 @@ func runAdapterFixture(t *testing.T, pkg string, wantFiles ...string) adapterRep
 			t.Errorf("unexpected diagnostic outside logic.go at %s: %s", pos, diag.Message)
 		}
 	}
-	return reports
+	return batch.reports[pkg]
 }

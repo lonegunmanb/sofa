@@ -33,6 +33,10 @@ const deletingRunIds = ref<Set<string>>(new Set())
 
 let wsHandle: WSConnectionHandle | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let loadSeq = 0
+let snapshotInFlight = 0
+let disposed = false
+let wsSawDisconnect = false
 
 function isDeleting(runId: string): boolean {
   return deletingRunIds.value.has(runId)
@@ -62,6 +66,9 @@ function clearRefreshTimer() {
 
 async function loadRuns() {
   clearRefreshTimer()
+  const seq = ++loadSeq
+  const isCurrent = () => !disposed && seq === loadSeq
+  snapshotInFlight += 1
   loading.value = true
   errorMessage.value = ''
   try {
@@ -69,11 +76,14 @@ async function loadRuns() {
       namespace: namespaceFilter.value,
       status: statusFilter.value
     })
+    if (!isCurrent()) return
     runs.value = Array.isArray(loaded) ? loaded : []
   } catch (err) {
+    if (!isCurrent()) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to list runs'
   } finally {
-    loading.value = false
+    snapshotInFlight -= 1
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -144,7 +154,16 @@ function scheduleLoadRuns() {
   }, REFRESH_DEBOUNCE_MS)
 }
 
+function handleVisibilityChange() {
+  if (disposed) return
+  if (document.visibilityState !== 'visible') return
+  if (snapshotInFlight > 0) return
+  void loadRuns()
+}
+
 onMounted(() => {
+  disposed = false
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   void loadRuns()
   wsHandle = connectWS(
     undefined,
@@ -154,11 +173,26 @@ onMounted(() => {
         scheduleLoadRuns()
       }
     },
-    { topics: RUN_EVENT_TOPICS }
+    {
+      topics: RUN_EVENT_TOPICS,
+      onStatusChange: (st) => {
+        if (disposed) return
+        if (st === 'closed' || st === 'error') {
+          wsSawDisconnect = true
+          return
+        }
+        if (st === 'open' && wsSawDisconnect) {
+          wsSawDisconnect = false
+          void loadRuns()
+        }
+      }
+    }
   )
 })
 
 onUnmounted(() => {
+  disposed = true
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   clearRefreshTimer()
   wsHandle?.close()
   wsHandle = null

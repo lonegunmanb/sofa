@@ -798,6 +798,11 @@ export interface ConnectWSOptions {
   topics?: string[]
   /** Defaults to `true`; an explicit `close()` always wins over this flag. */
   autoReconnect?: boolean
+  /**
+   * Connection lifecycle callback for callers that pass a plain event handler as the second
+   * argument. Ignored when the callbacks object already supplies `onStatusChange`.
+   */
+  onStatusChange?: (status: WSStatus) => void
 }
 
 const WS_RECONNECT_BACKOFF_MS = [500, 1000, 2000, 5000] as const
@@ -823,6 +828,7 @@ export function connectWS(
   opts: ConnectWSOptions = {}
 ): WSConnectionHandle {
   const callbacks: WSCallbacks = typeof handler === 'function' ? { onEvent: handler } : handler
+  const notifyStatus = callbacks.onStatusChange ?? opts.onStatusChange
   const autoReconnect = opts.autoReconnect !== false
   let attempts = 0
   let closedByUser = false
@@ -848,20 +854,20 @@ export function connectWS(
   }
 
   function open() {
-    callbacks.onStatusChange?.('connecting')
+    notifyStatus?.('connecting')
     const ws = new WebSocket(buildWSUrl(runId, opts.topics), buildWSProtocols(getApiToken()))
     socket = ws
     ws.onopen = () => {
       attempts = 0
-      callbacks.onStatusChange?.('open')
+      notifyStatus?.('open')
     }
     // A failed handshake always ends in `close`, so only that handler arms the retry timer.
     ws.onerror = () => {
-      callbacks.onStatusChange?.('error')
+      notifyStatus?.('error')
     }
     ws.onclose = () => {
       if (socket === ws) socket = null
-      callbacks.onStatusChange?.('closed')
+      notifyStatus?.('closed')
       scheduleReconnect()
     }
     ws.onmessage = (msg: MessageEvent) => {
@@ -882,6 +888,7 @@ export function connectWS(
       const ws = socket
       socket = null
       if (!ws) return
+      ws.onopen = null
       ws.onclose = null
       ws.onerror = null
       ws.onmessage = null

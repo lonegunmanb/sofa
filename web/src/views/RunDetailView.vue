@@ -163,6 +163,9 @@ let wsHandle: WSConnectionHandle | null = null
 let runRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let narrowQuery: MediaQueryList | null = null
 let logFlushScheduled = false
+let disposed = false
+let wsSawDisconnect = false
+let snapshotInFlight = 0
 const dirtyLogNodes = new Set<string>()
 /** Set while a card click is in flight: DagCanvas emits `focus-node` then `toggle-expand`. */
 let cardClickPending = false
@@ -271,10 +274,12 @@ async function primePanelLogs(nodeAddr: string) {
 let runLoadSeq = 0
 
 async function loadRun() {
-  if (!props.runId) return
+  if (!props.runId || disposed) return
+  clearRunRefreshTimer()
   const seq = ++runLoadSeq
   const runId = props.runId
-  const isCurrent = () => seq === runLoadSeq && runId === props.runId
+  const isCurrent = () => !disposed && seq === runLoadSeq && runId === props.runId
+  snapshotInFlight += 1
   loading.value = true
   errorMessage.value = ''
   try {
@@ -286,6 +291,7 @@ async function loadRun() {
     if (!isCurrent()) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load run'
   } finally {
+    snapshotInFlight -= 1
     if (isCurrent()) loading.value = false
   }
 }
@@ -559,14 +565,31 @@ function handleWSEvent(ev: WSEvent) {
 
 function reconnectWS() {
   wsHandle?.close()
+  wsSawDisconnect = false
   // The run feed deliberately keeps the legacy `?run_id=` URL: the run page needs both the run and
   // the node log topics, and the byte-exact URL is part of the published WS contract.
   wsHandle = connectWS(props.runId, {
     onEvent: handleWSEvent,
     onStatusChange: (st) => {
+      if (disposed) return
       wsStatus.value = st
+      if (st === 'closed' || st === 'error') {
+        wsSawDisconnect = true
+        return
+      }
+      if (st === 'open' && wsSawDisconnect) {
+        wsSawDisconnect = false
+        void loadRun()
+      }
     }
   })
+}
+
+function handleVisibilityChange() {
+  if (disposed) return
+  if (document.visibilityState !== 'visible') return
+  if (snapshotInFlight > 0) return
+  void loadRun()
 }
 
 function resetLiveLogs() {
@@ -606,16 +629,20 @@ function syncNarrow() {
 }
 
 onMounted(() => {
+  disposed = false
   if (typeof window.matchMedia === 'function') {
     narrowQuery = window.matchMedia(NARROW_QUERY)
     syncNarrow()
     narrowQuery.addEventListener?.('change', syncNarrow)
   }
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   void loadRun()
   reconnectWS()
 })
 
 onUnmounted(() => {
+  disposed = true
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   narrowQuery?.removeEventListener?.('change', syncNarrow)
   narrowQuery = null
   wsHandle?.close()

@@ -46,12 +46,12 @@ type RecoveryResult struct {
 
 // Manager orchestrates epoch-scoped two-phase checkpoint persistence and aligned cross-machine recovery.
 type Manager struct {
-	runID      string
-	nodeAddr   string
-	repoURL    string
-	auth       git.AuthConfig
-	stateStore NodeStateStore
-	gitAdapter git.Adapter
+	runID       string
+	nodeAddr    string
+	repoURL     string
+	auth        git.AuthConfig
+	stateStore  NodeStateStore
+	gitAdapter  git.Adapter
 	blobStore   blob.Store
 	snapshots   *nibcheckpoint.SnapshotStore
 	qcReprosDir string
