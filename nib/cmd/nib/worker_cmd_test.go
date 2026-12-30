@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,6 +36,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/lonegunmanb/sofa/nib/worker"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
@@ -536,17 +540,6 @@ func TestWorkerVersionedPluginPolicyFlags(t *testing.T) {
 					missing = append(missing, name)
 				}
 			}
-			if len(missing) == len(names) {
-				if len(tc.args) == 0 {
-					require.NoError(t, err)
-					require.True(t, ran)
-				} else {
-					require.ErrorContains(t, err, "unknown flag")
-					require.False(t, ran)
-				}
-				// PENDING_IMPL: nib worker parses all six versioned plugin policy flags.
-				t.Skip("pending implementation in next worker")
-			}
 			require.Empty(t, missing)
 			require.NoError(t, err)
 			require.True(t, ran)
@@ -592,7 +585,8 @@ func TestWorkerVersionedPolicyFlagsReachProductionAssembly(t *testing.T) {
 	args := []string{
 		"--listen", callback, "--id", "worker-policy-fixture", "--state-dir", t.TempDir(),
 		"--dapr-grpc-port", port, "--app-api-token=", "--dapr-api-token=", "--heartbeat-interval=1h",
-		"--plugin-cache-dir", cacheDir, "--plugin-offline", "--plugin-idle-ttl", "90s", "--plugin-max-pooled", "3",
+		"--plugin-cache-dir", cacheDir, "--plugin-offline", "--plugin-idle-ttl", "90s", "--plugin-max-pooled", "1",
+		"--max-concurrency", "2",
 		"--allow-executor-source", source, "--allow-executor-source", "github.com/example/second",
 		"--allow-host-helper-source", "fixture-helper=" + source,
 		"--allow-host-helper-source", "fixture-helper=github.com/example/helper-only",
@@ -604,20 +598,14 @@ func TestWorkerVersionedPolicyFlagsReachProductionAssembly(t *testing.T) {
 	select {
 	case <-dapr.registered:
 	case runErr := <-done:
-		if cmd.Flags().Lookup("plugin-cache-dir") == nil || runErr != nil {
-			// Existing production startup is the trigger; pending assertions sit after it.
-			require.Error(t, runErr)
-			t.Skip("pending implementation in next worker")
-		}
 		t.Fatalf("worker exited before registration: %v", runErr)
 	case <-time.After(versionedPolicyWatchdog):
 		t.Fatal("worker did not register with loopback Dapr")
 	}
 	registered := dapr.registration()
-	if cmd.Flags().Lookup("plugin-cache-dir") == nil {
-		t.Skip("pending implementation in next worker")
-	}
+	require.NotNil(t, cmd.Flags().Lookup("plugin-cache-dir"))
 	require.Equal(t, []string{source, "github.com/example/second"}, registered.AllowedExecutorSources)
+	require.Equal(t, 1, registered.MaxConcurrency, "versioned pool bound must cap advertised concurrency")
 
 	ref := model.PluginRef{Source: source, Version: "1.0.0", Assets: map[string]model.PluginAsset{
 		runtime.GOOS + "_" + runtime.GOARCH: {SHA256: strings.Repeat("a", 64), BinaryName: "fixture"},
@@ -626,18 +614,95 @@ func TestWorkerVersionedPolicyFlagsReachProductionAssembly(t *testing.T) {
 		TaskID: "offline-cache-miss", Executor: "test.exec", ExecutorRef: &ref, Owner: model.OwnerRef{Namespace: "tenant-a", Kind: "run", ID: "owner"},
 	}}
 	response := postWorkerURL(t, callback, "/start_task", req)
-	admissionErr := worker.NewVersionedExecutorResolver(worker.VersionedExecutorOptions{}).CanAdmit(&ref)
-	if response.Code == http.StatusOK && admissionErr != nil {
-		t.Skip("pending implementation in next worker")
-	}
+	require.Error(t, worker.NewVersionedExecutorResolver(worker.VersionedExecutorOptions{}).CanAdmit(&ref))
 	require.Equal(t, http.StatusUnprocessableEntity, response.Code, response.Body.String())
-	require.Zero(t, dapr.fetchRequests.Load(), "offline allowed cache misses must not fetch")
+	require.Contains(t, response.Body.String(), "plugin is not cached and installer is offline",
+		"offline cache miss must report the offline policy reason")
 	require.Zero(t, dapr.startRequests.Load(), "offline cache miss must not start task actor")
 	cancel()
 	select {
-	case <-done:
+	case runErr := <-done:
+		require.ErrorIs(t, runErr, context.Canceled)
 	case <-time.After(versionedPolicyWatchdog):
 		t.Fatal("worker command did not stop")
+	}
+}
+
+func TestBuildWorkerVersionedPluginsFailsClosedByDefault(t *testing.T) {
+	cfg := workerConfig{pluginCacheDir: t.TempDir(), pluginIdleTTL: time.Minute, pluginMaxPooled: 4}
+	execResolver, helperResolver, err := buildWorkerVersionedPlugins(cfg)
+	require.NoError(t, err)
+	require.NotNil(t, execResolver)
+	require.NotNil(t, helperResolver)
+	_, ok := helperResolver.(*worker.VersionedHostHelperResolver)
+	require.True(t, ok, "CLI must always install an independent versioned helper resolver")
+	ref := model.PluginRef{Source: "github.com/example/executor", Version: "1.0.0", Assets: map[string]model.PluginAsset{
+		runtime.GOOS + "_" + runtime.GOARCH: {SHA256: strings.Repeat("a", 64), BinaryName: "fixture"},
+	}}
+	require.Error(t, execResolver.CanAdmit(&ref), "empty executor allowlist must fail closed")
+	task := executor.AssignedTask{Spec: model.TaskSpec{
+		HostHelperRefs: map[string]model.PluginRef{"fixture-helper": ref},
+	}}
+	_, found, err := helperResolver.Resolve(t.Context(), task, "fixture-helper")
+	require.False(t, found)
+	require.Error(t, err, "empty helper allowlist must fail closed")
+}
+
+func TestWorkerVersionedHostHelperLegacyScopePolicy(t *testing.T) {
+	const source = "github.com/example/helper-fixture"
+	const helperName = "fixture-helper"
+	body := []byte("#!/bin/sh\nexit 0\n")
+	bodySum := sha256.Sum256(body)
+	sha := hex.EncodeToString(bodySum[:])
+	canonical, err := model.NormalizePluginSource(source)
+	require.NoError(t, err)
+	sourceSum := sha256.Sum256([]byte(canonical))
+	platform := runtime.GOOS + "_" + runtime.GOARCH
+	cacheDir := t.TempDir()
+	binaryDir := filepath.Join(
+		cacheDir,
+		hex.EncodeToString(sourceSum[:]),
+		"1.0.0",
+		platform,
+		sha,
+	)
+	require.NoError(t, os.MkdirAll(binaryDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(binaryDir, helperName), body, 0o600))
+	ref := model.PluginRef{Source: source, Version: "1.0.0", Assets: map[string]model.PluginAsset{
+		platform: {SHA256: sha, BinaryName: helperName},
+	}}
+	task := executor.AssignedTask{TaskID: "helper-scope", Spec: model.TaskSpec{
+		HostHelperRefs: map[string]model.PluginRef{helperName: ref},
+	}}
+	for _, tc := range []struct {
+		name       string
+		legacy     bool
+		wantScopes []string
+	}{
+		{name: "default host helper only", wantScopes: []string{model.SecretScopeHostHelper}},
+		{
+			name:       "legacy git scope opt-in",
+			legacy:     true,
+			wantScopes: []string{model.SecretScopeHostHelper, model.SecretScopeGitCredHelper},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := workerConfig{
+				pluginCacheDir:           cacheDir,
+				pluginOffline:            true,
+				pluginIdleTTL:            time.Minute,
+				pluginMaxPooled:          4,
+				allowHostHelperSources:   []string{helperName + "=" + source},
+				hostHelperLegacyGitScope: tc.legacy,
+			}
+			_, helperResolver, buildErr := buildWorkerVersionedPlugins(cfg)
+			require.NoError(t, buildErr)
+			registration, found, resolveErr := helperResolver.Resolve(t.Context(), task, helperName)
+			require.NoError(t, resolveErr)
+			require.True(t, found)
+			require.ElementsMatch(t, tc.wantScopes, registration.Scopes)
+			require.NotEmpty(t, registration.ExternalBinary)
+		})
 	}
 }
 
@@ -648,7 +713,6 @@ type versionedPolicyDapr struct {
 	registered    chan struct{}
 	mu            sync.Mutex
 	req           registry.RegisterProcessReq
-	fetchRequests atomic.Int32
 	startRequests atomic.Int32
 }
 
@@ -733,8 +797,7 @@ func TestWorkerDefaultVersionedAllowlistRemainsEmptyInAssembly(t *testing.T) {
 	select {
 	case <-dapr.registered:
 	case runErr := <-done:
-		require.NoError(t, runErr)
-		t.Skip("pending implementation in next worker")
+		t.Fatalf("worker exited before registration: %v", runErr)
 	case <-time.After(versionedPolicyWatchdog):
 		t.Fatal("default worker did not register with loopback Dapr")
 	}
@@ -746,16 +809,56 @@ func TestWorkerDefaultVersionedAllowlistRemainsEmptyInAssembly(t *testing.T) {
 	req := worker.StartTaskReq{TaskID: "default-denied", ProcessID: "worker-empty-policy", Generation: 1, Attempt: 1, LeaseID: "empty-policy-lease",
 		Spec: model.TaskSpec{TaskID: "default-denied", Executor: "test.exec", ExecutorRef: &ref, Owner: model.OwnerRef{Namespace: "tenant-a", Kind: "run", ID: "owner"}}}
 	response := postWorkerURL(t, callback, "/start_task", req)
-	if response.Code == http.StatusOK {
-		t.Skip("pending implementation in next worker")
-	}
 	require.Equal(t, http.StatusUnprocessableEntity, response.Code, response.Body.String())
-	require.Zero(t, dapr.fetchRequests.Load())
 	require.Zero(t, dapr.startRequests.Load())
 	cancel()
 	select {
-	case <-done:
+	case runErr := <-done:
+		require.ErrorIs(t, runErr, context.Canceled)
 	case <-time.After(versionedPolicyWatchdog):
 		t.Fatal("default worker command did not stop")
+	}
+}
+
+// --- QC round 2 regression tests ---
+
+func TestQCStaticWorkerKeepsConfiguredConcurrency(t *testing.T) {
+	dapr, port := startVersionedPolicyDapr(t)
+	callback, err := ensureConcreteAddr("127.0.0.1:0")
+	require.NoError(t, err)
+	cmd := newWorkerCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--listen", callback, "--id", "qc-static-worker", "--state-dir", t.TempDir(),
+		"--dapr-grpc-port", port, "--app-api-token=", "--dapr-api-token=", "--heartbeat-interval=1h", "--max-concurrency=20"})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ctx) }()
+	defer cancel()
+	select {
+	case <-dapr.registered:
+	case err := <-done:
+		t.Fatalf("worker exited before registration: %v", err)
+	case <-time.After(versionedPolicyWatchdog):
+		t.Fatal("worker did not register")
+	}
+	registered := dapr.registration()
+	require.Empty(t, registered.AllowedExecutorSources)
+	require.Equal(t, 20, registered.MaxConcurrency, "an unused versioned executor pool must not cap static capacity")
+	ref := model.PluginRef{Source: "github.com/denied/executor", Version: "1.0.0", Assets: map[string]model.PluginAsset{
+		runtime.GOOS + "_" + runtime.GOARCH: {SHA256: strings.Repeat("c", 64), BinaryName: "fixture"},
+	}}
+	req := worker.StartTaskReq{TaskID: "qc-static-pinned", ProcessID: "qc-static-worker", Generation: 1, Attempt: 1, LeaseID: "qc-static-pinned-lease",
+		Spec: model.TaskSpec{TaskID: "qc-static-pinned", Executor: "test.exec", ExecutorRef: &ref, Owner: model.OwnerRef{Namespace: "tenant-a", Kind: "run", ID: "owner"}}}
+	response := postWorkerURL(t, callback, "/start_task", req)
+	require.Equal(t, http.StatusUnprocessableEntity, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), "UNSUPPORTED_EXECUTOR")
+	require.Zero(t, dapr.startRequests.Load(), "empty executor policy must fail closed before dispatch")
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(versionedPolicyWatchdog):
+		t.Fatal("worker did not stop")
 	}
 }

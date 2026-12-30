@@ -184,12 +184,15 @@ type Options struct {
 	HostHelpers        map[string]HostHelperRegistration
 	// HostHelperResolver optionally replaces the static HostHelpers lookup.
 	HostHelperResolver HostHelperResolver
-	LLMProxy           *LLMProxyOptions
-	EventSink          executor.EventSink
-	TaskEventSink      TaskEventSink
-	ShutdownPublisher  WorkerShutdownPublisher
-	Clock              func() time.Time
-	OnProcessIDChanged func(oldID, newID string)
+	// VersionedHostHelpers optionally resolves pinned helper references under an
+	// independent (helper, source) policy while unpinned names use HostHelpers.
+	VersionedHostHelpers HostHelperResolver
+	LLMProxy             *LLMProxyOptions
+	EventSink            executor.EventSink
+	TaskEventSink        TaskEventSink
+	ShutdownPublisher    WorkerShutdownPublisher
+	Clock                func() time.Time
+	OnProcessIDChanged   func(oldID, newID string)
 	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
 	// the health loop (for example on CPU-only nodes).
 	DeviceProbe func(ctx context.Context) ([]sched.NodeDeviceGroup, error)

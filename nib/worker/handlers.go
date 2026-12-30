@@ -204,6 +204,24 @@ func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
 		writeReserveError(wr, admitErr)
 		return
 	}
+	if req.Spec.ExecutorRef != nil {
+		acquireCtx, cancelAcquire := versionedAcquireContext(r.Context(), handle)
+		exec, release, acquireErr := w.acquireVersionedExecutor(acquireCtx, req)
+		cancelAcquire()
+		if acquireErr != nil {
+			if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
+				acquireErr = admitErr
+			}
+			w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil, nil)
+			writeReserveError(wr, acquireErr)
+			return
+		}
+		if attachErr := w.attachReservedExecutor(handle, exec, release); attachErr != nil {
+			w.rollbackStartReserve(req.ProcessID, handle.key, handle, resolved, nil, nil)
+			writeReserveError(wr, attachErr)
+			return
+		}
+	}
 	proxyAttempt, err := w.startLLMProxy(r.Context(), req)
 	if err != nil {
 		if admitErr := w.checkReservationAdmitting(handle); admitErr != nil {
@@ -237,6 +255,60 @@ func (w *TaskWorker) admitTaskSandbox(handle *activeTask, resolved *secrets.Reso
 	return w.prepareTaskSandbox(handle, resolved, proxyAttempt)
 }
 
+func (w *TaskWorker) acquireVersionedExecutor(ctx context.Context, req StartTaskReq) (executor.TaskExecutor, func(), error) {
+	if req.Spec.ExecutorRef == nil {
+		return nil, nil, nil
+	}
+	if w.opts.VersionedExecutors == nil {
+		return nil, nil, ErrUnsupportedExecutor
+	}
+	return w.opts.VersionedExecutors.Acquire(ctx, req.Spec.Owner.Namespace, req.Spec.ExecutorRef)
+}
+
+func versionedAcquireContext(reqCtx context.Context, handle *activeTask) (context.Context, context.CancelFunc) {
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(reqCtx)
+	if handle == nil || handle.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(handle.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (w *TaskWorker) attachReservedExecutor(handle *activeTask, exec executor.TaskExecutor, release func()) error {
+	selected := exec
+	if lookup, ok := exec.(interface {
+		Lookup(string) (executor.TaskExecutor, bool)
+	}); ok && handle != nil {
+		impl, found := lookup.Lookup(handle.assign.Spec.Executor)
+		if !found {
+			if release != nil {
+				release()
+			}
+			return ErrUnsupportedExecutor
+		}
+		selected = impl
+	}
+	w.mu.Lock()
+	if handle != nil && w.active[handle.key] == handle && handle.phase == domain.PhaseReserving &&
+		!handle.aborted && (handle.ctx == nil || handle.ctx.Err() == nil) {
+		handle.exec = selected
+		handle.execRelease = release
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	return ErrStaleProcess
+}
+
 func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTaskResp, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -249,7 +321,15 @@ func (w *TaskWorker) beginStartReserve(req StartTaskReq) (*activeTask, *StartTas
 	if w.draining {
 		return nil, nil, ErrWorkerDraining
 	}
-	resolvedExec, execOK := w.executors.Lookup(req.Spec.Executor)
+	var resolvedExec executor.TaskExecutor
+	execOK := false
+	if req.Spec.ExecutorRef != nil {
+		if w.opts.VersionedExecutors != nil && w.opts.VersionedExecutors.CanAdmit(req.Spec.ExecutorRef) == nil {
+			execOK = true
+		}
+	} else {
+		resolvedExec, execOK = w.executors.Lookup(req.Spec.Executor)
+	}
 	resp, err := w.stateMachine.OnBeginReserve(context.Background(), &domain.BeginReserveReq{ //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
 		ProcessID:         req.ProcessID,
 		LeaseID:           req.LeaseID,
@@ -310,6 +390,9 @@ func (w *TaskWorker) checkReservationAdmitting(handle *activeTask) error {
 }
 
 func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt, sandboxMgr *taskSandboxManager) {
+	if handle != nil {
+		handle.releaseExec()
+	}
 	w.mu.Lock()
 	if handle != nil && w.active[key] == handle && handle.phase == domain.PhaseReserving && w.stateMachine != nil {
 		_, _ = w.stateMachine.OnRollbackReserve(context.Background(), &domain.RollbackReserveReq{ProcessID: pid, Key: key}) //nolint:tmgocheck // in-memory actor serialized atomically with w.active under w.mu
@@ -324,6 +407,7 @@ func (w *TaskWorker) rollbackStartReserve(pid, key string, handle *activeTask, r
 
 func cleanupReservedHandle(handle *activeTask, resolved *secrets.ResolvedSecrets, proxyAttempt *llmproxy.Attempt, sandboxMgr *taskSandboxManager) {
 	if handle != nil {
+		handle.releaseExec()
 		handle.closeDone()
 		if handle.cancel != nil {
 			handle.cancel()
@@ -690,6 +774,8 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 	case errors.Is(err, ErrWorkerCapacity):
 		writeError(wr, http.StatusConflict, "CAPACITY_EXHAUSTED", err.Error())
 	case errors.Is(err, ErrUnsupportedExecutor):
+		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
+	case errors.Is(err, ErrVersionedExecutorUnavailable):
 		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
 	case errors.Is(err, ErrEmergencyStop):
 		writeError(wr, http.StatusConflict, "EMERGENCY_STOP", err.Error())

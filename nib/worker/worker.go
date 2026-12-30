@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -37,6 +38,19 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.VersionedExecutors != nil {
+		versioned := opts.VersionedExecutors
+		killer := opts.EmergencyHarnessKiller
+		if killer == nil {
+			killer = harnessruntime.EmergencyKillActiveHarnessProcesses
+		}
+		opts.EmergencyHarnessKiller = func(ctx context.Context) int {
+			killed := killer(ctx)
+			versioned.EmergencyTerminateContext(ctx)
+			return killed
+		}
+	}
+	opts.HostHelperResolver = composeHostHelperResolver(opts)
 	llmProxy, err := newLLMProxyManager(opts.SecretResolver, opts.LLMProxy)
 	if err != nil {
 		return nil, err
@@ -107,6 +121,11 @@ func normalizeWorkerOptions(opts *Options) ([]string, string, string, error) {
 	if opts.Capacity.MaxConcurrency <= 0 {
 		opts.Capacity.MaxConcurrency = registry.DefaultWorkerMaxConcurrency
 	}
+	if opts.VersionedExecutors != nil && opts.VersionedExecutors.HasAllowedExecutorSources() {
+		if limit := opts.VersionedExecutors.MaxPooledExecutors(); limit > 0 && opts.Capacity.MaxConcurrency > limit {
+			opts.Capacity.MaxConcurrency = limit
+		}
+	}
 	opts.Capacity.Attributes = cloneMap(opts.Capacity.Attributes)
 	opts.HostHelpers = cloneHostHelperRegistrations(opts.HostHelpers)
 	if opts.HeartbeatInterval <= 0 {
@@ -119,6 +138,27 @@ func normalizeWorkerOptions(opts *Options) ([]string, string, string, error) {
 		opts.DeviceHealthInterval = DefaultDeviceHealthInterval
 	}
 	return taints, processID, appID, nil
+}
+
+func composeHostHelperResolver(opts Options) HostHelperResolver {
+	versioned := opts.VersionedHostHelpers
+	static := opts.HostHelperResolver
+	if versioned == nil {
+		if resolver, ok := static.(*VersionedHostHelperResolver); ok {
+			versioned = resolver
+			static = nil
+		}
+	}
+	if static == nil && len(opts.HostHelpers) > 0 {
+		static = StaticHostHelperResolver(opts.HostHelpers)
+	}
+	if versioned == nil && static == nil {
+		return nil
+	}
+	return &routingHostHelperResolver{
+		versioned: versioned,
+		static:    static,
+	}
 }
 
 // closeStateMachine releases the in-memory state machine. It MUST be called
@@ -339,6 +379,7 @@ func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
 		Devices:                devicehealth.Clone(w.devices),
 		AllowHostSandbox:       w.opts.Capacity.AllowHostSandbox,
 		SupportedExecutors:     w.executors.SupportedExecutors(),
+		AllowedExecutorSources: append([]string(nil), w.opts.AllowedExecutorSources...),
 		Taints:                 append([]string(nil), w.taints...),
 	}
 }
@@ -633,6 +674,9 @@ func (w *TaskWorker) executorSetChanged() bool {
 
 func (w *TaskWorker) closeExecutors() {
 	w.closeExecOnce.Do(func() {
+		if w.opts.VersionedExecutors != nil {
+			w.opts.VersionedExecutors.CloseAll()
+		}
 		closer, ok := w.executors.(executor.ExecutorCloser)
 		if !ok {
 			return
