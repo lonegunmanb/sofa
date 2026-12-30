@@ -240,6 +240,7 @@ type runState struct {
 	qcVerdictOriginalDecision    string
 	qcVerdictTriagedDowngrades   int
 	qcVerdictTriageDowngradedIDs []string
+	prevQCVerdictSummaryDigest   string
 	consecutivePedanticQCRounds  int
 	qcCircuitBroken              bool
 
@@ -740,6 +741,9 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 	if restErr := st.qcLedger.Restore(snapBytes); restErr != nil {
 		return restErr
 	}
+	if prevDigest := extractPrevQCVerdictSummaryDigest(snapBytes, SecretRedactorFromContext(ctx)); prevDigest != "" {
+		st.prevQCVerdictSummaryDigest = prevDigest
+	}
 	if err := r.restoreQCReprosFromLedger(ctx, st); err != nil {
 		return err
 	}
@@ -788,7 +792,7 @@ func (r *WorkerRunner) restoreRecoveredPedanticCircuit(ctx context.Context, st *
 	st.qcLedger.SetPedanticCircuitState(st.recoveredConsecutivePedantic, st.recoveredQCCircuitBroken)
 	st.consecutivePedanticQCRounds = st.recoveredConsecutivePedantic
 	st.qcCircuitBroken = st.recoveredQCCircuitBroken
-	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+	if err := r.persistQCLedgerForState(ctx, st); err != nil {
 		return err
 	}
 	return nil
@@ -812,7 +816,7 @@ func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecuti
 		return nil
 	}
 	st.qcLedger.MarkArbitrationExecuted(st.forceFreshNextQC)
-	return r.persistQCLedger(ctx, req.Epoch, st.qcLedger)
+	return r.persistQCLedgerForState(ctx, st)
 }
 
 func (s *runState) initRecoveredQCPrompt() {
@@ -861,6 +865,31 @@ func (s *runState) effectiveQCAuditRound() int {
 		return s.qcRound
 	}
 	return s.qcLedger.PriorAuditRounds() + s.qcRound
+}
+
+func normalizeReviseTriageVerdictSummary(summary string) string {
+	return strings.Join(strings.Fields(summary), " ")
+}
+
+// qcVerdictSummaryChanged reports whether the current QC round's normalized, scrubbed
+// verdict summary differs from the previous QC round's summary. It only fires on Round 2+
+// once a previous summary has been observed and the current rationale is non-empty.
+func (s *runState) qcVerdictSummaryChanged(ctx context.Context, summary string) bool {
+	if s == nil || s.effectiveQCAuditRound() < 2 {
+		return false
+	}
+	digest := qcVerdictSummaryDigest(summary, SecretRedactorFromContext(ctx))
+	if digest == "" || s.prevQCVerdictSummaryDigest == "" {
+		return false
+	}
+	return digest != s.prevQCVerdictSummaryDigest
+}
+
+func (s *runState) recordQCVerdictSummary(ctx context.Context, summary string) {
+	if s == nil {
+		return
+	}
+	s.prevQCVerdictSummaryDigest = qcVerdictSummaryDigest(summary, SecretRedactorFromContext(ctx))
 }
 
 // restoreQCReprosFromLedger restores the latest post-QC qc-repros snapshot recorded on the QC

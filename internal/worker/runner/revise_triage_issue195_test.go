@@ -43,8 +43,6 @@ func TestIssue195_ReviseWithChangedSummary(t *testing.T) {
 				// Reproduce the issue: QC accepted the new rationale, but triage never saw it.
 				require.Equal(t, issue195Changed, got.verdicts[changedRound-1].Summary)
 				assertIssue195Exhausted(t, got, len(submissions))
-				// PENDING_IMPL: A changed rationale alone reopens triage and can end the QC loop.
-				t.Skip("pending implementation in next worker")
 			}
 			require.Len(t, got.calls, 2)
 			current := got.calls[1]
@@ -126,8 +124,6 @@ func TestIssue195_ReviseTriagePromptAdversarial(t *testing.T) {
 			prompt := runner.BuildReviseTriagePrompt(input)
 			if !strings.Contains(prompt, "<"+issue195Fence+">") {
 				require.NotContains(t, prompt, prefix, "the baseline omits the rationale from triage")
-				// PENDING_IMPL: Pass a scrubbed rationale in its own bounded, escaped fence.
-				t.Skip("pending implementation in next worker")
 			}
 			serialized, err := json.Marshal(input)
 			require.NoError(t, err)

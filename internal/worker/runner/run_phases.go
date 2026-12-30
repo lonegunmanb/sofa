@@ -124,7 +124,7 @@ func (r *WorkerRunner) handleSpecialWorkOutcome(ctx context.Context, st *runStat
 			outcome, failErr := failedOutcome(ckptErr)
 			return outcome, true, failErr
 		}
-		if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+		if err := r.persistQCLedgerForState(ctx, st); err != nil {
 			outcome, failErr := failedOutcome(err)
 			return outcome, true, failErr
 		}
@@ -135,7 +135,7 @@ func (r *WorkerRunner) handleSpecialWorkOutcome(ctx context.Context, st *runStat
 		}, true, nil
 
 	case session.OutcomePaused:
-		if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+		if err := r.persistQCLedgerForState(ctx, st); err != nil {
 			outcome, failErr := failedOutcome(err)
 			return outcome, true, failErr
 		}
@@ -405,7 +405,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	containerQC.restoreWorkspace(ctx, st.qcRound, qcWorkspaceWarnFunc(st.req))
 	if tamperErr := containerQC.verify(); tamperErr != nil {
 		_ = r.snapshotQCReprosToLedger(ctx, st)
-		_ = r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger)
+		_ = r.persistQCLedgerForState(ctx, st)
 		outcome, failErr := failedOutcome(tamperErr)
 		return outcome, loopReturn, failErr
 	}
@@ -417,7 +417,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		outcome, failErr := failedOutcome(snapReproErr)
 		return outcome, loopReturn, failErr
 	}
-	if snapErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); snapErr != nil {
+	if snapErr := r.persistQCLedgerForState(ctx, st); snapErr != nil {
 		outcome, failErr := failedOutcome(snapErr)
 		return outcome, loopReturn, failErr
 	}
@@ -429,16 +429,16 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		return outcome, loopReturn, failErr
 	}
 	st.lastQCSessionID = qcRes.SessionID
-	var gateResult reviseTriageGateResult
-	if !isReviseQCDecision(qcRes.Verdict.Decision) || st.qcLedger.HasNewBlockerOrHintUpdateInRound(st.effectiveQCAuditRound()) {
-		var gateErr error
-		gateResult, gateErr = r.runReviseTriageGate(ctx, st, &qcRes)
-		if gateErr != nil {
-			outcome, failErr := failedOutcome(gateErr)
-			return outcome, loopReturn, failErr
-		}
+	gateResult, gateErr := r.maybeRunReviseTriageGate(ctx, st, &qcRes, convergence.frozen)
+	if gateErr != nil {
+		outcome, failErr := failedOutcome(gateErr)
+		return outcome, loopReturn, failErr
 	}
 	if !gateResult.emitted {
+		if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
+			outcome, failErr := failedOutcome(persistErr)
+			return outcome, loopReturn, failErr
+		}
 		st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
 	}
 	if !isReviseQCDecision(qcRes.Verdict.Decision) {
@@ -475,7 +475,7 @@ func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (
 	st.lastQCSessionID = ""
 	st.qcLedger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, st.qcRound)
 	st.qcLedger.ResetFreezeBaselineForFreshQC(st.effectiveQCAuditRound())
-	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+	if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
 		return "", persistErr
 	}
 	freshBase := strings.TrimSpace(st.baseSHA)
@@ -726,7 +726,7 @@ func (r *WorkerRunner) runArbitrationRound(ctx context.Context, st *runState, qc
 		arbRes.Payload.ArbitrationsUsed = st.qcLedger.ArbitrationsUsed()
 		arbRes.Payload.MaxArbitrations = effectiveMaxArbitrations(st.cfg.duo)
 	}
-	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+	if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
 		outcome, failErr := failedOutcome(persistErr)
 		return outcome, loopReturn, failErr
 	}
@@ -862,7 +862,7 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 			})
 		},
 		Persist: func(persistCtx context.Context) error {
-			return r.persistQCLedger(persistCtx, st.req.Epoch, st.qcLedger)
+			return r.persistQCLedgerForState(persistCtx, st)
 		},
 	})
 	if negErr != nil {
@@ -922,7 +922,7 @@ func (r *WorkerRunner) pauseNegotiationForHuman(ctx context.Context, st *runStat
 		outcome, failErr := failedOutcome(ckptErr)
 		return outcome, loopReturn, failErr
 	}
-	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+	if err := r.persistQCLedgerForState(ctx, st); err != nil {
 		outcome, failErr := failedOutcome(err)
 		return outcome, loopReturn, failErr
 	}
