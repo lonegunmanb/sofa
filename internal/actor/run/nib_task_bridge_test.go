@@ -447,3 +447,85 @@ func TestNibTaskBridgePreservesQueuedPreRunningStatus(t *testing.T) {
 		assert.Equal(t, StatusQueuedSlot, resp.Status, "status %s must remain active", status)
 	}
 }
+
+func TestSlice304NibTaskBridgeExecutorReferences(t *testing.T) {
+	t.Parallel()
+	for _, versioned := range []bool{false, true} {
+		name := "static executor with no lock"
+		if versioned {
+			name = "locked executor and git credential helper"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := slice304TaskExecutorRef()
+			require.NoError(t, want.Validate())
+			call := slice304DispatchWorker(t, versioned, want)
+			var submitted task.SubmitTaskReq
+			require.NoError(t, json.Unmarshal(call.body, &submitted))
+			require.Equal(t, uint64(3), submitted.Spec.Generation)
+			require.Equal(t, "run-slice-304", submitted.Spec.Owner.ID)
+			if !versioned {
+				require.Equal(t, "sofa.worker.v1", submitted.Spec.Executor)
+				require.Nil(t, submitted.Spec.ExecutorRef)
+				require.Empty(t, submitted.Spec.HostHelperRefs)
+				require.NotContains(t, string(call.body), `"executor_ref"`)
+				require.NotContains(t, string(call.body), `"host_helper_refs"`)
+				return
+			}
+			// PENDING_IMPL: the bridge must submit both refs with the same exact version and all four assets.
+			if os.Getenv("SOFA_SLICE304_RUN_PENDING") != "1" {
+				t.Skip("pending implementation in next worker")
+			}
+			require.NotNil(t, submitted.Spec.ExecutorRef)
+			require.Equal(t, want, *submitted.Spec.ExecutorRef)
+			require.Equal(t, map[string]model.PluginRef{"git-credential": want}, submitted.Spec.HostHelperRefs)
+			require.NoError(t, submitted.Spec.Validate())
+		})
+	}
+}
+
+func slice304DispatchWorker(t *testing.T, versioned bool, locked model.PluginRef) nibRecordedCall {
+	t.Helper()
+	// Drive the actual dispatch DTO and bridge. Never seed references on the outgoing TaskSpec.
+	request := map[string]any{
+		"run_id": "run-slice-304", "node_addr": "worker.build", "namespace": "sofa",
+		"repo_url": "https://example.invalid/repo.git", "worker": map[string]any{},
+	}
+	if versioned {
+		request["executor_ref"] = locked
+	}
+	data, err := json.Marshal(request)
+	require.NoError(t, err)
+	var req StartOrResumeReq
+	require.NoError(t, json.Unmarshal(data, &req))
+	srv := newNibBridgeTestServer(t)
+	bridge := NewNibTaskBridge(nibclient.New(srv.server.URL, ""), func() time.Time {
+		return time.Unix(1000, 0).UTC()
+	})
+	resp, id, err := bridge.DispatchWorker(t.Context(), 3, 2, &req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, id, resp.TaskID)
+	calls := srv.snapshot()
+	require.Len(t, calls, 1)
+	require.Equal(t, http.MethodPost, calls[0].method)
+	require.Equal(t, "/api/v1/tasks", calls[0].path)
+	return calls[0]
+}
+
+func slice304TaskExecutorRef() model.PluginRef {
+	ref := model.PluginRef{
+		Source: "github.com/lonegunmanb/sofa-executor", Version: "0.1.7", Assets: make(map[string]model.PluginAsset),
+	}
+	for i, platform := range []string{"linux_amd64", "linux_arm64", "darwin_arm64", "windows_amd64"} {
+		name := "sofa-executor"
+		if platform == "windows_amd64" {
+			name += ".exe"
+		}
+		ref.Assets[platform] = model.PluginAsset{
+			SHA256: strings.Repeat(string(rune('a'+i)), 64),
+			URL:    "https://releases.example.invalid/" + platform + ".zip", BinaryName: name,
+		}
+	}
+	return ref
+}
