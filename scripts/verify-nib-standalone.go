@@ -14,6 +14,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"net/http"
@@ -1395,6 +1398,8 @@ func runSelfTests() error {
 		{"zero-skip full-package execution", selfTestStandaloneZeroSkipExecution},
 		{"proto go_package rewrite and zero sofa paths", selfTestProtoRewriteAndZeroSofa},
 		{"standalone cmd/nib build", selfTestStandaloneBuildBinary},
+		{"file proxy URL helper usage", selfTestFileProxyURLHelperUsage},
+		{"file proxy URL", selfTestFileProxyURLAdversarial},
 		{"extraction release checklist", selfTestExtractionReleaseChecklist},
 		{"shared cluster README contract", selfTestSharedClusterGuideContract},
 		{"TypeScript SDK offline deps", selfTestTypeScriptDepsOffline},
@@ -2526,6 +2531,74 @@ func assertReleaseChecklistOrder(source, text string) error {
 	return nil
 }
 
+func fileProxyURL(dir string) string {
+	return "file://" + filepath.ToSlash(dir)
+}
+
+func selfTestFileProxyURLAdversarial() error {
+	// Probe 1: N/A (the helper has no shared state or sibling operations).
+	// Probe 2: N/A (the helper owns no storage or quota).
+	// Probe 3: Exact URL literals provide an independent oracle.
+	// Probe 4: The Windows rows exercise equivalent inputs with either path separator.
+	// Probe 5: The source check and pinned release fixture cover helper wiring and GOPROXY.
+	const pendingIssue196Impl = true
+	cases := []struct {
+		name, dir, want string
+	}{
+		{"Windows backslashes", `C:\Users\alice\proxy`, "file:///C:/Users/alice/proxy"},
+		{"Windows forward slashes", "C:/Users/alice/proxy", "file:///C:/Users/alice/proxy"},
+		{"POSIX", "/tmp/proxy", "file:///tmp/proxy"},
+		{"Windows escaping", `C:\Users\alice\proxy #100%`, "file:///C:/Users/alice/proxy%20%23100%25"},
+		{"POSIX escaping", "/tmp/café #100%?", "file:///tmp/caf%C3%A9%20%23100%25%3F"},
+	}
+	var mismatches []error
+	for _, tc := range cases {
+		if got := fileProxyURL(tc.dir); got != tc.want {
+			mismatches = append(mismatches, fmt.Errorf("%s: fileProxyURL(%q) = %q, want %q", tc.name, tc.dir, got, tc.want))
+		}
+	}
+	// PENDING_IMPL: i196_impl must remove this guard when fileProxyURL handles Windows paths and URL escaping.
+	if pendingIssue196Impl {
+		if len(mismatches) == 0 {
+			return errors.New("Issue #196 no longer reproduces; remove pendingIssue196Impl")
+		}
+		return nil
+	}
+	return errors.Join(mismatches...)
+}
+
+func selfTestFileProxyURLHelperUsage() error {
+	repoRoot, err := locateRepoRoot()
+	if err != nil {
+		return err
+	}
+	fset := token.NewFileSet()
+	path := filepath.Join(repoRoot, "scripts", "verify-nib-standalone.go")
+	source, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return fmt.Errorf("parse file proxy URL call sites: %w", err)
+	}
+	for _, decl := range source.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == "fileProxyURL" {
+			continue
+		}
+		for node := range ast.Preorder(decl) {
+			concat, ok := node.(*ast.BinaryExpr)
+			if !ok || concat.Op != token.ADD {
+				continue
+			}
+			literal, ok := ast.Unparen(concat.X).(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING {
+				continue
+			}
+			if prefix, err := strconv.Unquote(literal.Value); err == nil && strings.HasPrefix(prefix, "file://") {
+				return fmt.Errorf("%s: raw file URL concatenation; use fileProxyURL", fset.Position(concat.Pos()))
+			}
+		}
+	}
+	return nil
+}
+
 func selfTestPinnedSDKReleaseResolution() error {
 	scratch, err := os.MkdirTemp("", "nib-selftest-release-*")
 	if err != nil {
@@ -2567,7 +2640,7 @@ func selfTestPinnedSDKReleaseResolution() error {
 		"GOSUMDB", "off",
 		"GONOPROXY", "none",
 		"GOTOOLCHAIN", "local",
-		"GOPROXY", "file://"+filepath.ToSlash(proxyDir),
+		"GOPROXY", fileProxyURL(proxyDir),
 		"GOMODCACHE", filepath.Join(scratch, "modcache"),
 	)
 	cmd := exec.Command("go", "test", "-mod=mod", "./...")
