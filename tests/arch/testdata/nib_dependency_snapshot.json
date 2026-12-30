@@ -918,6 +918,7 @@
         "github.com/lonegunmanb/sofa/internal/module",
         "github.com/lonegunmanb/sofa/internal/spec",
         "github.com/lonegunmanb/sofa/nib/harness",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json",
@@ -949,6 +950,7 @@
         "github.com/lonegunmanb/sofa/internal/worker/spec",
         "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/harness",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
         "github.com/zclconf/go-cty/cty/function",
@@ -957,9 +959,12 @@
     },
     "github.com/lonegunmanb/sofa/internal/project": {
       "imports": [
+        "github.com/lonegunmanb/sofa/internal/config",
         "github.com/lonegunmanb/sofa/internal/harness",
         "github.com/lonegunmanb/sofa/internal/module",
-        "github.com/lonegunmanb/sofa/nib/harness"
+        "github.com/lonegunmanb/sofa/internal/planner",
+        "github.com/lonegunmanb/sofa/nib/harness",
+        "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/provider": {
