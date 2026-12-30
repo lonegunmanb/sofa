@@ -13,15 +13,19 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	version "github.com/hashicorp/go-version"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/module"
 	"github.com/lonegunmanb/sofa/nib/harness"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -29,9 +33,10 @@ const (
 	archiveFormatVersion = 1
 	archiveSofaDSL       = "sofa"
 
-	manifestEntryName   = "manifest.json"
-	planEntryName       = "plan.json"
-	pluginLockEntryName = "plugins.lock.json"
+	manifestEntryName     = "manifest.json"
+	planEntryName         = "plan.json"
+	pluginLockEntryName   = "plugins.lock.json"
+	executorLockEntryName = "executors.lock.json"
 
 	// DefaultMaxSingleFileBytes limits each decompressed ZIP entry to 32 MiB.
 	DefaultMaxSingleFileBytes int64 = 32 << 20
@@ -43,11 +48,12 @@ const (
 
 // Manifest records integrity digests for a self-contained .sofaplan archive.
 type Manifest struct {
-	FormatVersion     int    `json:"format_version"`
-	SofaDSL           string `json:"sofa_dsl"`
-	PlanSHA256        string `json:"plan_sha256"`
-	PluginsLockSHA256 string `json:"plugins_lock_sha256,omitempty"`
-	BundleSHA256      string `json:"bundle_sha256"`
+	FormatVersion       int    `json:"format_version"`
+	SofaDSL             string `json:"sofa_dsl"`
+	PlanSHA256          string `json:"plan_sha256"`
+	PluginsLockSHA256   string `json:"plugins_lock_sha256,omitempty"`
+	ExecutorsLockSHA256 string `json:"executors_lock_sha256,omitempty"`
+	BundleSHA256        string `json:"bundle_sha256"`
 }
 
 // ArchiveSource provides the static bundle directories and optional lockfile for SaveArchive.
@@ -56,6 +62,7 @@ type ArchiveSource struct {
 	ModulesDir    string
 	RootSourceDir string
 	PluginLock    *harness.PluginLockFile
+	ExecutorLock  []byte
 }
 
 // LoadArchiveOptions configures resource limits when unpacking a .sofaplan archive.
@@ -67,12 +74,15 @@ type LoadArchiveOptions struct {
 
 // LoadedArchive contains the verified Plan, Manifest, PluginLock, and extracted paths.
 type LoadedArchive struct {
-	Manifest   Manifest
-	Plan       *Plan
-	PluginLock *harness.PluginLockFile
-	ExtractDir string
-	ConfigDir  string
-	ModulesDir string
+	Manifest     Manifest
+	Plan         *Plan
+	PluginLock   *harness.PluginLockFile
+	ExecutorLock []byte
+	ExtractDir   string
+	ConfigDir    string
+	ModulesDir   string
+
+	executorBinding *executorBindingLease
 }
 
 const (
@@ -127,11 +137,15 @@ func SaveArchive(archivePath string, planned *Plan, source ArchiveSource) error 
 	if err != nil {
 		return err
 	}
-	manifestBytes, err := buildArchiveManifest(planBytes, lockSHA, bundleEntries)
+	executorLockBytes, executorLockSHA, err := encodeArchiveExecutorLock(source, bundleEntries)
 	if err != nil {
 		return err
 	}
-	allEntries := assembleArchiveEntries(bundleEntries, manifestBytes, planBytes, lockBytes)
+	manifestBytes, err := buildArchiveManifest(planBytes, lockSHA, executorLockSHA, bundleEntries)
+	if err != nil {
+		return err
+	}
+	allEntries := assembleArchiveEntries(bundleEntries, manifestBytes, planBytes, lockBytes, executorLockBytes)
 	return publishArchive(archivePath, allEntries)
 }
 
@@ -171,13 +185,528 @@ func encodeArchiveLock(source ArchiveSource, normalizedPlan *Plan) ([]byte, stri
 	return lockBytes, sha256Hex(lockBytes), nil
 }
 
-func buildArchiveManifest(planBytes []byte, lockSHA string, bundleEntries []archiveEntry) ([]byte, error) {
+func encodeArchiveExecutorLock(source ArchiveSource, bundleEntries []archiveEntry) ([]byte, string, error) {
+	requirements, err := parseSofaExecutorsFromBundleEntries(bundleEntries)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(requirements) == 0 {
+		if len(source.ExecutorLock) > 0 {
+			return nil, "", fmt.Errorf(
+				"%s was supplied but the bundled configuration declares no required_executors",
+				executorLockEntryName,
+			)
+		}
+		return nil, "", nil
+	}
+	raw := source.ExecutorLock
+	if raw == nil {
+		lockPath := filepath.Join(filepath.Dir(source.ConfigDir), executorLockEntryName)
+		//nolint:gosec // G304: lock path is derived from the validated project configuration directory
+		data, readErr := os.ReadFile(lockPath)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return nil, "", fmt.Errorf(
+					"required executors are declared but %s is missing; run sofa init",
+					executorLockEntryName,
+				)
+			}
+			return nil, "", fmt.Errorf("read %s: %w", executorLockEntryName, readErr)
+		}
+		raw = data
+	}
+	if len(raw) == 0 {
+		return nil, "", fmt.Errorf(
+			"required executors are declared but %s is empty; run sofa init",
+			executorLockEntryName,
+		)
+	}
+	lock, err := DecodeExecutorLock(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := ValidateExecutorLockAgainstRequirements(lock, requirements); err != nil {
+		return nil, "", fmt.Errorf("%w; run sofa init", err)
+	}
+	if _, err := selectWorkerExecutorPin(lock); err != nil {
+		return nil, "", err
+	}
+	return append([]byte(nil), raw...), sha256Hex(raw), nil
+}
+
+// ExecutorRequirement is a declarative sofa { required_executors { ... } } entry.
+type ExecutorRequirement struct {
+	Source  string
+	Version string
+}
+
+// ExecutorLock is the on-disk schema of the independent executors.lock.json file.
+type ExecutorLock struct {
+	FormatVersion int                        `json:"format_version"`
+	Executors     map[string]model.PluginRef `json:"executors"`
+}
+
+// RequiredExecutorPlatforms is the closed set of platform asset keys required by the Slice 304
+// multi-platform executor lock contract.
+var RequiredExecutorPlatforms = [4]string{"linux_amd64", "linux_arm64", "darwin_arm64", "windows_amd64"}
+
+const (
+	sofaWorkerExecutorName    = "sofa"
+	maxCachedExecutorBindings = 4096
+)
+
+// ParseSofaExecutorBlocks extracts and strictly validates top-level sofa { required_executors }
+// declarations. Unsupported attributes or blocks inside sofa/required_executors, unsupported keys
+// in a requirement object, and malformed constraints are rejected with the offending field named.
+func ParseSofaExecutorBlocks(blocks []*hclsyntax.Block) (map[string]ExecutorRequirement, error) {
+	var requirements map[string]ExecutorRequirement
+	for _, block := range blocks {
+		if block == nil || block.Type != "sofa" {
+			continue
+		}
+		if len(block.Labels) != 0 {
+			return nil, fmt.Errorf("sofa block must not have labels")
+		}
+		if block.Body == nil {
+			continue
+		}
+		if err := parseSofaBlockBody(block.Body, &requirements); err != nil {
+			return nil, err
+		}
+	}
+	return requirements, nil
+}
+
+func parseSofaBlockBody(body *hclsyntax.Body, requirements *map[string]ExecutorRequirement) error {
+	if len(body.Attributes) > 0 {
+		names := sortedAttributeNames(body.Attributes)
+		return fmt.Errorf("sofa block: unsupported attribute %q", names[0])
+	}
+	for _, nested := range body.Blocks {
+		if nested == nil {
+			continue
+		}
+		if nested.Type != "required_executors" {
+			return fmt.Errorf("sofa block: unsupported block %q", nested.Type)
+		}
+		if err := parseRequiredExecutorsBlock(nested, requirements); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseRequiredExecutorsBlock(block *hclsyntax.Block, requirements *map[string]ExecutorRequirement) error {
+	if len(block.Labels) != 0 {
+		return fmt.Errorf("sofa.required_executors block must not have labels")
+	}
+	if block.Body == nil {
+		return nil
+	}
+	for _, nested := range block.Body.Blocks {
+		if nested == nil {
+			continue
+		}
+		return fmt.Errorf(
+			"sofa.required_executors: unsupported block %q (expected an attribute assignment)",
+			nested.Type,
+		)
+	}
+	names := sortedAttributeNames(block.Body.Attributes)
+	for _, name := range names {
+		requirement, err := parseExecutorRequirement(name, block.Body.Attributes[name])
+		if err != nil {
+			return err
+		}
+		if *requirements == nil {
+			*requirements = make(map[string]ExecutorRequirement)
+		}
+		if _, duplicate := (*requirements)[name]; duplicate {
+			return fmt.Errorf("sofa.required_executors.%s is declared more than once", name)
+		}
+		(*requirements)[name] = requirement
+	}
+	return nil
+}
+
+func sortedAttributeNames(attributes hclsyntax.Attributes) []string {
+	names := make([]string, 0, len(attributes))
+	for name := range attributes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func parseExecutorRequirement(name string, attr *hclsyntax.Attribute) (ExecutorRequirement, error) {
+	if strings.TrimSpace(name) == "" {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors entry name is required")
+	}
+	if attr == nil || attr.Expr == nil {
+		return ExecutorRequirement{}, fmt.Errorf(
+			"required_executors.%s must be an object with source and version", name,
+		)
+	}
+	value, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: %s", name, diags.Error())
+	}
+	value, _ = value.UnmarkDeep()
+	if value.IsNull() || !value.IsKnown() || !value.Type().IsObjectType() {
+		return ExecutorRequirement{}, fmt.Errorf(
+			"required_executors.%s must be an object with source and version", name,
+		)
+	}
+	objectType := value.Type()
+	attributeTypes := objectType.AttributeTypes()
+	keys := make([]string, 0, len(attributeTypes))
+	for key := range attributeTypes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if key != "source" && key != "version" {
+			return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: unsupported attribute %q", name, key)
+		}
+	}
+	if !objectType.HasAttribute("source") {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: missing source", name)
+	}
+	if !objectType.HasAttribute("version") {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: missing version", name)
+	}
+	sourceValue := value.GetAttr("source")
+	if sourceValue.IsNull() || !sourceValue.IsKnown() || !sourceValue.Type().Equals(cty.String) {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: source must be a string", name)
+	}
+	source, err := model.NormalizePluginSource(sourceValue.AsString())
+	if err != nil {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: invalid source: %w", name, err)
+	}
+	versionValue := value.GetAttr("version")
+	if versionValue.IsNull() || !versionValue.IsKnown() || !versionValue.Type().Equals(cty.String) {
+		return ExecutorRequirement{}, fmt.Errorf("required_executors.%s: version must be a string", name)
+	}
+	rawVersion := versionValue.AsString()
+	if _, err := version.NewConstraint(rawVersion); err != nil {
+		return ExecutorRequirement{}, fmt.Errorf(
+			"required_executors.%s: invalid version constraint %q: %w", name, rawVersion, err,
+		)
+	}
+	return ExecutorRequirement{Source: source, Version: rawVersion}, nil
+}
+
+// ValidateExecutorPluginRef enforces the immutable PluginRef invariants plus the Slice 304 asset
+// contract: every documented platform key must exist with populated SHA256, URL, and BinaryName.
+func ValidateExecutorPluginRef(ref model.PluginRef) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	for _, platform := range RequiredExecutorPlatforms {
+		asset, ok := ref.Assets[platform]
+		if !ok {
+			return fmt.Errorf(
+				"plugin %q release %s is missing required platform asset %q",
+				ref.Source, ref.Version, platform,
+			)
+		}
+		if strings.TrimSpace(asset.SHA256) == "" {
+			return fmt.Errorf("plugin %q asset %q: sha256 is required", ref.Source, platform)
+		}
+		if strings.TrimSpace(asset.URL) == "" {
+			return fmt.Errorf("plugin %q asset %q: url is required", ref.Source, platform)
+		}
+		if strings.TrimSpace(asset.BinaryName) == "" {
+			return fmt.Errorf("plugin %q asset %q: binary_name is required", ref.Source, platform)
+		}
+	}
+	return nil
+}
+
+// ValidateExecutorLock verifies the lock schema and every pinned executor reference.
+func ValidateExecutorLock(lock ExecutorLock) error {
+	if lock.FormatVersion != 1 {
+		return fmt.Errorf("unsupported %s format_version %d", executorLockEntryName, lock.FormatVersion)
+	}
+	names := make([]string, 0, len(lock.Executors))
+	for name := range lock.Executors {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("%s executor name is required", executorLockEntryName)
+		}
+		if err := ValidateExecutorPluginRef(lock.Executors[name]); err != nil {
+			return fmt.Errorf("%s executor %q: %w", executorLockEntryName, name, err)
+		}
+	}
+	return nil
+}
+
+// DecodeExecutorLock decodes and validates raw executors.lock.json bytes.
+func DecodeExecutorLock(raw []byte) (ExecutorLock, error) {
+	var lock ExecutorLock
+	if err := json.Unmarshal(raw, &lock); err != nil {
+		return ExecutorLock{}, fmt.Errorf("decode %s: %w", executorLockEntryName, err)
+	}
+	if err := ValidateExecutorLock(lock); err != nil {
+		return ExecutorLock{}, err
+	}
+	return lock, nil
+}
+
+// ValidateExecutorLockAgainstRequirements binds the lock pins to the active declarations: every
+// declared executor must be pinned to a matching source and satisfying exact version, and no
+// undeclared pins may be carried.
+func ValidateExecutorLockAgainstRequirements(
+	lock ExecutorLock,
+	requirements map[string]ExecutorRequirement,
+) error {
+	if err := ValidateExecutorLock(lock); err != nil {
+		return err
+	}
+	requiredNames := make([]string, 0, len(requirements))
+	for name := range requirements {
+		requiredNames = append(requiredNames, name)
+	}
+	sort.Strings(requiredNames)
+	for _, name := range requiredNames {
+		req := requirements[name]
+		ref, ok := lock.Executors[name]
+		if !ok {
+			return fmt.Errorf("required executor %q is missing from %s", name, executorLockEntryName)
+		}
+		if ref.Source != req.Source {
+			return fmt.Errorf(
+				"required executor %q in %s has source %q, want %q",
+				name, executorLockEntryName, ref.Source, req.Source,
+			)
+		}
+		constraint, err := version.NewConstraint(req.Version)
+		if err != nil {
+			return fmt.Errorf("required executor %q has invalid version constraint %q: %w", name, req.Version, err)
+		}
+		pinned, err := version.NewVersion(ref.Version)
+		if err != nil {
+			return fmt.Errorf(
+				"required executor %q in %s has non-exact version %q",
+				name, executorLockEntryName, ref.Version,
+			)
+		}
+		if !constraint.Check(pinned) {
+			return fmt.Errorf(
+				"required executor %q in %s is pinned to %s which does not satisfy %q",
+				name, executorLockEntryName, ref.Version, req.Version,
+			)
+		}
+	}
+	lockedNames := make([]string, 0, len(lock.Executors))
+	for name := range lock.Executors {
+		lockedNames = append(lockedNames, name)
+	}
+	sort.Strings(lockedNames)
+	for _, name := range lockedNames {
+		if _, declared := requirements[name]; !declared {
+			return fmt.Errorf("%s contains undeclared executor %q; run sofa init", executorLockEntryName, name)
+		}
+	}
+	return nil
+}
+
+func selectWorkerExecutorPin(lock ExecutorLock) (model.PluginRef, error) {
+	if ref, ok := lock.Executors[sofaWorkerExecutorName]; ok {
+		return cloneExecutorPluginRef(ref), nil
+	}
+	if len(lock.Executors) == 1 {
+		for _, ref := range lock.Executors {
+			return cloneExecutorPluginRef(ref), nil
+		}
+	}
+	return model.PluginRef{}, fmt.Errorf(
+		"%s must declare a %q executor pin or exactly one worker executor",
+		executorLockEntryName, sofaWorkerExecutorName,
+	)
+}
+
+func cloneExecutorPluginRef(ref model.PluginRef) model.PluginRef {
+	cloned := ref
+	if ref.Assets != nil {
+		cloned.Assets = make(map[string]model.PluginAsset, len(ref.Assets))
+		for platform, asset := range ref.Assets {
+			cloned.Assets[platform] = asset
+		}
+	}
+	return cloned
+}
+
+func parseSofaExecutorsFromBundleEntries(entries []archiveEntry) (map[string]ExecutorRequirement, error) {
+	var blocks []*hclsyntax.Block
+	for _, entry := range entries {
+		if entry.isDir || !strings.HasPrefix(entry.name, "bundle/config/") {
+			continue
+		}
+		rel := strings.TrimPrefix(entry.name, "bundle/config/")
+		if strings.Contains(rel, "/") || !strings.HasSuffix(rel, ".sofa.hcl") {
+			continue
+		}
+		file, diags := hclsyntax.ParseConfig(entry.data, rel, hcl.Pos{Line: 1, Column: 1})
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("parse bundled config %s: %s", rel, diags.Error())
+		}
+		body, ok := file.Body.(*hclsyntax.Body)
+		if !ok {
+			continue
+		}
+		blocks = append(blocks, body.Blocks...)
+	}
+	return ParseSofaExecutorBlocks(blocks)
+}
+
+// ExecutorBindingForPlan returns the immutable multi-platform executor pin derived from a verified
+// .sofaplan archive, keyed by the full archive SHA-256. Bindings owned by a live LoadedArchive
+// stay pinned for that archive's lifetime so unrelated archive loads cannot evict an active run's
+// executor; recently released bindings remain in a bounded LRU. Unknown digests and unversioned
+// archives return false so callers can fail closed or preserve the static executor.
+func ExecutorBindingForPlan(archiveSHA256 string) (model.PluginRef, bool) {
+	digest := strings.ToLower(strings.TrimSpace(archiveSHA256))
+	if digest == "" {
+		return model.PluginRef{}, false
+	}
+	return verifiedExecutorBindings.get(digest)
+}
+
+type executorBindingLease struct {
+	digest string
+}
+
+func releaseExecutorBinding(lease *executorBindingLease) {
+	verifiedExecutorBindings.release(lease)
+}
+
+func registerExecutorBinding(archiveSHA256 string, pin *model.PluginRef) *executorBindingLease {
+	digest := strings.ToLower(strings.TrimSpace(archiveSHA256))
+	if digest == "" || pin == nil {
+		return nil
+	}
+	return verifiedExecutorBindings.acquire(digest, *pin)
+}
+
+type executorBindingIndex struct {
+	mu      sync.Mutex
+	pinned  map[string]*pinnedExecutorBinding
+	order   []string
+	entries map[string]*model.PluginRef
+}
+
+type pinnedExecutorBinding struct {
+	pin  model.PluginRef
+	refs int
+}
+
+var verifiedExecutorBindings = executorBindingIndex{
+	pinned:  make(map[string]*pinnedExecutorBinding),
+	entries: make(map[string]*model.PluginRef),
+}
+
+func (c *executorBindingIndex) acquire(digest string, pin model.PluginRef) *executorBindingLease {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeLRULocked(digest)
+	if existing, ok := c.pinned[digest]; ok {
+		existing.refs++
+	} else {
+		c.pinned[digest] = &pinnedExecutorBinding{pin: cloneExecutorPluginRef(pin), refs: 1}
+	}
+	return &executorBindingLease{digest: digest}
+}
+
+func (c *executorBindingIndex) release(lease *executorBindingLease) {
+	if lease == nil || lease.digest == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.pinned[lease.digest]
+	if !ok {
+		return
+	}
+	entry.refs--
+	if entry.refs > 0 {
+		return
+	}
+	delete(c.pinned, lease.digest)
+	c.putLRULocked(lease.digest, &entry.pin)
+}
+
+func (c *executorBindingIndex) putLRULocked(digest string, pin *model.PluginRef) {
+	if _, exists := c.entries[digest]; exists {
+		c.touchLocked(digest)
+	} else {
+		if len(c.order) >= maxCachedExecutorBindings {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, oldest)
+		}
+		c.order = append(c.order, digest)
+	}
+	if pin == nil {
+		c.entries[digest] = nil
+		return
+	}
+	cloned := cloneExecutorPluginRef(*pin)
+	c.entries[digest] = &cloned
+}
+
+func (c *executorBindingIndex) get(digest string) (model.PluginRef, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.pinned[digest]; ok {
+		return cloneExecutorPluginRef(entry.pin), true
+	}
+	pin, ok := c.entries[digest]
+	if !ok {
+		return model.PluginRef{}, false
+	}
+	c.touchLocked(digest)
+	if pin == nil {
+		return model.PluginRef{}, false
+	}
+	return cloneExecutorPluginRef(*pin), true
+}
+
+func (c *executorBindingIndex) removeLRULocked(digest string) {
+	if _, ok := c.entries[digest]; !ok {
+		return
+	}
+	delete(c.entries, digest)
+	for index, existing := range c.order {
+		if existing == digest {
+			c.order = append(c.order[:index], c.order[index+1:]...)
+			return
+		}
+	}
+}
+
+func (c *executorBindingIndex) touchLocked(digest string) {
+	for index, existing := range c.order {
+		if existing != digest {
+			continue
+		}
+		copy(c.order[index:], c.order[index+1:])
+		c.order[len(c.order)-1] = digest
+		return
+	}
+}
+
+func buildArchiveManifest(planBytes []byte, lockSHA, executorLockSHA string, bundleEntries []archiveEntry) ([]byte, error) {
 	manifest := Manifest{
-		FormatVersion:     archiveFormatVersion,
-		SofaDSL:           archiveSofaDSL,
-		PlanSHA256:        sha256Hex(planBytes),
-		PluginsLockSHA256: lockSHA,
-		BundleSHA256:      computeBundleSHA256(bundleEntries),
+		FormatVersion:       archiveFormatVersion,
+		SofaDSL:             archiveSofaDSL,
+		PlanSHA256:          sha256Hex(planBytes),
+		PluginsLockSHA256:   lockSHA,
+		ExecutorsLockSHA256: executorLockSHA,
+		BundleSHA256:        computeBundleSHA256(bundleEntries),
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -188,15 +717,18 @@ func buildArchiveManifest(planBytes []byte, lockSHA string, bundleEntries []arch
 
 func assembleArchiveEntries(
 	bundleEntries []archiveEntry,
-	manifestBytes, planBytes, lockBytes []byte,
+	manifestBytes, planBytes, lockBytes, executorLockBytes []byte,
 ) []archiveEntry {
-	allEntries := make([]archiveEntry, 0, len(bundleEntries)+3)
+	allEntries := make([]archiveEntry, 0, len(bundleEntries)+4)
 	allEntries = append(allEntries,
 		archiveEntry{name: manifestEntryName, mode: archiveFileMode, data: manifestBytes},
 		archiveEntry{name: planEntryName, mode: archiveFileMode, data: planBytes},
 	)
 	if len(lockBytes) > 0 {
 		allEntries = append(allEntries, archiveEntry{name: pluginLockEntryName, mode: archiveFileMode, data: lockBytes})
+	}
+	if len(executorLockBytes) > 0 {
+		allEntries = append(allEntries, archiveEntry{name: executorLockEntryName, mode: archiveFileMode, data: executorLockBytes})
 	}
 	allEntries = append(allEntries, bundleEntries...)
 	sort.Slice(allEntries, func(i, j int) bool {
@@ -264,6 +796,10 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 	if err != nil {
 		return nil, err
 	}
+	executorLock, decodedExecutorLock, err := decodeArchiveExecutorLock(parts, manifest)
+	if err != nil {
+		return nil, err
+	}
 	if err := verifyArchiveBundle(parts, manifest); err != nil {
 		return nil, err
 	}
@@ -275,15 +811,32 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 	if err != nil {
 		return nil, err
 	}
-
-	return &LoadedArchive{
-		Manifest:   manifest,
-		Plan:       planned,
-		PluginLock: pluginLock,
-		ExtractDir: absExtract,
-		ConfigDir:  filepath.Join(absExtract, "config"),
-		ModulesDir: filepath.Join(absExtract, "modules"),
-	}, nil
+	archiveSHA, err := archiveFileSHA256(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	var executorPin *model.PluginRef
+	if decodedExecutorLock != nil {
+		pin, pinErr := selectWorkerExecutorPin(*decodedExecutorLock)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		executorPin = &pin
+	}
+	loaded := &LoadedArchive{
+		Manifest:     manifest,
+		Plan:         planned,
+		PluginLock:   pluginLock,
+		ExecutorLock: executorLock,
+		ExtractDir:   absExtract,
+		ConfigDir:    filepath.Join(absExtract, "config"),
+		ModulesDir:   filepath.Join(absExtract, "modules"),
+	}
+	if lease := registerExecutorBinding(archiveSHA, executorPin); lease != nil {
+		loaded.executorBinding = lease
+		runtime.AddCleanup(loaded, releaseExecutorBinding, lease)
+	}
+	return loaded, nil
 }
 
 func normalizeLoadArchiveLimits(opts *LoadArchiveOptions) {
@@ -299,11 +852,13 @@ func normalizeLoadArchiveLimits(opts *LoadArchiveOptions) {
 }
 
 type archiveParts struct {
-	manifestBytes []byte
-	planBytes     []byte
-	lockBytes     []byte
-	hasLock       bool
-	bundleEntries []archiveEntry
+	manifestBytes     []byte
+	planBytes         []byte
+	lockBytes         []byte
+	hasLock           bool
+	executorLockBytes []byte
+	hasExecutorLock   bool
+	bundleEntries     []archiveEntry
 }
 
 func classifyArchiveEntries(entries []archiveEntry) (archiveParts, error) {
@@ -322,6 +877,9 @@ func classifyArchiveEntries(entries []archiveEntry) (archiveParts, error) {
 		case pluginLockEntryName:
 			parts.hasLock = true
 			parts.lockBytes = entry.data
+		case executorLockEntryName:
+			parts.hasExecutorLock = true
+			parts.executorLockBytes = entry.data
 		default:
 			parts.bundleEntries = append(parts.bundleEntries, entry)
 		}
@@ -382,6 +940,55 @@ func decodeArchivePluginLock(parts archiveParts, manifest Manifest) (*harness.Pl
 	}
 }
 
+func decodeArchiveExecutorLock(parts archiveParts, manifest Manifest) ([]byte, *ExecutorLock, error) {
+	requirements, err := parseSofaExecutorsFromBundleEntries(parts.bundleEntries)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case manifest.ExecutorsLockSHA256 != "" && !parts.hasExecutorLock:
+		return nil, nil, fmt.Errorf("plan archive missing %s declared in %s", executorLockEntryName, manifestEntryName)
+	case manifest.ExecutorsLockSHA256 == "" && parts.hasExecutorLock:
+		return nil, nil, fmt.Errorf("plan archive contains unlisted %s", executorLockEntryName)
+	case parts.hasExecutorLock:
+		if sha256Hex(parts.executorLockBytes) != manifest.ExecutorsLockSHA256 {
+			return nil, nil, fmt.Errorf("executors_lock_sha256 mismatch: %s failed integrity check", executorLockEntryName)
+		}
+		lock, decodeErr := DecodeExecutorLock(parts.executorLockBytes)
+		if decodeErr != nil {
+			return nil, nil, fmt.Errorf("invalid %s: %w", executorLockEntryName, decodeErr)
+		}
+		if bindErr := ValidateExecutorLockAgainstRequirements(lock, requirements); bindErr != nil {
+			return nil, nil, fmt.Errorf("invalid %s: %w", executorLockEntryName, bindErr)
+		}
+		if _, pinErr := selectWorkerExecutorPin(lock); pinErr != nil {
+			return nil, nil, fmt.Errorf("invalid %s: %w", executorLockEntryName, pinErr)
+		}
+		return append([]byte(nil), parts.executorLockBytes...), &lock, nil
+	default:
+		if len(requirements) > 0 {
+			return nil, nil, fmt.Errorf(
+				"plan archive declares required executors but is missing %s", executorLockEntryName,
+			)
+		}
+		return nil, nil, nil
+	}
+}
+
+func archiveFileSHA256(archivePath string) (string, error) {
+	//nolint:gosec // G304: archivePath is the caller-supplied plan archive path being digested
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("open plan archive for digest: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", fmt.Errorf("hash plan archive: %w", err)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
 func verifyArchiveBundle(parts archiveParts, manifest Manifest) error {
 	if computeBundleSHA256(parts.bundleEntries) != manifest.BundleSHA256 {
 		return fmt.Errorf("bundle_sha256 mismatch: archive bundle failed integrity check")
@@ -406,7 +1013,7 @@ func extractArchiveBundle(extractDir string, parts archiveParts) (string, error)
 		return "", fmt.Errorf("resolve extract directory: %w", err)
 	}
 	absExtract = filepath.Clean(absExtract)
-	if err := extractBundleEntries(absExtract, parts.bundleEntries, parts.lockBytes, parts.hasLock); err != nil {
+	if err := extractBundleEntries(absExtract, parts); err != nil {
 		return "", err
 	}
 	return absExtract, nil
@@ -441,7 +1048,8 @@ func readValidatedArchiveEntries(archivePath string, opts LoadArchiveOptions) ([
 		seen[name] = struct{}{}
 
 		if isDir {
-			if name == manifestEntryName || name == planEntryName || name == pluginLockEntryName {
+			if name == manifestEntryName || name == planEntryName ||
+				name == pluginLockEntryName || name == executorLockEntryName {
 				return nil, fmt.Errorf("archive entry %q must be a regular file", name)
 			}
 			entries = append(entries, archiveEntry{name: name, isDir: true, mode: archiveDirMode})
@@ -496,7 +1104,7 @@ func validateZipEntry(f *zip.File) (string, bool, error) {
 	}
 
 	switch trimmed {
-	case manifestEntryName, planEntryName, pluginLockEntryName:
+	case manifestEntryName, planEntryName, pluginLockEntryName, executorLockEntryName:
 		return trimmed, isDir, nil
 	default:
 		if trimmed == "bundle/config" || strings.HasPrefix(trimmed, "bundle/config/") ||
@@ -528,7 +1136,7 @@ func readZipEntryBounded(f *zip.File, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func extractBundleEntries(extractDir string, bundleEntries []archiveEntry, lockBytes []byte, hasLock bool) error {
+func extractBundleEntries(extractDir string, parts archiveParts) error {
 	if err := os.MkdirAll(extractDir, 0o750); err != nil {
 		return fmt.Errorf("create extract directory: %w", err)
 	}
@@ -544,7 +1152,7 @@ func extractBundleEntries(extractDir string, bundleEntries []archiveEntry, lockB
 		}
 	}
 
-	for _, entry := range bundleEntries {
+	for _, entry := range parts.bundleEntries {
 		rel := strings.TrimPrefix(entry.name, "bundle/")
 		if entry.isDir {
 			dirRel := strings.TrimSuffix(rel, "/")
@@ -565,8 +1173,13 @@ func extractBundleEntries(extractDir string, bundleEntries []archiveEntry, lockB
 		}
 	}
 
-	if hasLock {
-		if err := writeRootFile(root, pluginLockEntryName, lockBytes, archiveFileMode); err != nil {
+	if parts.hasLock {
+		if err := writeRootFile(root, pluginLockEntryName, parts.lockBytes, archiveFileMode); err != nil {
+			return err
+		}
+	}
+	if parts.hasExecutorLock {
+		if err := writeRootFile(root, executorLockEntryName, parts.executorLockBytes, archiveFileMode); err != nil {
 			return err
 		}
 	}

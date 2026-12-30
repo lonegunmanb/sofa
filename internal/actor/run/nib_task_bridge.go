@@ -10,6 +10,7 @@ import (
 	"time"
 
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -84,6 +85,8 @@ type NibTaskRequest struct {
 	RequiredEnvKeys []string
 	HarnessEnvKeys  []string
 	SensitiveValues []string
+	PlanSHA256      string
+	ExecutorRef     *model.PluginRef
 }
 
 // NibResumeRequest is the two-key resume fence sent to nib's TaskActor.
@@ -310,10 +313,42 @@ func (b *NibTaskBridge) BuildTaskSpec(req NibTaskRequest) (model.TaskSpec, error
 		Inputs:     append([]model.ArtifactRef(nil), req.Inputs...),
 		SecretRefs: secretRefs,
 	}
+	executorRef := req.ExecutorRef
+	if executorRef == nil && strings.TrimSpace(req.PlanSHA256) != "" {
+		if pin, ok := plan.ExecutorBindingForPlan(req.PlanSHA256); ok {
+			executorRef = &pin
+		}
+	}
+	if executorRef != nil {
+		ref := clonePluginRef(*executorRef)
+		spec.ExecutorRef = &ref
+		spec.HostHelperRefs = map[string]model.PluginRef{
+			"git-credential": clonePluginRef(ref),
+		}
+	}
 	if err := spec.Validate(); err != nil {
 		return model.TaskSpec{}, fmt.Errorf("run: build nib task spec: %w", err)
 	}
 	return spec, nil
+}
+
+func clonePluginRef(ref model.PluginRef) model.PluginRef {
+	cloned := ref
+	if ref.Assets != nil {
+		cloned.Assets = make(map[string]model.PluginAsset, len(ref.Assets))
+		for platform, asset := range ref.Assets {
+			cloned.Assets[platform] = asset
+		}
+	}
+	return cloned
+}
+
+func cloneExecutorPluginRef(ref *model.PluginRef) *model.PluginRef {
+	if ref == nil {
+		return nil
+	}
+	cloned := clonePluginRef(*ref)
+	return &cloned
 }
 
 // BuildWorkerTaskSpec maps a legacy node dispatch request onto a nib TaskSpec.
@@ -385,6 +420,8 @@ func (b *NibTaskBridge) buildWorkerNibRequest(
 		RequiredEnvKeys: req.RequiredEnvKeys,
 		HarnessEnvKeys:  selectedNibHarnessEnvKeys(execReq.Worker, execReq.Harnesses),
 		SensitiveValues: sensitiveValues,
+		PlanSHA256:      strings.TrimSpace(req.PlanSHA256),
+		ExecutorRef:     cloneExecutorPluginRef(req.ExecutorRef),
 	}, nil
 }
 
