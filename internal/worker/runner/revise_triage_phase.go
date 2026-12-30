@@ -37,6 +37,21 @@ func isReviseQCDecision(decision string) bool {
 	return strings.EqualFold(strings.TrimSpace(decision), "revise")
 }
 
+// maybeRunReviseTriageGate decides whether a QC round reopens revise-triage. On Round 2+
+// a changed normalized verdict rationale reopens triage even when no new blocker or hint
+// update occurred, so goalpost-moving on reused blocker IDs can be downgraded.
+func (r *WorkerRunner) maybeRunReviseTriageGate(ctx context.Context, st *runState, qcRes *session.QCResult, frozen bool) (reviseTriageGateResult, error) {
+	summaryChanged := !frozen && isReviseQCDecision(qcRes.Verdict.Decision) &&
+		st.qcVerdictSummaryChanged(ctx, qcRes.Verdict.Summary)
+	st.recordQCVerdictSummary(ctx, qcRes.Verdict.Summary)
+	if !isReviseQCDecision(qcRes.Verdict.Decision) ||
+		st.qcLedger.HasNewBlockerOrHintUpdateInRound(st.effectiveQCAuditRound()) ||
+		summaryChanged {
+		return r.runReviseTriageGate(ctx, st, qcRes)
+	}
+	return reviseTriageGateResult{}, nil
+}
+
 type reviseTriageGateConfig struct {
 	settings workerspec.ReviseTriageSettings
 	provider provider.Config
@@ -98,7 +113,7 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	}
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
-	assessment, err := r.completeReviseTriageBatches(triageCtx, st, cfg, blockers)
+	assessment, err := r.completeReviseTriageBatches(triageCtx, st, cfg, qcRes.Verdict.Summary, blockers)
 	if err != nil {
 		if parentErr := ctx.Err(); parentErr != nil {
 			return reviseTriageGateResult{}, parentErr
@@ -119,7 +134,7 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	return r.applyReviseTriageAssessment(ctx, st, qcRes, cfg, blockers, assessment)
 }
 
-func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runState, cfg reviseTriageGateConfig, blockers []session.QCIssue) (ReviseTriageAssessment, error) {
+func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runState, cfg reviseTriageGateConfig, verdictSummary string, blockers []session.QCIssue) (ReviseTriageAssessment, error) {
 	redactor := SecretRedactorFromContext(ctx)
 	scrubbed := make([]session.QCIssue, 0, len(blockers))
 	for _, blocker := range blockers {
@@ -157,6 +172,7 @@ func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runS
 				promptIssues:   batch.projected,
 				writablePaths:  writablePaths,
 				roots:          roots,
+				verdictSummary: verdictSummary,
 			}),
 		})
 		if err != nil {
@@ -215,7 +231,7 @@ func (r *WorkerRunner) applyReviseTriageAssessment(ctx context.Context, st *runS
 	if st.qcLedger != nil {
 		st.qcLedger.SetPedanticCircuitState(st.consecutivePedanticQCRounds, st.qcCircuitBroken)
 	}
-	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+	if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
 		return reviseTriageGateResult{}, persistErr
 	}
 	if st.qcCircuitBroken && !wasBroken {
@@ -261,7 +277,7 @@ func (r *WorkerRunner) resetConsecutivePedanticQCRounds(ctx context.Context, st 
 	if st.qcLedger != nil {
 		st.qcLedger.SetPedanticCircuitState(0, st.qcCircuitBroken)
 	}
-	if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+	if err := r.persistQCLedgerForState(ctx, st); err != nil {
 		return err
 	}
 	return r.persistPedanticCircuitCheckpoint(ctx, st, "QC pedantic round streak reset", "continue QC enforcement")
@@ -287,6 +303,7 @@ type reviseTriageInputBuild struct {
 	promptIssues   []reviseTriagePromptIssue
 	writablePaths  []string
 	roots          session.PathScopeRoots
+	verdictSummary string
 }
 
 // buildReviseTriageInput renders one triage request from blockers and writable paths that
@@ -309,6 +326,7 @@ func (r *WorkerRunner) buildReviseTriageInput(ctx context.Context, st *runState,
 		GitDiffSummary:        scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, in.gitDiffIssues)),
 		PriorHumanDecisions:   scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
 		PriorQCRounds:         priorQCRounds,
+		QCVerdictSummary:      scrubReviseTriageVerdictSummary(redactor, in.verdictSummary),
 		OperatorGuidance:      capReviseTriageField(redactor, cfg.settings.Guidance, reviseTriageOperatorGuidanceMaxBytes),
 		OperatorBoardMessages: r.collectReviseTriageOperatorBoardMessages(ctx, st, redactor),
 		WritablePaths:         in.writablePaths,
@@ -419,6 +437,16 @@ func capReviseTriageField(redactor *redact.Redactor, value string, maxBytes int)
 		return ""
 	}
 	return truncateUTF8Bytes(scrubbed, maxBytes)
+}
+
+func scrubReviseTriageVerdictSummary(redactor *redact.Redactor, summary string) string {
+	if redactor != nil && strings.TrimSpace(summary) != "" {
+		summary = redactor.ScrubStrict(summary)
+	}
+	if strings.TrimSpace(summary) == "" {
+		return ""
+	}
+	return truncateUTF8Bytes(summary, reviseTriageQCVerdictSummaryMaxBytes)
 }
 
 func collectReviseTriageWorkerSummary(st *runState) string {

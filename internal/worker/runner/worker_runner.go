@@ -1062,11 +1062,25 @@ func (r *WorkerRunner) revertForbiddenPathsIfPresent(ctx context.Context, worksp
 	return r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth)
 }
 
-func (r *WorkerRunner) persistQCLedger(ctx context.Context, epoch uint64, ledger *session.QCLedger) error {
+// persistQCLedgerForState persists the QC ledger snapshot together with the runner-owned
+// previous-round verdict summary digest so a replacement worker can still detect a changed
+// Round 2+ revise rationale after resuming from the saved ledger without persisting rationale text.
+func (r *WorkerRunner) persistQCLedgerForState(ctx context.Context, st *runState) error {
+	if st == nil || st.qcLedger == nil {
+		return nil
+	}
+	return r.persistQCLedgerWithSummary(ctx, st.req.Epoch, st.qcLedger, st.prevQCVerdictSummaryDigest)
+}
+
+func (r *WorkerRunner) persistQCLedgerWithSummary(ctx context.Context, epoch uint64, ledger *session.QCLedger, summaryDigest string) error {
 	if ledger == nil {
 		return nil
 	}
 	snap, err := ledger.Snapshot()
+	if err != nil {
+		return err
+	}
+	snap, err = attachPrevQCVerdictSummaryDigest(snap, summaryDigest)
 	if err != nil {
 		return err
 	}

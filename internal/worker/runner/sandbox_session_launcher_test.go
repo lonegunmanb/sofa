@@ -1045,15 +1045,32 @@ func stage288cHarness(t *testing.T, plugins, name, report string) string {
 
 var (
 	port288cMu   sync.Mutex
-	port288cUsed = map[uint32]struct{}{}
+	port288cUsed        = map[uint32]struct{}{}
+	port288cNext uint32 = 20000
 )
 
 func port288c(t *testing.T) uint32 {
 	t.Helper()
 	port288cMu.Lock()
 	defer port288cMu.Unlock()
+	// Allocate below Linux's default ephemeral range (32768-60999) so parallel
+	// package tests using :0 cannot grab the port between our probe and the
+	// plugin child's bind.
+	for candidate := port288cNext; candidate < 30000; candidate++ {
+		if _, used := port288cUsed[candidate]; used {
+			continue
+		}
+		l, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", candidate))
+		if err != nil {
+			continue
+		}
+		require.NoError(t, l.Close())
+		port288cUsed[candidate] = struct{}{}
+		port288cNext = candidate + 1
+		return candidate
+	}
 	for {
-		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		l, err := net.Listen("tcp4", "0.0.0.0:0")
 		require.NoError(t, err)
 		port := uint32(l.Addr().(*net.TCPAddr).Port)
 		require.NoError(t, l.Close())

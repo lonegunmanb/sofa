@@ -31,6 +31,7 @@ const (
 	reviseTriageGitDiffSummaryMaxBytes        = 24 << 10
 	reviseTriagePriorDecisionsMaxBytes        = 8 << 10
 	reviseTriagePriorQCRoundsMaxBytes         = 4 << 10
+	reviseTriageQCVerdictSummaryMaxBytes      = 8 << 10
 	reviseTriageOperatorGuidanceMaxBytes      = 4 << 10
 	reviseTriageOperatorBoardMessagesMaxBytes = 4 << 10
 	reviseTriageWritablePathsMaxBytes         = 4 << 10
@@ -62,6 +63,7 @@ type ReviseTriagePromptInput struct {
 	GitDiffSummary        string
 	PriorHumanDecisions   string
 	PriorQCRounds         string
+	QCVerdictSummary      string
 	OperatorGuidance      string
 	OperatorBoardMessages string
 	WritablePaths         []string
@@ -139,6 +141,9 @@ func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
 	if strings.TrimSpace(input.PriorQCRounds) != "" {
 		writeUntrustedFence(&b, "untrusted_prior_qc_rounds", input.PriorQCRounds, reviseTriagePriorQCRoundsMaxBytes)
 	}
+	if strings.TrimSpace(input.QCVerdictSummary) != "" {
+		writeUntrustedFence(&b, "untrusted_qc_verdict_summary", input.QCVerdictSummary, reviseTriageQCVerdictSummaryMaxBytes)
+	}
 	if strings.TrimSpace(input.OperatorGuidance) != "" {
 		writeUntrustedFence(&b, "operator_triage_guidance", input.OperatorGuidance, reviseTriageOperatorGuidanceMaxBytes)
 	}
@@ -175,6 +180,7 @@ func writeReviseTriageRules(b *strings.Builder) {
 	b.WriteString("  (b) a TRUE REGRESSION (per Core Definition 1) introduced by the latest fix diff on realistic inputs; or\n")
 	b.WriteString("  (c) a realistic, uncontrived crash/panic/deadlock, silent data corruption, or genuine production authz/ACL bypass / normal-path credential leak.\n")
 	b.WriteString("- On `Current QC round >= 3`, apply heightened skepticism: any newly discovered secondary edge case stacked on top of prior fixes that requires chaining uncommon preconditions MUST be `downgrade_to_nit`, even with a working CLI repro.\n\n")
+	b.WriteString("- Compare <untrusted_qc_verdict_summary> against the prior rejection rationale on reused `issue_id` values: if QC shifted goalposts, misjudged scope/severity, or rejected work for out-of-scope or non-blocking reasons, MUST `downgrade_to_nit` so the loop can short-circuit to `approve`.\n\n")
 	b.WriteString("[Gate 4: Uphold Real Engineering Risks] -> `keep_blocker`\n")
 	b.WriteString("If an issue was NOT filtered out by Gates 1–3, return `keep_blocker` when there is concrete evidence (or genuine high-impact technical uncertainty) of:\n")
 	b.WriteString("- Violation or incomplete implementation of an explicit <untrusted_task_goal> / blueprint acceptance criterion;\n")
