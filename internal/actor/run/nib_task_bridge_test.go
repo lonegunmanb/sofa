@@ -2,7 +2,9 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -446,4 +449,276 @@ func TestNibTaskBridgePreservesQueuedPreRunningStatus(t *testing.T) {
 		require.NotNil(t, resp)
 		assert.Equal(t, StatusQueuedSlot, resp.Status, "status %s must remain active", status)
 	}
+}
+
+func TestSlice304NibTaskBridgeExecutorReferences(t *testing.T) {
+	t.Parallel()
+	for _, versioned := range []bool{false, true} {
+		name := "static executor with no lock"
+		if versioned {
+			name = "locked executor and git credential helper"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := slice304TaskExecutorRef()
+			require.NoError(t, want.Validate())
+			call := slice304DispatchWorker(t, versioned, want)
+			var submitted task.SubmitTaskReq
+			require.NoError(t, json.Unmarshal(call.body, &submitted))
+			require.Equal(t, uint64(3), submitted.Spec.Generation)
+			require.Equal(t, "run-slice-304", submitted.Spec.Owner.ID)
+			if !versioned {
+				require.Equal(t, "sofa.worker.v1", submitted.Spec.Executor)
+				require.Nil(t, submitted.Spec.ExecutorRef)
+				require.Empty(t, submitted.Spec.HostHelperRefs)
+				require.NotContains(t, string(call.body), `"executor_ref"`)
+				require.NotContains(t, string(call.body), `"host_helper_refs"`)
+				return
+			}
+			require.NotNil(t, submitted.Spec.ExecutorRef)
+			require.Equal(t, want, *submitted.Spec.ExecutorRef)
+			require.Equal(t, map[string]model.PluginRef{"git-credential": want}, submitted.Spec.HostHelperRefs)
+			require.NoError(t, submitted.Spec.Validate())
+		})
+	}
+}
+
+func slice304DispatchWorker(t *testing.T, versioned bool, locked model.PluginRef) nibRecordedCall {
+	t.Helper()
+	// Drive the actual dispatch DTO and bridge. Never seed references on the outgoing TaskSpec.
+	request := map[string]any{
+		"run_id": "run-slice-304", "node_addr": "worker.build", "namespace": "sofa",
+		"repo_url": "https://example.invalid/repo.git", "worker": map[string]any{},
+	}
+	if versioned {
+		request["executor_ref"] = locked
+	}
+	data, err := json.Marshal(request)
+	require.NoError(t, err)
+	var req StartOrResumeReq
+	require.NoError(t, json.Unmarshal(data, &req))
+	srv := newNibBridgeTestServer(t)
+	bridge := NewNibTaskBridge(nibclient.New(srv.server.URL, ""), func() time.Time {
+		return time.Unix(1000, 0).UTC()
+	})
+	resp, id, err := bridge.DispatchWorker(t.Context(), 3, 2, &req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, id, resp.TaskID)
+	calls := srv.snapshot()
+	require.Len(t, calls, 1)
+	require.Equal(t, http.MethodPost, calls[0].method)
+	require.Equal(t, "/api/v1/tasks", calls[0].path)
+	return calls[0]
+}
+
+func slice304TaskExecutorRef() model.PluginRef {
+	ref := model.PluginRef{
+		Source: "github.com/lonegunmanb/sofa-executor", Version: "0.1.7", Assets: make(map[string]model.PluginAsset),
+	}
+	for i, platform := range []string{"linux_amd64", "linux_arm64", "darwin_arm64", "windows_amd64"} {
+		name := "sofa-executor"
+		if platform == "windows_amd64" {
+			name += ".exe"
+		}
+		ref.Assets[platform] = model.PluginAsset{
+			SHA256: strings.Repeat(string(rune('a'+i)), 64),
+			URL:    "https://releases.example.invalid/" + platform + ".zip", BinaryName: name,
+		}
+	}
+	return ref
+}
+
+func TestQC304RunDispatchReadsArchivePin(t *testing.T) {
+	t.Run("versioned archive pins executor and git-credential", func(t *testing.T) {
+		const runID = "run-qc304"
+		dir := t.TempDir()
+		hcl := `sofa {
+   required_executors {
+     sofa = { source = "github.com/lonegunmanb/sofa-executor", version = "~> 0.1.0" }
+   }
+ }`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "workflow.sofa.hcl"), []byte(hcl), 0600))
+		want := slice304TaskExecutorRef()
+		lock, err := json.Marshal(map[string]any{"format_version": 1, "executors": map[string]model.PluginRef{"sofa": want}})
+		require.NoError(t, err)
+		p, err := plan.New(plan.Args{BundlePath: "config"})
+		require.NoError(t, err)
+		archive := filepath.Join(t.TempDir(), "plan.sofaplan")
+		require.NoError(t, plan.SaveArchive(archive, p, plan.ArchiveSource{ConfigDir: dir, ExecutorLock: lock}))
+		raw, err := os.ReadFile(archive)
+		require.NoError(t, err)
+		loaded, err := plan.LoadArchive(archive, t.TempDir(), plan.LoadArchiveOptions{})
+		require.NoError(t, err)
+		require.NotEmpty(t, loaded.ExecutorLock)
+		srv := newNibBridgeTestServer(t)
+		a := newProbeRunActor(t, runID, newProbeStateManager(), RunOptions{NibClient: nibclient.New(srv.server.URL, "")})
+		a.cachedArchive = loaded
+		st := persistedRunState{RunID: runID, PlanBlobKey: "runs/run-qc304/plan/plan.sofaplan", PlanSHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		rec := nodeStateRecord{CanonicalAddress: "worker.w1", CurrentEpoch: 1}
+		act := a.newWorkerDispatchAction(&st, loaded.Plan, &rec, []byte(`{}`), "", "", false, false, "https://example.invalid/repo.git", "", "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		out := a.startOrResumeNode(t.Context(), runID, act)
+		require.NoError(t, out.err)
+		call := srv.last()
+		require.Equal(t, "/api/v1/tasks", call.path)
+		var req task.SubmitTaskReq
+		require.NoError(t, json.Unmarshal(call.body, &req))
+		require.Equal(t, &want, req.Spec.ExecutorRef)
+		require.Equal(t, want, req.Spec.HostHelperRefs["git-credential"])
+	})
+	t.Run("unversioned archive leaves executor and helper absent", func(t *testing.T) {
+		const runID = "run-qc304-legacy"
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "workflow.sofa.hcl"),
+			[]byte(`output "status" { value = "ready" }`), 0600))
+		p, err := plan.New(plan.Args{BundlePath: "config"})
+		require.NoError(t, err)
+		archive := filepath.Join(t.TempDir(), "legacy.sofaplan")
+		require.NoError(t, plan.SaveArchive(archive, p, plan.ArchiveSource{ConfigDir: dir}))
+		raw, err := os.ReadFile(archive)
+		require.NoError(t, err)
+		loaded, err := plan.LoadArchive(archive, t.TempDir(), plan.LoadArchiveOptions{})
+		require.NoError(t, err)
+		require.Empty(t, loaded.ExecutorLock)
+		srv := newNibBridgeTestServer(t)
+		a := newProbeRunActor(t, runID, newProbeStateManager(), RunOptions{NibClient: nibclient.New(srv.server.URL, "")})
+		a.cachedArchive = loaded
+		st := persistedRunState{RunID: runID, PlanBlobKey: "runs/run-qc304-legacy/plan/plan.sofaplan", PlanSHA256: fmt.Sprintf("%x", sha256.Sum256(raw))}
+		rec := nodeStateRecord{CanonicalAddress: "worker.w1", CurrentEpoch: 1}
+		act := a.newWorkerDispatchAction(&st, loaded.Plan, &rec, []byte(`{}`), "", "", false, false, "https://example.invalid/repo.git", "", "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+		out := a.startOrResumeNode(t.Context(), runID, act)
+		require.NoError(t, out.err)
+		call := srv.last()
+		require.Equal(t, "/api/v1/tasks", call.path)
+		var req task.SubmitTaskReq
+		require.NoError(t, json.Unmarshal(call.body, &req))
+		require.Equal(t, "sofa.worker.v1", req.Spec.Executor)
+		require.Nil(t, req.Spec.ExecutorRef)
+		_, hasGitCredential := req.Spec.HostHelperRefs["git-credential"]
+		require.False(t, hasGitCredential)
+		require.NotContains(t, string(call.body), `"executor_ref"`)
+		require.NotContains(t, string(call.body), `"host_helper_refs"`)
+	})
+}
+
+func TestQC304MissingArchiveMetadataPreservesStaticExecutor(t *testing.T) {
+	const runID = "run-qc304-missing"
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "workflow.sofa.hcl"),
+		[]byte(`output "status" { value = "ready" }`), 0600))
+	p, err := plan.New(plan.Args{BundlePath: "config"})
+	require.NoError(t, err)
+	archive := filepath.Join(t.TempDir(), "legacy.sofaplan")
+	require.NoError(t, plan.SaveArchive(archive, p, plan.ArchiveSource{ConfigDir: dir}))
+	raw, err := os.ReadFile(archive)
+	require.NoError(t, err)
+	loaded, err := plan.LoadArchive(archive, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+	srv := newNibBridgeTestServer(t)
+	a := newProbeRunActor(t, runID, newProbeStateManager(), RunOptions{NibClient: nibclient.New(srv.server.URL, "")})
+	a.cachedArchive = loaded
+	// An unknown digest must not inherit a pin from another archive or panic.
+	st := persistedRunState{
+		RunID: runID, PlanBlobKey: "runs/run-qc304-missing/plan/plan.sofaplan",
+		PlanSHA256: fmt.Sprintf("%x", sha256.Sum256(append(raw, 0x00))),
+	}
+	rec := nodeStateRecord{CanonicalAddress: "worker.w1", CurrentEpoch: 1}
+	act := a.newWorkerDispatchAction(&st, loaded.Plan, &rec, []byte(`{}`), "", "", false, false, "https://example.invalid/repo.git", "", "", nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	out := a.startOrResumeNode(t.Context(), runID, act)
+	require.NoError(t, out.err)
+	var req task.SubmitTaskReq
+	require.NoError(t, json.Unmarshal(srv.last().body, &req))
+	require.Nil(t, req.Spec.ExecutorRef)
+	require.NotContains(t, req.Spec.HostHelperRefs, "git-credential")
+}
+
+func TestR2ExecutorPinSurvivesUnrelatedArchiveLoads(t *testing.T) {
+	const churnLoads = 4096
+	versionedDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(versionedDir, "workflow.sofa.hcl"), []byte(`sofa {
+  required_executors {
+    sofa = { source = "github.com/lonegunmanb/sofa-executor", version = "~> 0.1.0" }
+  }
+}`), 0600))
+	want := slice304TaskExecutorRef()
+	lock, err := json.Marshal(plan.ExecutorLock{
+		FormatVersion: 1,
+		Executors:     map[string]model.PluginRef{"sofa": want},
+	})
+	require.NoError(t, err)
+	versionedPlan, err := plan.New(plan.Args{BundlePath: "config"})
+	require.NoError(t, err)
+	versionedArchive := filepath.Join(t.TempDir(), "versioned.sofaplan")
+	require.NoError(t, plan.SaveArchive(versionedArchive, versionedPlan,
+		plan.ArchiveSource{ConfigDir: versionedDir, ExecutorLock: lock}))
+	versionedRaw, err := os.ReadFile(versionedArchive)
+	require.NoError(t, err)
+	versionedLoaded, err := plan.LoadArchive(versionedArchive, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	legacyDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(legacyDir, "workflow.sofa.hcl"),
+		[]byte(`output "status" { value = "ready" }`), 0600))
+	legacyPlan, err := plan.New(plan.Args{BundlePath: "config"})
+	require.NoError(t, err)
+	legacyArchive := filepath.Join(t.TempDir(), "legacy.sofaplan")
+	require.NoError(t, plan.SaveArchive(legacyArchive, legacyPlan, plan.ArchiveSource{ConfigDir: legacyDir}))
+	legacyRaw, err := os.ReadFile(legacyArchive)
+	require.NoError(t, err)
+	legacyLoaded, err := plan.LoadArchive(legacyArchive, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	srv := newNibBridgeTestServer(t)
+	versionedActor := newProbeRunActor(t, "run-r2-versioned", newProbeStateManager(),
+		RunOptions{NibClient: nibclient.New(srv.server.URL, "")})
+	versionedActor.cachedArchive = versionedLoaded
+	legacyActor := newProbeRunActor(t, "run-r2-legacy", newProbeStateManager(),
+		RunOptions{NibClient: nibclient.New(srv.server.URL, "")})
+	legacyActor.cachedArchive = legacyLoaded
+
+	churnDir := t.TempDir()
+	churnConfig := filepath.Join(churnDir, "workflow.sofa.hcl")
+	churnPlan, err := plan.New(plan.Args{BundlePath: "config"})
+	require.NoError(t, err)
+	churnArchive := filepath.Join(t.TempDir(), "churn.sofaplan")
+	churnExtract := t.TempDir()
+	for i := range churnLoads {
+		legacyHCL := fmt.Sprintf(`output "status" { value = "ready-%d" }`, i)
+		require.NoError(t, os.WriteFile(churnConfig, []byte(legacyHCL), 0600))
+		require.NoError(t, plan.SaveArchive(churnArchive, churnPlan, plan.ArchiveSource{ConfigDir: churnDir}))
+		_, loadErr := plan.LoadArchive(churnArchive, churnExtract, plan.LoadArchiveOptions{})
+		require.NoError(t, loadErr)
+	}
+
+	rec := nodeStateRecord{CanonicalAddress: "worker.w1", CurrentEpoch: 1}
+	versionedState := persistedRunState{
+		RunID:       "run-r2-versioned",
+		PlanBlobKey: "runs/run-r2-versioned/plan/plan.sofaplan",
+		PlanSHA256:  fmt.Sprintf("%x", sha256.Sum256(versionedRaw)),
+	}
+	versionedAction := versionedActor.newWorkerDispatchAction(&versionedState, versionedLoaded.Plan, &rec,
+		[]byte(`{}`), "", "", false, false, "https://example.invalid/repo.git", "", "",
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	versionedOut := versionedActor.startOrResumeNode(t.Context(), versionedState.RunID, versionedAction)
+	require.NoError(t, versionedOut.err)
+	var versionedReq task.SubmitTaskReq
+	require.NoError(t, json.Unmarshal(srv.last().body, &versionedReq))
+	require.Equal(t, &want, versionedReq.Spec.ExecutorRef,
+		"unrelated legacy archive loads must not evict an active run's executor pin")
+	require.Equal(t, want, versionedReq.Spec.HostHelperRefs["git-credential"])
+
+	legacyState := persistedRunState{
+		RunID:       "run-r2-legacy",
+		PlanBlobKey: "runs/run-r2-legacy/plan/plan.sofaplan",
+		PlanSHA256:  fmt.Sprintf("%x", sha256.Sum256(legacyRaw)),
+	}
+	legacyAction := legacyActor.newWorkerDispatchAction(&legacyState, legacyLoaded.Plan, &rec,
+		[]byte(`{}`), "", "", false, false, "https://example.invalid/repo.git", "", "",
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	legacyOut := legacyActor.startOrResumeNode(t.Context(), legacyState.RunID, legacyAction)
+	require.NoError(t, legacyOut.err)
+	var legacyReq task.SubmitTaskReq
+	require.NoError(t, json.Unmarshal(srv.last().body, &legacyReq))
+	require.Nil(t, legacyReq.Spec.ExecutorRef)
+	require.NotContains(t, legacyReq.Spec.HostHelperRefs, "git-credential")
 }

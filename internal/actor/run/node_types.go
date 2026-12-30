@@ -24,6 +24,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/session"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -471,6 +472,7 @@ type StartOrResumeReq struct {
 	RunID           string            `json:"run_id"`
 	NodeAddr        string            `json:"node_addr"`
 	Namespace       string            `json:"namespace,omitempty"`
+	ExecutorRef     *model.PluginRef  `json:"executor_ref,omitempty"`
 	RunOverrides    map[string]string `json:"run_overrides,omitempty"`
 	RequiredEnvKeys []string          `json:"required_env_keys,omitempty"`
 	TokenRef        *string           `json:"token_ref,omitempty"`

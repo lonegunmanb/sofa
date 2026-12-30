@@ -36,6 +36,7 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.closeSandbox()
 	defer act.cancelAndWaitInteracts()
 	defer w.settleActive(act)
+	defer act.releaseExec()
 	defer act.closeProxy()
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()

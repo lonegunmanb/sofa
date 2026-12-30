@@ -110,6 +110,13 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 	if err = lockProjectPlugins(ctx, state, effectiveUpgrade, options); err != nil {
 		return err
 	}
+	executorResolver := executorResolverFromFetcher(options.ReleaseFetcher)
+	if executorResolver == nil && options.ReleaseFetcher == nil {
+		executorResolver = defaultExecutorReleaseResolver()
+	}
+	if err = lockProjectExecutors(ctx, state, executorResolver); err != nil {
+		return fmt.Errorf("lock required executors: %w", err)
+	}
 
 	stateSource := sourceLocation
 	if localSource {

@@ -4,6 +4,7 @@ package main
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -30,14 +31,19 @@ import (
 )
 
 const (
-	standaloneModule         = "github.com/lonegunmanb/nib"
-	standaloneSDKModule      = "github.com/lonegunmanb/nib/sdk/go"
-	relayPackagePath         = standaloneModule + "/actor/relay"
-	monorepoModule           = "github.com/lonegunmanb/sofa"
-	monorepoNibPrefix        = "github.com/lonegunmanb/sofa/nib"
-	standaloneNibPrefix      = "github.com/lonegunmanb/nib"
-	sdkReplaceLine           = "replace " + standaloneSDKModule + " => ./sdk/go"
-	typeScriptNodeModulesEnv = "NIB_TYPESCRIPT_NODE_MODULES"
+	standaloneModule            = "github.com/lonegunmanb/nib"
+	standaloneSDKModule         = "github.com/lonegunmanb/nib/sdk/go"
+	relayPackagePath            = standaloneModule + "/actor/relay"
+	registryPackagePath         = standaloneModule + "/actor/registry"
+	cmdNibPackagePath           = standaloneModule + "/cmd/nib"
+	monorepoModule              = "github.com/lonegunmanb/sofa"
+	monorepoNibPrefix           = "github.com/lonegunmanb/sofa/nib"
+	standaloneNibPrefix         = "github.com/lonegunmanb/nib"
+	standaloneHarnessGoPackage  = "github.com/lonegunmanb/nib/sdk/go/harnessv2;harnessv2"
+	standaloneExecutorGoPackage = "github.com/lonegunmanb/nib/pkg/nibexecutor/v1;nibexecutorv1"
+	monorepoExecutorGoPackage   = "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1;nibexecutorv1"
+	sdkReplaceLine              = "replace " + standaloneSDKModule + " => ./sdk/go"
+	typeScriptNodeModulesEnv    = "NIB_TYPESCRIPT_NODE_MODULES"
 )
 
 var sofaOnlyModules = []string{
@@ -112,6 +118,12 @@ func run(keepTemp, skipWeb bool) (retErr error) {
 	if err := rewriteStandaloneGoFiles(tmpDir); err != nil {
 		return err
 	}
+	if err := rewriteStandaloneProtoFiles(tmpDir); err != nil {
+		return err
+	}
+	if err := verifyStandaloneProtoFiles(tmpDir); err != nil {
+		return err
+	}
 	if err := writeStandaloneModuleFiles(repoRoot, tmpDir); err != nil {
 		return err
 	}
@@ -123,9 +135,14 @@ func run(keepTemp, skipWeb bool) (retErr error) {
 	}
 	if skipWeb {
 		fmt.Println("verify-nib-standalone: skipped web verification (-skip-web)")
+		printExtractionReleaseChecklist(os.Stdout, false)
 		return nil
 	}
-	return verifyStandaloneWeb(repoRoot, tmpDir, workspace)
+	if err := verifyStandaloneWeb(repoRoot, tmpDir, workspace); err != nil {
+		return err
+	}
+	printExtractionReleaseChecklist(os.Stdout, true)
+	return nil
 }
 
 type standaloneWorkspace struct {
@@ -351,6 +368,280 @@ func rewriteStandaloneGoFiles(root string) error {
 	})
 }
 
+func rewriteStandaloneProtoFiles(root string) error {
+	path := filepath.Join(root, "proto", "nib", "executor", "v1", "executor.proto")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read standalone executor.proto: %w", err)
+	}
+	rewritten := bytes.ReplaceAll(raw, []byte(monorepoExecutorGoPackage), []byte(standaloneExecutorGoPackage))
+	if !bytes.Contains(rewritten, []byte(standaloneExecutorGoPackage)) {
+		return fmt.Errorf("standalone executor.proto missing go_package %q", standaloneExecutorGoPackage)
+	}
+	if bytes.Equal(raw, rewritten) {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, rewritten, info.Mode().Perm()); err != nil {
+		return fmt.Errorf("rewrite standalone executor.proto: %w", err)
+	}
+	return nil
+}
+
+func verifyStandaloneProtoFiles(root string) error {
+	known := map[string]string{
+		"proto/nib/executor/v1/executor.proto":              standaloneExecutorGoPackage,
+		"proto/nib/harness/v2/harness.proto":                standaloneHarnessGoPackage,
+		"sdk/typescript/proto/nib/harness/v2/harness.proto": standaloneHarnessGoPackage,
+	}
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".proto") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		goPackage, err := verifyProtoDirectives(slashRel, raw)
+		if err != nil {
+			return err
+		}
+		if expected, ok := known[slashRel]; ok && goPackage != expected {
+			return fmt.Errorf("standalone proto %s go_package = %q, want %q", slashRel, goPackage, expected)
+		}
+		return nil
+	})
+}
+
+type protoTokenKind int
+
+const (
+	protoTokenEOF protoTokenKind = iota
+	protoTokenIdent
+	protoTokenString
+	protoTokenPunct
+)
+
+type protoToken struct {
+	kind protoTokenKind
+	text string
+	line int
+}
+
+func verifyProtoDirectives(rel string, raw []byte) (string, error) {
+	tokens, err := tokenizeProto(raw)
+	if err != nil {
+		return "", fmt.Errorf("standalone proto %s: %w", rel, err)
+	}
+	goPackage := ""
+	braceDepth := 0
+	statementStart := true
+	for i := 0; i < len(tokens); {
+		tok := tokens[i]
+		if braceDepth == 0 && statementStart && tok.kind == protoTokenIdent {
+			switch tok.text {
+			case "import":
+				value, next, err := readProtoImport(rel, tokens, i)
+				if err != nil {
+					return "", err
+				}
+				if err := validateProtoLiteral(rel, tok.line, "import", value); err != nil {
+					return "", err
+				}
+				i = next
+				statementStart = true
+				continue
+			case "option":
+				value, next, ok, err := readProtoGoPackageOption(rel, tokens, i)
+				if err != nil {
+					return "", err
+				}
+				if ok {
+					goPackage = value
+					i = next
+					statementStart = true
+					continue
+				}
+			}
+		}
+		switch {
+		case tok.kind == protoTokenPunct && tok.text == "{":
+			braceDepth++
+			statementStart = false
+		case tok.kind == protoTokenPunct && tok.text == "}":
+			if braceDepth > 0 {
+				braceDepth--
+				statementStart = braceDepth == 0
+			} else {
+				statementStart = false
+			}
+		case tok.kind == protoTokenPunct && tok.text == ";":
+			if braceDepth == 0 {
+				statementStart = true
+			}
+		default:
+			statementStart = false
+		}
+		i++
+	}
+	return goPackage, nil
+}
+
+func readProtoGoPackageOption(rel string, tokens []protoToken, start int) (string, int, bool, error) {
+	if start+2 >= len(tokens) ||
+		tokens[start+1].kind != protoTokenIdent || tokens[start+1].text != "go_package" ||
+		tokens[start+2].kind != protoTokenPunct || tokens[start+2].text != "=" {
+		return "", start, false, nil
+	}
+	value, next, err := readProtoStringLiterals(rel, tokens, start+3, "go_package", tokens[start].line)
+	if err != nil {
+		return "", start, true, err
+	}
+	if err := validateProtoLiteral(rel, tokens[start].line, "go_package", value); err != nil {
+		return "", start, true, err
+	}
+	return value, next, true, nil
+}
+
+func readProtoImport(rel string, tokens []protoToken, start int) (string, int, error) {
+	i := start + 1
+	if i < len(tokens) && tokens[i].kind == protoTokenIdent && (tokens[i].text == "public" || tokens[i].text == "weak") {
+		i++
+	}
+	return readProtoStringLiterals(rel, tokens, i, "import", tokens[start].line)
+}
+
+func readProtoStringLiterals(rel string, tokens []protoToken, start int, directive string, line int) (string, int, error) {
+	var builder strings.Builder
+	i := start
+	for i < len(tokens) && tokens[i].kind == protoTokenString {
+		builder.WriteString(tokens[i].text)
+		i++
+	}
+	if i == start {
+		return "", i, fmt.Errorf("standalone proto %s:%d %s missing string literal", rel, line, directive)
+	}
+	return builder.String(), skipProtoStatement(tokens, i), nil
+}
+
+func skipProtoStatement(tokens []protoToken, start int) int {
+	for i := start; i < len(tokens); i++ {
+		if tokens[i].kind == protoTokenPunct && tokens[i].text == ";" {
+			return i + 1
+		}
+	}
+	return len(tokens)
+}
+
+func validateProtoLiteral(rel string, line int, directive, value string) error {
+	if strings.Contains(value, "sofa/") || value == monorepoModule || strings.Contains(value, monorepoModule+"/") {
+		return fmt.Errorf("standalone proto %s:%d %s references a sofa/ path: %q", rel, line, directive, value)
+	}
+	return nil
+}
+
+func tokenizeProto(raw []byte) ([]protoToken, error) {
+	tokens := make([]protoToken, 0, len(raw)/8)
+	line := 1
+	for i := 0; i < len(raw); {
+		switch {
+		case raw[i] == '\n':
+			line++
+			i++
+		case raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\f' || raw[i] == '\v':
+			i++
+		case bytes.HasPrefix(raw[i:], []byte("//")):
+			i += 2
+			for i < len(raw) && raw[i] != '\n' {
+				i++
+			}
+		case bytes.HasPrefix(raw[i:], []byte("/*")):
+			startLine := line
+			i += 2
+			closed := false
+			for i+1 < len(raw) {
+				if raw[i] == '*' && raw[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				if raw[i] == '\n' {
+					line++
+				}
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated block comment at line %d", startLine)
+			}
+		case raw[i] == '"' || raw[i] == '\'':
+			tok, next, err := readProtoString(raw, i, line)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, tok)
+			i = next
+		case isProtoIdentByte(raw[i]):
+			start := i
+			for i < len(raw) && isProtoIdentByte(raw[i]) {
+				i++
+			}
+			tokens = append(tokens, protoToken{kind: protoTokenIdent, text: string(raw[start:i]), line: line})
+		default:
+			tokens = append(tokens, protoToken{kind: protoTokenPunct, text: string(raw[i]), line: line})
+			i++
+		}
+	}
+	return tokens, nil
+}
+
+func isProtoIdentByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.'
+}
+
+func readProtoString(raw []byte, start, line int) (protoToken, int, error) {
+	quote := raw[start]
+	var builder strings.Builder
+	for i := start + 1; i < len(raw); i++ {
+		c := raw[i]
+		if c == quote {
+			return protoToken{kind: protoTokenString, text: builder.String(), line: line}, i + 1, nil
+		}
+		if c == '\n' {
+			return protoToken{}, i, fmt.Errorf("unterminated string literal at line %d", line)
+		}
+		if c != '\\' {
+			builder.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			break
+		}
+		switch raw[i] {
+		case 'n':
+			builder.WriteByte('\n')
+		case 'r':
+			builder.WriteByte('\r')
+		case 't':
+			builder.WriteByte('\t')
+		default:
+			builder.WriteByte(raw[i])
+		}
+	}
+	return protoToken{}, len(raw), fmt.Errorf("unterminated string literal at line %d", line)
+}
+
 func writeStandaloneModuleFiles(repoRoot, tmpDir string) error {
 	rootMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
 	if err != nil {
@@ -485,8 +776,11 @@ func verifyStandaloneGo(tmpDir string) error {
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(packages, standaloneModule+"/cmd/nib") {
-		return fmt.Errorf("standalone package list missing %s", standaloneModule+"/cmd/nib")
+	if !slices.Contains(packages, cmdNibPackagePath) {
+		return fmt.Errorf("standalone package list missing %s", cmdNibPackagePath)
+	}
+	if err := buildStandaloneNibBinary(tmpDir, env); err != nil {
+		return err
 	}
 	if err := runStandalonePackages(tmpDir, env, packages); err != nil {
 		return err
@@ -498,11 +792,51 @@ func verifyStandaloneGo(tmpDir string) error {
 	return nil
 }
 
+func buildStandaloneNibBinary(tmpDir string, env []string) error {
+	if err := runCaptured(tmpDir, env, "go", "build", "./cmd/nib"); err != nil {
+		return fmt.Errorf("build standalone cmd/nib: %w", err)
+	}
+	binaryName := "nib"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	info, err := os.Stat(filepath.Join(tmpDir, binaryName))
+	if err != nil {
+		return fmt.Errorf("standalone cmd/nib build produced no %s binary: %w", binaryName, err)
+	}
+	if info.IsDir() || info.Size() == 0 {
+		return fmt.Errorf("standalone cmd/nib build produced invalid %s binary", binaryName)
+	}
+	return nil
+}
+
+func printExtractionReleaseChecklist(w io.Writer, webVerified bool) {
+	webStatus := "WebUI verification: PASS"
+	if !webVerified {
+		webStatus = "WebUI verification: SKIPPED via -skip-web"
+	}
+	_, _ = fmt.Fprintf(w, `verify-nib-standalone: PASS — one-click extraction release checklist
+  [x] Standalone module %s built with GOPROXY=off, GOWORK=off, GOTOOLCHAIN=local
+  [x] Zero skips: every standalone Go package tested with go test -race and no -skip/-run filters
+  [x] go build ./cmd/nib produced the standalone nib executable
+  [x] All standalone .proto files use exact github.com/lonegunmanb/nib/... go_package values with zero sofa/ import or go_package paths
+  [x] Go test verification: PASS (go test -race)
+  [x] TypeScript SDK verification: PASS
+  [x] %s
+  [ ] 1. Prepare the standalone source tree: run this gate with -keep-temp and use the emitted "kept temporary directory <baseDir> (standalone module <tmpDir>)" path; copy its prepared github.com/lonegunmanb/nib tree (root go.mod/go.sum with module renamed and sofa-only dependencies removed, Go import rewrites github.com/lonegunmanb/sofa/nib/... -> github.com/lonegunmanb/nib/..., and executor.proto go_package rewrite; keep sdk/go/go.mod as a nested module); regenerate those rewrites manually only if you are not copying the retained prepared tree
+  [ ] 2. Publish the nested Go SDK tag FIRST: git tag sdk/go/vX.Y.Z && git push origin sdk/go/vX.Y.Z
+  [ ] 3. Pin the root module's SDK requirement to the published nested tag BEFORE tagging the root: go mod edit -require=github.com/lonegunmanb/nib/sdk/go@vX.Y.Z (a local replace github.com/lonegunmanb/nib/sdk/go => ./sdk/go may remain for local builds; downstream consumers ignore replace directives and resolve vX.Y.Z)
+  [ ] 4. Publish the root module tag SECOND: git tag vX.Y.Z && git push origin vX.Y.Z
+  [ ] 5. Optionally publish matching nib-harness-sdk (Python) and @nib/harness-sdk (npm) packages at vX.Y.Z
+  [ ] 6. In sofa and r42 go.mod: require github.com/lonegunmanb/nib vX.Y.Z (and github.com/lonegunmanb/nib/sdk/go vX.Y.Z where needed) and rewrite github.com/lonegunmanb/sofa/nib/... imports to github.com/lonegunmanb/nib/...
+`, standaloneModule, webStatus)
+}
+
 // standaloneGoTestArgs keeps standalone test execution deterministic: one P per
 // test binary, a bounded number of package binaries, and no test-cache reuse.
-// Several nib suites read registration state immediately after a channel send
-// or assert short wall-clock bounds, which flake when packages run 8 Ps at
-// once under -race.
+// Packages with tight wall-clock bounds or process-spawning tests are split out
+// by planStandalonePackages and run with -p 1 -parallel=1 so unrelated builds
+// and test binaries cannot starve them.
 func standaloneGoTestArgs(patterns ...string) []string {
 	packageParallelism := runtime.NumCPU()
 	if packageParallelism > 4 {
@@ -535,26 +869,47 @@ func runStandalonePackages(dir string, env []string, packages []string) error {
 			return err
 		}
 	}
+	if plan.cmdNib != "" {
+		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running process-spawning package %s with isolated scheduling\n", plan.cmdNib)
+		if err := runStandaloneIsolatedPackage(dir, env, plan.cmdNib); err != nil {
+			return fmt.Errorf("isolated cmd/nib package %s: %w", plan.cmdNib, err)
+		}
+	}
 	if plan.relay != "" {
 		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running scheduled relay package %s with isolated scheduling\n", plan.relay)
-		return runStandaloneRelayPackage(dir, env, plan.relay)
+		if err := runStandaloneRelayPackage(dir, env, plan.relay); err != nil {
+			return err
+		}
+	}
+	if plan.registry != "" {
+		fmt.Fprintf(os.Stderr, "verify-nib-standalone: running latency-sensitive registry package %s with isolated scheduling\n", plan.registry)
+		if err := runStandaloneRegistryPackage(dir, env, plan.registry); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 type standaloneTestPlan struct {
-	bulk  []string
-	relay string
+	bulk     []string
+	cmdNib   string
+	relay    string
+	registry string
 }
 
 func planStandalonePackages(packages []string) standaloneTestPlan {
 	plan := standaloneTestPlan{}
 	for _, pkg := range packages {
-		if pkg == relayPackagePath {
+		switch pkg {
+		case relayPackagePath:
 			plan.relay = pkg
-			continue
+		case registryPackagePath:
+			plan.registry = pkg
+		case cmdNibPackagePath:
+			plan.cmdNib = pkg
+		default:
+			plan.bulk = append(plan.bulk, pkg)
 		}
-		plan.bulk = append(plan.bulk, pkg)
 	}
 	return plan
 }
@@ -564,11 +919,22 @@ func runStandaloneBulkTests(dir string, env []string, packages []string) error {
 }
 
 func runStandaloneRelayPackage(dir string, env []string, pkg string) error {
-	args := []string{"test", "-race", "-cpu=1", "-parallel=1", "-p", "1", "-count=1", pkg}
-	if err := runCapturedGoTest(dir, env, args...); err != nil {
+	if err := runStandaloneIsolatedPackage(dir, env, pkg); err != nil {
 		return fmt.Errorf("isolated relay package %s: %w", pkg, err)
 	}
 	return nil
+}
+
+func runStandaloneRegistryPackage(dir string, env []string, pkg string) error {
+	if err := runStandaloneIsolatedPackage(dir, env, pkg); err != nil {
+		return fmt.Errorf("isolated registry package %s: %w", pkg, err)
+	}
+	return nil
+}
+
+func runStandaloneIsolatedPackage(dir string, env []string, pkg string) error {
+	args := []string{"test", "-race", "-cpu=1", "-parallel=1", "-p", "1", "-count=1", pkg}
+	return runCapturedGoTest(dir, env, args...)
 }
 
 type lockedBuffer struct {
@@ -1027,6 +1393,10 @@ func runSelfTests() error {
 		{"web step keeps source node_modules intact", selfTestWebStepSourceIntact},
 		{"npm invocation", selfTestNPMInvocation},
 		{"zero-skip full-package execution", selfTestStandaloneZeroSkipExecution},
+		{"proto go_package rewrite and zero sofa paths", selfTestProtoRewriteAndZeroSofa},
+		{"standalone cmd/nib build", selfTestStandaloneBuildBinary},
+		{"extraction release checklist", selfTestExtractionReleaseChecklist},
+		{"shared cluster README contract", selfTestSharedClusterGuideContract},
 		{"TypeScript SDK offline deps", selfTestTypeScriptDepsOffline},
 		{"TypeScript SDK deps stay offline by default", selfTestTypeScriptDepsOfflineDefault},
 		{"offline env ignores ambient test filters", selfTestOfflineEnvNoTestFilters},
@@ -1131,8 +1501,13 @@ func selfTestRaceFailureNoRetry() error {
 	}); err != nil {
 		return err
 	}
-	return selfTestRacePath(base, "relay", func(env []string) error {
+	if err := selfTestRacePath(base, "relay", func(env []string) error {
 		return runStandaloneRelayPackage(base, env, relayPackagePath)
+	}); err != nil {
+		return err
+	}
+	return selfTestRacePath(base, "registry", func(env []string) error {
+		return runStandaloneRegistryPackage(base, env, registryPackagePath)
 	})
 }
 
@@ -1684,6 +2059,9 @@ func selfTestStandaloneZeroSkipExecution() error {
 		if hasArg(args, "-skip") || hasArgPrefix(args, "-skip=") {
 			return fmt.Errorf("standalone test args %v must not skip tests", args)
 		}
+		if hasArg(args, "-run") || hasArgPrefix(args, "-run=") {
+			return fmt.Errorf("standalone test args %v must not filter tests with -run", args)
+		}
 	}
 	if got := envValue(offlineEnv(), "GOFLAGS"); got != "" {
 		return fmt.Errorf("offline env GOFLAGS = %q, want empty", got)
@@ -1693,25 +2071,29 @@ func selfTestStandaloneZeroSkipExecution() error {
 		return fmt.Errorf("web test args = %v, want webui/server patterns", webArgs)
 	}
 	packages := []string{
-		standaloneModule + "/actor/registry",
+		registryPackagePath,
 		relayPackagePath,
 		standaloneModule + "/cmd/nib",
 		standaloneModule + "/server",
 	}
 	plan := planStandalonePackages(packages)
 	wantBulk := []string{
-		standaloneModule + "/actor/registry",
-		standaloneModule + "/cmd/nib",
 		standaloneModule + "/server",
 	}
 	if plan.relay != relayPackagePath {
 		return fmt.Errorf("relay package = %q, want %q", plan.relay, relayPackagePath)
 	}
+	if plan.registry != registryPackagePath {
+		return fmt.Errorf("registry package = %q, want %q", plan.registry, registryPackagePath)
+	}
+	if plan.cmdNib != cmdNibPackagePath {
+		return fmt.Errorf("cmd/nib package = %q, want %q", plan.cmdNib, cmdNibPackagePath)
+	}
 	if !slices.Equal(plan.bulk, wantBulk) {
 		return fmt.Errorf("bulk packages = %v, want %v", plan.bulk, wantBulk)
 	}
-	if len(plan.bulk)+1 != len(packages) {
-		return fmt.Errorf("planned %d packages, want all %d executed without skips", len(plan.bulk)+1, len(packages))
+	if len(plan.bulk)+3 != len(packages) {
+		return fmt.Errorf("planned %d packages, want all %d executed without skips", len(plan.bulk)+3, len(packages))
 	}
 	var calls [][]string
 	oldCommand := newExecCommand
@@ -1727,19 +2109,22 @@ func selfTestStandaloneZeroSkipExecution() error {
 	if err := runStandalonePackages(".", env, packages); err != nil {
 		return err
 	}
-	if len(calls) != 2 {
-		return fmt.Errorf("standalone go test invocations = %d, want 2 (bulk + relay)", len(calls))
+	if len(calls) != 4 {
+		return fmt.Errorf("standalone go test invocations = %d, want 4 (bulk + cmd/nib + relay + registry)", len(calls))
 	}
 	for _, call := range calls {
 		if call[0] != "go" {
 			return fmt.Errorf("standalone command = %q, want go", call[0])
 		}
 		args := call[1:]
-		if len(args) < 2 || args[0] != "test" || !hasArg(args, "-race") || !hasArg(args, "-count=1") {
-			return fmt.Errorf("standalone go args = %v, want test -race -count=1", args)
+		if len(args) < 2 || args[0] != "test" || !hasArg(args, "-race") || !hasArg(args, "-cpu=1") || !hasArg(args, "-count=1") {
+			return fmt.Errorf("standalone go args = %v, want test -race -cpu=1 -count=1", args)
 		}
 		if hasArg(args, "-skip") || hasArgPrefix(args, "-skip=") {
 			return fmt.Errorf("standalone go args = %v must not skip tests", args)
+		}
+		if hasArg(args, "-run") || hasArgPrefix(args, "-run=") {
+			return fmt.Errorf("standalone go args = %v must not filter tests with -run", args)
 		}
 	}
 	for _, pkg := range wantBulk {
@@ -1747,8 +2132,510 @@ func selfTestStandaloneZeroSkipExecution() error {
 			return fmt.Errorf("bulk go args = %v missing package %s", calls[0][1:], pkg)
 		}
 	}
-	if !hasArg(calls[1][1:], relayPackagePath) {
-		return fmt.Errorf("relay go args = %v missing package %s", calls[1][1:], relayPackagePath)
+	if !hasArg(calls[1][1:], cmdNibPackagePath) {
+		return fmt.Errorf("cmd/nib go args = %v missing package %s", calls[1][1:], cmdNibPackagePath)
+	}
+	if !hasArg(calls[1][1:], "-p") || !hasArg(calls[1][1:], "1") || !hasArg(calls[1][1:], "-parallel=1") {
+		return fmt.Errorf("cmd/nib go args = %v must isolate process-spawning tests with -p 1 -parallel=1", calls[1][1:])
+	}
+	if !hasArg(calls[2][1:], relayPackagePath) {
+		return fmt.Errorf("relay go args = %v missing package %s", calls[2][1:], relayPackagePath)
+	}
+	if !hasArg(calls[2][1:], "-p") || !hasArg(calls[2][1:], "1") || !hasArg(calls[2][1:], "-parallel=1") {
+		return fmt.Errorf("relay go args = %v must isolate scheduled tests with -p 1 -parallel=1", calls[2][1:])
+	}
+	if !hasArg(calls[3][1:], registryPackagePath) {
+		return fmt.Errorf("registry go args = %v missing package %s", calls[3][1:], registryPackagePath)
+	}
+	if !hasArg(calls[3][1:], "-p") || !hasArg(calls[3][1:], "1") || !hasArg(calls[3][1:], "-parallel=1") {
+		return fmt.Errorf("registry go args = %v must isolate latency-sensitive tests with -p 1 -parallel=1", calls[3][1:])
+	}
+	return nil
+}
+
+func selfTestProtoRewriteAndZeroSofa() error {
+	base, err := os.MkdirTemp("", "nib-selftest-proto-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(base) }()
+	if err := writeSelfTestFiles(base, map[string]string{
+		"proto/nib/executor/v1/executor.proto":              "syntax = \"proto3\";\n\npackage nib.executor.v1;\n\noption go_package = \"" + monorepoExecutorGoPackage + "\";\n",
+		"proto/nib/harness/v2/harness.proto":                "syntax = \"proto3\";\n\npackage nib.harness.v2;\n\noption go_package = \"" + standaloneHarnessGoPackage + "\";\n// Container session store directory (typically \"/.sofa/session-store\")\n",
+		"sdk/typescript/proto/nib/harness/v2/harness.proto": "syntax = \"proto3\";\n\npackage nib.harness.v2;\n\noption go_package = \"" + standaloneHarnessGoPackage + "\";\n",
+	}); err != nil {
+		return err
+	}
+	if err := rewriteStandaloneProtoFiles(base); err != nil {
+		return err
+	}
+	executorProto, err := os.ReadFile(filepath.Join(base, "proto", "nib", "executor", "v1", "executor.proto"))
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(executorProto, []byte(standaloneExecutorGoPackage)) || bytes.Contains(executorProto, []byte(monorepoExecutorGoPackage)) {
+		return fmt.Errorf("executor.proto was not rewritten to %q: %s", standaloneExecutorGoPackage, executorProto)
+	}
+	if err := verifyStandaloneProtoFiles(base); err != nil {
+		return fmt.Errorf("clean standalone proto tree rejected: %w", err)
+	}
+	if err := selfTestProtoRejectsForbiddenDirectives(base); err != nil {
+		return err
+	}
+	if err := selfTestProtoRequiresExactGoPackage(base); err != nil {
+		return err
+	}
+	if err := selfTestProtoTopLevelDirectivesOnly(base); err != nil {
+		return err
+	}
+	missingDir := filepath.Join(base, "missing", "proto", "nib", "executor", "v1")
+	if err := os.MkdirAll(missingDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(missingDir, "executor.proto"), []byte("option go_package = \"example.com/other;other\";\n"), 0o644); err != nil {
+		return err
+	}
+	if err := rewriteStandaloneProtoFiles(filepath.Join(base, "missing")); err == nil {
+		return errors.New("executor.proto without the standalone go_package was accepted")
+	}
+	return nil
+}
+
+func selfTestProtoRejectsForbiddenDirectives(base string) error {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"bad_module.proto", "option go_package = \"github.com/lonegunmanb/sofa/nib/foo;foo\";\n"},
+		{"bad_path.proto", "option go_package = \"example.com/sofa/foo;foo\";\n"},
+		{"bad_import.proto", "syntax = \"proto3\";\npackage nib.fixture;\nimport \"sofa/shared/v1/common.proto\";\n"},
+		{"bad_public_import.proto", "syntax = \"proto3\";\npackage nib.fixture;\nimport public \"sofa/shared/v1/common.proto\";\n"},
+		{"bad_multiline_go_package.proto", "syntax = \"proto3\";\npackage nib.fixture;\noption go_package =\n  \"example.com/sofa/shared/v1;sharedv1\";\n"},
+	}
+	for _, tc := range cases {
+		path := filepath.Join(base, tc.name)
+		if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+			return err
+		}
+		if err := verifyStandaloneProtoFiles(base); err == nil {
+			return fmt.Errorf("standalone proto fixture %s was accepted", tc.name)
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func selfTestProtoRequiresExactGoPackage(base string) error {
+	path := filepath.Join(base, "sdk", "typescript", "proto", "nib", "harness", "v2", "harness.proto")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	wrongWithComment := "syntax = \"proto3\";\n\npackage nib.harness.v2;\n\n" +
+		"// option go_package = \"" + standaloneHarnessGoPackage + "\";\n" +
+		"option go_package =\n  \"example.com/wrong;wrong\";\n"
+	if err := os.WriteFile(path, []byte(wrongWithComment), 0o644); err != nil {
+		return err
+	}
+	if err := verifyStandaloneProtoFiles(base); err == nil {
+		return errors.New("wrong go_package with expected value only in a comment was accepted")
+	}
+	substringGoPackage := "syntax = \"proto3\";\n\npackage nib.harness.v2;\n\n" +
+		"option go_package = \"prefix " + standaloneHarnessGoPackage + "\";\n"
+	if err := os.WriteFile(path, []byte(substringGoPackage), 0o644); err != nil {
+		return err
+	}
+	if err := verifyStandaloneProtoFiles(base); err == nil {
+		return errors.New("go_package containing the expected value as a substring was accepted")
+	}
+	multilineCorrect := "syntax = \"proto3\";\n\npackage nib.harness.v2;\n\n" +
+		"// Container session store directory (typically \"/.sofa/session-store\")\n" +
+		"option go_package =\n  \"" + standaloneHarnessGoPackage + "\";\n"
+	if err := os.WriteFile(path, []byte(multilineCorrect), 0o644); err != nil {
+		return err
+	}
+	if err := verifyStandaloneProtoFiles(base); err != nil {
+		return fmt.Errorf("multiline exact go_package with sofa comment rejected: %w", err)
+	}
+	return os.WriteFile(path, original, 0o644)
+}
+
+func selfTestProtoTopLevelDirectivesOnly(base string) error {
+	const rel = "proto/nib/fixture/transfer.proto"
+	path := filepath.Join(base, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	valid := "syntax = \"proto3\";\n\npackage nib.fixture;\n\n" +
+		"option go_package = \"example.com/nib/fixture;fixture\";\n\n" +
+		"message TransferOptions {\n  bool import = 1;\n}\n"
+	if err := os.WriteFile(path, []byte(valid), 0o644); err != nil {
+		return err
+	}
+	got, err := verifyProtoDirectives(rel, []byte(valid))
+	if err != nil {
+		return fmt.Errorf("nested import field rejected: %w", err)
+	}
+	if got != "example.com/nib/fixture;fixture" {
+		return fmt.Errorf("nested import field go_package = %q, want example.com/nib/fixture;fixture", got)
+	}
+	if err := verifyStandaloneProtoFiles(base); err != nil {
+		return fmt.Errorf("standalone tree with nested import field rejected: %w", err)
+	}
+	bad := "syntax = \"proto3\";\n\npackage nib.fixture;\n\n" +
+		"option go_package = \"example.com/nib/fixture;fixture\";\n" +
+		"import \"sofa/shared/v1/common.proto\";\n\n" +
+		"message TransferOptions {\n  bool import = 1;\n}\n"
+	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
+		return err
+	}
+	if _, err := verifyProtoDirectives(rel, []byte(bad)); err == nil {
+		return errors.New("top-level forbidden import alongside nested import field was accepted")
+	}
+	if err := verifyStandaloneProtoFiles(base); err == nil {
+		return errors.New("standalone tree with top-level forbidden import was accepted")
+	}
+	return os.Remove(path)
+}
+
+func selfTestStandaloneBuildBinary() error {
+	base, err := os.MkdirTemp("", "nib-selftest-build-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(base) }()
+	binaryName := "nib"
+	if runtime.GOOS == "windows" {
+		binaryName += ".exe"
+	}
+	binaryPath := filepath.Join(base, binaryName)
+	if err := os.WriteFile(binaryPath, []byte("standalone binary"), 0o755); err != nil {
+		return err
+	}
+	var calls [][]string
+	oldCommand := newExecCommand
+	newExecCommand = func(name string, args ...string) *exec.Cmd {
+		calls = append(calls, append([]string{name}, args...))
+		return exec.Command(os.Args[0])
+	}
+	defer func() { newExecCommand = oldCommand }()
+	env := withEnv(offlineEnv(), "VERIFY_STANDALONE_HELPER", "ok")
+	if err := buildStandaloneNibBinary(base, env); err != nil {
+		return err
+	}
+	if len(calls) != 1 || !slices.Equal(calls[0], []string{"go", "build", "./cmd/nib"}) {
+		return fmt.Errorf("standalone build command = %v, want go build ./cmd/nib", calls)
+	}
+	if err := os.Remove(binaryPath); err != nil {
+		return err
+	}
+	if err := buildStandaloneNibBinary(base, env); err == nil {
+		return errors.New("standalone build without an output binary was accepted")
+	}
+	return nil
+}
+
+func selfTestExtractionReleaseChecklist() error {
+	var full bytes.Buffer
+	printExtractionReleaseChecklist(&full, true)
+	text := full.String()
+	if err := assertReleaseChecklistOrder("printed checklist", text); err != nil {
+		return err
+	}
+	for _, want := range []string{
+		"Zero skips", "go build ./cmd/nib", ".proto", "sofa/", "r42",
+		"-keep-temp", "kept temporary directory",
+		"Go test verification: PASS (go test -race)",
+		"TypeScript SDK verification: PASS",
+		"WebUI verification: PASS",
+	} {
+		if !strings.Contains(text, want) {
+			return fmt.Errorf("checklist missing %q:\n%s", want, text)
+		}
+	}
+	var skipWeb bytes.Buffer
+	printExtractionReleaseChecklist(&skipWeb, false)
+	if !strings.Contains(skipWeb.String(), "WebUI verification: SKIPPED via -skip-web") {
+		return fmt.Errorf("skip-web checklist missing skip notice:\n%s", skipWeb.String())
+	}
+	repoRoot, err := locateRepoRoot()
+	if err != nil {
+		return err
+	}
+	readme, err := os.ReadFile(filepath.Join(repoRoot, "nib", "README.md"))
+	if err != nil {
+		return fmt.Errorf("read nib/README.md: %w", err)
+	}
+	if err := assertReleaseChecklistOrder("nib/README.md checklist", string(readme)); err != nil {
+		return err
+	}
+	for _, want := range []string{"-keep-temp", "kept temporary directory"} {
+		if !strings.Contains(string(readme), want) {
+			return fmt.Errorf("nib/README.md release checklist missing %q", want)
+		}
+	}
+	return selfTestPinnedSDKReleaseResolution()
+}
+
+func selfTestSharedClusterGuideContract() error {
+	repoRoot, err := locateRepoRoot()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "nib", "README.md"))
+	if err != nil {
+		return fmt.Errorf("read nib/README.md: %w", err)
+	}
+	readme := string(raw)
+	clusterStart := strings.Index(readme, "## Shared `nib` cluster")
+	minimalStart := strings.Index(readme, "## Minimal assembly")
+	if clusterStart < 0 || minimalStart <= clusterStart {
+		return errors.New("nib/README.md missing shared cluster section before minimal assembly")
+	}
+	cluster := readme[clusterStart:minimalStart]
+	clusterText := normalizeGuideWhitespace(cluster)
+	for _, want := range []string{
+		"--external-scheduler",
+		"--name-resolution-db",
+		"--blob-dir",
+		"--state-dir \"$PWD/.nib-cluster/server\"",
+		"--state-dir \"$PWD/.nib-cluster/worker-1\"",
+		"--external-scheduler \"$NIB_SCHEDULER_ADDR\"",
+		"--name-resolution-db \"$NIB_NR_DB\"",
+		"--blob-dir \"$NIB_BLOB_DIR\"",
+		"--allow-host-sandbox",
+		"--nib-endpoint",
+		"NIB_API_TOKEN",
+		"--auth-principals-file",
+		"sofa-controller",
+		"r42-controller",
+		"export NIB_API_TOKEN=\"sofa-nib-token\"",
+		"--nib-endpoint http://127.0.0.1:8080",
+		"Owner: model.OwnerRef{Namespace: \"r42\"",
+		"Executor: \"r42.demo.v1\"",
+		"`--executor-plugin`",
+		"`--host-helper-plugin`",
+		"`--host-helper-legacy-git-scope`",
+		"TokenRef",
+		"SSHKeyRef",
+		"dispatches a task by its `TaskSpec.Executor` name",
+		"does not create a separate process per tenant namespace",
+	} {
+		if !strings.Contains(clusterText, want) {
+			return fmt.Errorf("shared cluster guide missing %q", want)
+		}
+	}
+	startupBlocks, err := fencedBashBlocks(cluster)
+	if err != nil {
+		return err
+	}
+	if len(startupBlocks) < 4 {
+		return fmt.Errorf("shared cluster guide must show shared setup, separate server and worker shells, and client setup; got %d bash blocks", len(startupBlocks))
+	}
+	startupRecipe := strings.Join(startupBlocks, "\n")
+	for _, want := range []string{
+		`export NIB_SCHEDULER_ADDR="${NIB_SCHEDULER_ADDR:-127.0.0.1:50001}"`,
+		`export R42_NIB_TOKEN="r42-nib-token"`,
+		"Shell A — shared control plane",
+		"Shell B — domain-agnostic worker",
+	} {
+		if !strings.Contains(clusterText, want) {
+			return fmt.Errorf("shared cluster guide missing %q", want)
+		}
+	}
+	if strings.Contains(startupRecipe, "<scheduler-port>") {
+		return errors.New("shared cluster startup recipe contains an unsafe <scheduler-port> placeholder")
+	}
+	for _, want := range []string{"--external-scheduler", "--name-resolution-db", "--blob-dir", "--state-dir"} {
+		if !strings.Contains(startupRecipe, want) {
+			return fmt.Errorf("shared cluster startup recipe missing %q", want)
+		}
+	}
+	for _, want := range []string{"--allow-host-sandbox", "--host-helper-legacy-git-scope"} {
+		if !strings.Contains(startupRecipe, want) {
+			return fmt.Errorf("shared cluster worker recipe missing %q", want)
+		}
+	}
+	if got := strings.Count(startupRecipe, "--executor-plugin"); got < 2 {
+		return fmt.Errorf("shared cluster worker recipe must launch both namespace executors, got %d --executor-plugin flags", got)
+	}
+	for _, banned := range []string{"--server-url", "--server-token"} {
+		if strings.Contains(startupRecipe, banned) {
+			return fmt.Errorf("shared cluster startup recipe misuses %s for cluster discovery", banned)
+		}
+	}
+	pluginStart := strings.Index(cluster, "### 4. Versioned plugin selection")
+	if pluginStart < 0 {
+		return errors.New("shared cluster guide missing versioned plugin selection section")
+	}
+	pluginGuide := normalizeGuideWhitespace(cluster[pluginStart:])
+	for _, want := range []string{
+		"does **not** yet consume `TaskSpec.ExecutorRef` or `TaskSpec.HostHelperRefs`",
+		"does not spawn one plugin process per `(tenant namespace, executor)`",
+		"deferred to Stage 18 Track B",
+		"dynamic activation of `HostHelperRefs`",
+		"per-namespace plugin process pools",
+		"two local fixture executors advertising distinct names",
+	} {
+		if !strings.Contains(pluginGuide, want) {
+			return fmt.Errorf("shared cluster plugin contract missing %q", want)
+		}
+	}
+	return nil
+}
+
+func fencedBashBlocks(markdown string) ([]string, error) {
+	var blocks []string
+	rest := markdown
+	for {
+		start := strings.Index(rest, "```bash")
+		if start < 0 {
+			return blocks, nil
+		}
+		rest = rest[start+len("```bash"):]
+		end := strings.Index(rest, "```")
+		if end < 0 {
+			return nil, errors.New("shared cluster startup recipe missing closing fence")
+		}
+		blocks = append(blocks, rest[:end])
+		rest = rest[end+len("```"):]
+	}
+}
+
+func normalizeGuideWhitespace(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func assertReleaseChecklistOrder(source, text string) error {
+	steps := []string{
+		"Prepare the standalone source tree",
+		"sdk/go/vX.Y.Z",
+		"Pin the root module's SDK requirement",
+		"git tag vX.Y.Z",
+	}
+	offset := 0
+	for _, step := range steps {
+		idx := strings.Index(text[offset:], step)
+		if idx < 0 {
+			return fmt.Errorf("%s missing ordered step %q", source, step)
+		}
+		offset += idx + len(step)
+	}
+	return nil
+}
+
+func selfTestPinnedSDKReleaseResolution() error {
+	scratch, err := os.MkdirTemp("", "nib-selftest-release-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(scratch) }()
+	sdkDir := filepath.Join(scratch, "sdk")
+	rootDir := filepath.Join(scratch, "root")
+	consumerDir := filepath.Join(scratch, "consumer")
+	proxyDir := filepath.Join(scratch, "proxy")
+	if err := writeSelfTestFiles(sdkDir, map[string]string{
+		"go.mod":               "module " + standaloneSDKModule + "\n\ngo 1.24\n",
+		"harnessv2/harness.go": "package harnessv2\n",
+	}); err != nil {
+		return err
+	}
+	if err := writeSelfTestFiles(rootDir, map[string]string{
+		"go.mod": "module " + standaloneModule + "\n\ngo 1.24\n\nrequire " + standaloneSDKModule + " v0.1.0\n",
+		"nib.go": "package nib\n\nimport _ \"" + standaloneSDKModule + "/harnessv2\"\n",
+	}); err != nil {
+		return err
+	}
+	if err := writeSelfTestGoProxyModule(proxyDir, standaloneSDKModule, "v0.1.0", sdkDir); err != nil {
+		return err
+	}
+	if err := writeSelfTestGoProxyModule(proxyDir, standaloneModule, "v0.1.0", rootDir); err != nil {
+		return err
+	}
+	if err := writeSelfTestFiles(consumerDir, map[string]string{
+		"go.mod":      "module example.com/consumer\n\ngo 1.24\n\nrequire " + standaloneModule + " v0.1.0\n",
+		"consumer.go": "package consumer\n\nimport _ \"" + standaloneModule + "\"\n",
+	}); err != nil {
+		return err
+	}
+	env := withEnvPairs(os.Environ(),
+		"GOENV", "off",
+		"GOFLAGS", "",
+		"GOWORK", "off",
+		"GOSUMDB", "off",
+		"GONOPROXY", "none",
+		"GOTOOLCHAIN", "local",
+		"GOPROXY", "file://"+filepath.ToSlash(proxyDir),
+		"GOMODCACHE", filepath.Join(scratch, "modcache"),
+	)
+	cmd := exec.Command("go", "test", "-mod=mod", "./...")
+	cmd.Dir = consumerDir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("fresh consumer failed to build pinned root release: %w\n%s", err, out)
+	}
+	return nil
+}
+
+func withEnvPairs(base []string, pairs ...string) []string {
+	env := base
+	for i := 0; i+1 < len(pairs); i += 2 {
+		env = withEnv(env, pairs[i], pairs[i+1])
+	}
+	return env
+}
+
+func writeSelfTestGoProxyModule(proxyRoot, modulePath, version, srcDir string) error {
+	versionDir := filepath.Join(proxyRoot, filepath.FromSlash(modulePath), "@v")
+	if err := os.MkdirAll(versionDir, 0o755); err != nil {
+		return err
+	}
+	modRaw, err := os.ReadFile(filepath.Join(srcDir, "go.mod"))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(versionDir, version+".mod"), modRaw, 0o644); err != nil {
+		return err
+	}
+	info := fmt.Sprintf(`{"Version":%q,"Time":"2026-01-01T00:00:00Z"}`, version)
+	if err := os.WriteFile(filepath.Join(versionDir, version+".info"), []byte(info), 0o644); err != nil {
+		return err
+	}
+	zipFile, err := os.Create(filepath.Join(versionDir, version+".zip"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = zipFile.Close() }()
+	zw := zip.NewWriter(zipFile)
+	prefix := modulePath + "@" + version + "/"
+	walkErr := filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		writer, err := zw.Create(prefix + filepath.ToSlash(rel))
+		if err != nil {
+			return err
+		}
+		_, err = writer.Write(raw)
+		return err
+	})
+	closeErr := zw.Close()
+	if walkErr != nil {
+		return walkErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return nil
 }

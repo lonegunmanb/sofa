@@ -29,6 +29,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	checkpointfailover "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover"
 	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/plugin/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
@@ -89,6 +90,12 @@ type workerConfig struct {
 	blobSigningKey           string
 	blobLegacyPrefixes       []string
 	blob                     blobFlags
+	pluginCacheDir           string
+	pluginOffline            bool
+	allowExecutorSources     []string
+	allowHostHelperSources   []string
+	pluginIdleTTL            time.Duration
+	pluginMaxPooled          int
 }
 
 type workerPrepared struct {
@@ -160,6 +167,18 @@ func newWorkerCommand() *cobra.Command {
 		"HMAC signing key for embedded blob grant verification (env: NIB_BLOB_SIGNING_KEY)")
 	cmd.Flags().StringArrayVar(&cfg.blobLegacyPrefixes, "blob-legacy-read-prefix", nil,
 		"legacy blob read prefix allowlist entry (<namespace>=<prefix>)")
+	cmd.Flags().StringVar(&cfg.pluginCacheDir, "plugin-cache-dir", "",
+		"verified content-addressed cache directory for versioned plugins")
+	cmd.Flags().BoolVar(&cfg.pluginOffline, "plugin-offline", false,
+		"refuse to download versioned plugins missing from the cache")
+	cmd.Flags().StringArrayVar(&cfg.allowExecutorSources, "allow-executor-source", nil,
+		"allowed versioned executor plugin source (repeatable; default deny)")
+	cmd.Flags().StringArrayVar(&cfg.allowHostHelperSources, "allow-host-helper-source", nil,
+		"allowed versioned host helper source (<helper>=<source>, repeatable; default deny)")
+	cmd.Flags().DurationVar(&cfg.pluginIdleTTL, "plugin-idle-ttl", 10*time.Minute,
+		"idle TTL for pooled versioned executor processes")
+	cmd.Flags().IntVar(&cfg.pluginMaxPooled, "plugin-max-pooled", 16,
+		"maximum pooled versioned executor processes")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -642,6 +661,11 @@ func newTaskWorker(
 	if err != nil {
 		return nil, err
 	}
+	versionedExecutors, hostHelperResolver, err := buildWorkerVersionedPlugins(cfg)
+	if err != nil {
+		closeWorkerExecutors(executors)
+		return nil, err
+	}
 	sandboxPolicy, err := workerSandboxPolicy(prep)
 	if err != nil {
 		closeWorkerExecutors(executors)
@@ -669,6 +693,9 @@ func newTaskWorker(
 		EnforceNamespaceBlobKeys: prep.enforceNamespaceBlobKeys,
 		SecretResolver:           newWorkerSecretResolver(prep),
 		HostHelpers:              hostHelpers,
+		VersionedHostHelpers:     hostHelperResolver,
+		VersionedExecutors:       versionedExecutors,
+		AllowedExecutorSources:   append([]string(nil), cfg.allowExecutorSources...),
 		SandboxEngine:            sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{}),
 		SandboxPolicy:            sandboxPolicy,
 		Warnf:                    func(format string, args ...any) { warnWorkerWriter(warnWriter, format, args...) },
@@ -678,6 +705,83 @@ func newTaskWorker(
 		return nil, err
 	}
 	return w, nil
+}
+
+func buildWorkerVersionedPlugins(cfg workerConfig) (*worker.VersionedExecutorResolver, worker.HostHelperResolver, error) {
+	allowedExecutors := make([]string, 0, len(cfg.allowExecutorSources))
+	for _, raw := range cfg.allowExecutorSources {
+		source := strings.TrimSpace(raw)
+		if source == "" {
+			return nil, nil, fmt.Errorf("--allow-executor-source contains an empty entry")
+		}
+		allowedExecutors = append(allowedExecutors, source)
+	}
+	allowedHelpers, err := parseWorkerHostHelperSources(cfg.allowHostHelperSources)
+	if err != nil {
+		return nil, nil, err
+	}
+	cache := &installer.CacheStore{
+		CacheDir: cfg.pluginCacheDir,
+		Policy: installer.TrustPolicy{
+			AllowedSources: allowedExecutors,
+			Offline:        cfg.pluginOffline,
+		},
+	}
+	executorResolver := worker.NewVersionedExecutorResolver(worker.VersionedExecutorOptions{
+		Cache:              cache,
+		MaxPooledExecutors: cfg.pluginMaxPooled,
+		IdleTTL:            cfg.pluginIdleTTL,
+		Launcher:           launchVersionedProcessExecutor,
+	})
+	helperResolver := worker.NewVersionedHostHelperResolver(worker.VersionedHostHelperOptions{
+		Cache:          cache,
+		AllowedSources: allowedHelpers,
+		LegacyGitScope: cfg.hostHelperLegacyGitScope,
+	})
+	return executorResolver, helperResolver, nil
+}
+
+func launchVersionedProcessExecutor(ctx context.Context, binary string) (executor.TaskExecutor, error) {
+	proc, err := processexecutor.New(processexecutor.Config{Plugins: []processexecutor.PluginConfig{{
+		Name:    filepath.Base(binary),
+		Command: binary,
+	}}})
+	if err != nil {
+		return nil, err
+	}
+	if err := proc.Start(ctx); err != nil {
+		_ = proc.Close(context.Background())
+		return nil, err
+	}
+	return proc, nil
+}
+
+func parseWorkerHostHelperSources(values []string) (map[string][]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[string][]string, len(values))
+	for _, raw := range values {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, fmt.Errorf("--allow-host-helper-source contains an empty entry")
+		}
+		name, source, ok := strings.Cut(entry, "=")
+		name = strings.TrimSpace(name)
+		source = strings.TrimSpace(source)
+		if !ok || name == "" || source == "" {
+			return nil, fmt.Errorf("--allow-host-helper-source entry %q must be <helper>=<source>", entry)
+		}
+		if !hostHelperPluginNamePattern.MatchString(name) {
+			return nil, fmt.Errorf("--allow-host-helper-source contains invalid host helper name %q", name)
+		}
+		canonical, err := model.NormalizePluginSource(source)
+		if err != nil {
+			return nil, fmt.Errorf("--allow-host-helper-source entry %q: %w", entry, err)
+		}
+		allowed[name] = append(allowed[name], canonical)
+	}
+	return allowed, nil
 }
 
 func newWorkerSchemaSyncer(cfg workerConfig) (worker.SchemaSyncer, error) {

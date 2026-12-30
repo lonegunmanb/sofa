@@ -99,6 +99,7 @@ internal/project/project.go Open # project open helper retained for embedding an
 internal/project/state.go ReadOutputs # project outputs helper retained for embedding and project tests
 internal/project/state.go SaveOutputs # project outputs helper retained for embedding and project tests
 internal/project/state.go jsonObject # project outputs helper retained for embedding and project tests
+internal/project/executor_lock.go SetExecutorReleaseTransport # default executor release resolver transport seam retained for local fixture tests
 internal/provider/config.go HeadersSensitive # cty sensitivity probe retained for provider tests and planning consumers
 internal/server/bridge.go CallerSourceFromIdentity # substrate bridge re-export (slice 191) for downstream products
 internal/server/bridge.go DecodeNodeIDParam # substrate bridge re-export (slice 191) for downstream products

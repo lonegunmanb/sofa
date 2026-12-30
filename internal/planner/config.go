@@ -56,6 +56,7 @@ type SofaConfig struct {
 	deferredValidations map[string][]specpkg.Condition
 	parentConfig        *SofaConfig
 	isChildModule       bool
+	requiredExecutors   map[string]ExecutorRequirement
 	hostOS              string
 	kataHostDirReader   sandboxspec.HostDirectoryReader
 }
@@ -137,6 +138,17 @@ func NewSofaConfig(args ConfigArgs) *SofaConfig {
 // Init validates sofa-specific declaration prerequisites and delegates graph
 // construction and pre-plan work to golden.
 func (c *SofaConfig) Init(blocks []*golden.HclBlock) error {
+	requirements, err := parseRequiredExecutors(blocks)
+	if err != nil {
+		return err
+	}
+	c.requiredExecutors = requirements
+	if !c.isChildModule {
+		if err := validateRequiredExecutorsLock(requirements, c.directory); err != nil {
+			return err
+		}
+	}
+	blocks = excludeSofaBlocks(blocks)
 	preparedBlocks, usedInherited, err := applyModuleDefaults(
 		blocks,
 		c.addressPrefix,

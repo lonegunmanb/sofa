@@ -184,12 +184,15 @@ type Options struct {
 	HostHelpers        map[string]HostHelperRegistration
 	// HostHelperResolver optionally replaces the static HostHelpers lookup.
 	HostHelperResolver HostHelperResolver
-	LLMProxy           *LLMProxyOptions
-	EventSink          executor.EventSink
-	TaskEventSink      TaskEventSink
-	ShutdownPublisher  WorkerShutdownPublisher
-	Clock              func() time.Time
-	OnProcessIDChanged func(oldID, newID string)
+	// VersionedHostHelpers optionally resolves pinned helper references under an
+	// independent (helper, source) policy while unpinned names use HostHelpers.
+	VersionedHostHelpers HostHelperResolver
+	LLMProxy             *LLMProxyOptions
+	EventSink            executor.EventSink
+	TaskEventSink        TaskEventSink
+	ShutdownPublisher    WorkerShutdownPublisher
+	Clock                func() time.Time
+	OnProcessIDChanged   func(oldID, newID string)
 	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
 	// the health loop (for example on CPU-only nodes).
 	DeviceProbe func(ctx context.Context) ([]sched.NodeDeviceGroup, error)
@@ -211,6 +214,11 @@ type Options struct {
 	// those handles. When set it replaces the legacy global cleanup sweeps so cleanup
 	// from an older E-Stop can never remove containers created after Resume.
 	EmergencyWorkloadCleanupPlan func() func(ctx context.Context) int
+
+	// VersionedExecutors optionally resolves pinned executor references.
+	VersionedExecutors *VersionedExecutorResolver
+	// AllowedExecutorSources advertises the operator trust policy to the registry.
+	AllowedExecutorSources []string
 }
 
 // EmergencyStopReq requests an immediate harness-first hard kill of all local workloads.
@@ -353,6 +361,8 @@ type activeTask struct {
 	allocatedDevices   []model.AllocatedDevice
 	sandboxes          *taskSandboxManager
 	exec               executor.TaskExecutor
+	execRelease        func()
+	execReleaseOnce    sync.Once
 
 	interactWG  sync.WaitGroup
 	interactMu  sync.Mutex
@@ -399,6 +409,13 @@ func (a *activeTask) drainDecisions() []executor.Decision {
 	out := append([]executor.Decision(nil), a.decisions...)
 	a.decisions = nil
 	return out
+}
+
+func (a *activeTask) releaseExec() {
+	if a == nil || a.execRelease == nil {
+		return
+	}
+	a.execReleaseOnce.Do(a.execRelease)
 }
 
 func (a *activeTask) clearSecrets() {
