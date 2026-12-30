@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2532,7 +2533,11 @@ func assertReleaseChecklistOrder(source, text string) error {
 }
 
 func fileProxyURL(dir string) string {
-	return "file://" + filepath.ToSlash(dir)
+	slashPath := strings.ReplaceAll(dir, `\`, "/")
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath}).String()
 }
 
 func selfTestFileProxyURLAdversarial() error {
@@ -2541,7 +2546,6 @@ func selfTestFileProxyURLAdversarial() error {
 	// Probe 3: Exact URL literals provide an independent oracle.
 	// Probe 4: The Windows rows exercise equivalent inputs with either path separator.
 	// Probe 5: The source check and pinned release fixture cover helper wiring and GOPROXY.
-	const pendingIssue196Impl = true
 	cases := []struct {
 		name, dir, want string
 	}{
@@ -2556,13 +2560,6 @@ func selfTestFileProxyURLAdversarial() error {
 		if got := fileProxyURL(tc.dir); got != tc.want {
 			mismatches = append(mismatches, fmt.Errorf("%s: fileProxyURL(%q) = %q, want %q", tc.name, tc.dir, got, tc.want))
 		}
-	}
-	// PENDING_IMPL: i196_impl must remove this guard when fileProxyURL handles Windows paths and URL escaping.
-	if pendingIssue196Impl {
-		if len(mismatches) == 0 {
-			return errors.New("Issue #196 no longer reproduces; remove pendingIssue196Impl")
-		}
-		return nil
 	}
 	return errors.Join(mismatches...)
 }
