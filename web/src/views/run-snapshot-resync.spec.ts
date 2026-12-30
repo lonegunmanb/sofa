@@ -189,7 +189,7 @@ describe.each([
     expectStatus('PAUSING')
   })
 
-  it.skip('refreshes stale statuses when a dropped socket reopens without any frames', async () => {
+  it('refreshes stale statuses when a dropped socket reopens without any frames', async () => {
     const { socket, expectStatus } = await mountView()
     socket.drop()
     serverStatus = 'PAUSED'
@@ -206,7 +206,7 @@ describe.each([
     expectStatus('PAUSED')
   })
 
-  it.skip('refreshes stale statuses when the tab becomes visible without a reconnect', async () => {
+  it('refreshes stale statuses when the tab becomes visible without a reconnect', async () => {
     const { expectStatus } = await mountView()
     setVisibility('hidden')
     serverStatus = 'PAUSED'
@@ -223,7 +223,7 @@ describe.each([
     expectStatus('PAUSED')
   })
 
-  it.skip('reconciles a reconnect during a stale visibility request without rolling back', async () => {
+  it('reconciles a reconnect during a stale visibility request without rolling back', async () => {
     const { socket, expectStatus } = await mountView()
     socket.drop()
     const releaseStaleSnapshot = holdNextSnapshot()
@@ -252,7 +252,7 @@ describe.each([
   })
 
   if (detail) {
-    it.skip('deduplicates rapid visibility changes while a snapshot is in flight', async () => {
+    it('deduplicates rapid visibility changes while a snapshot is in flight', async () => {
       const { expectStatus } = await mountView()
       const finishRefresh = holdNextSnapshot()
       serverStatus = 'PAUSED'
@@ -322,7 +322,7 @@ describe.each([
     }
   )
 
-  it.skip('removes the visibility listener and ignores a late reconnect after unmount', async () => {
+  it('removes the visibility listener and ignores a late reconnect after unmount', async () => {
     const add = vi.spyOn(document, 'addEventListener')
     const remove = vi.spyOn(document, 'removeEventListener')
     // Stub the canvas to isolate visibility listeners owned by the view.

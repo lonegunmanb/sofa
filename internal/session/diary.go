@@ -30,6 +30,7 @@ const DecisionCategorySchemaAPI = nibsession.DecisionCategorySchemaAPI
 const DecisionCategorySecurity = nibsession.DecisionCategorySecurity
 const DecisionQuestionIDPattern = nibsession.DecisionQuestionIDPattern
 const DecisionTagPattern = nibsession.DecisionTagPattern
+
 // Interjection target roles select which session of a node consumes an operator message.
 const (
 	InterjectionTargetWorker = "worker"
@@ -65,6 +66,7 @@ type NoopControlHooks = nibsession.NoopControlHooks
 type TimelineCheckpoint = nibsession.TimelineCheckpoint
 
 var DecisionModelCategories = nibsession.DecisionModelCategories
+
 // ErrInvalidInterjectionTarget reports an unsupported interjection target role.
 var ErrInvalidInterjectionTarget = errors.New("invalid interjection target role")
 var FormatDiarySummary = nibsession.FormatDiarySummary
