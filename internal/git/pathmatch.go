@@ -156,3 +156,9 @@ func MatchGlob(pattern, relPath string) bool {
 
 	return dp[0][0]
 }
+
+// FindUnauthorizedPathsWithEphemeral is a test-first Issue #204 seam. The implementation worker
+// will apply the ephemeral exclusion before authorization and staging.
+func FindUnauthorizedPathsWithEphemeral(changed []ChangedPath, writableGlobs, ephemeralGlobs []string) []string {
+	return FindUnauthorizedPaths(changed, writableGlobs)
+}

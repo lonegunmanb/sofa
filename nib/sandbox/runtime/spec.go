@@ -701,6 +701,8 @@ type CommandSpec struct {
 // CommandBatchSpec configures the container environment and mounts for RunCommands.
 type CommandBatchSpec struct {
 	Sandbox          sandboxspec.SandboxConfig
+	// EphemeralWritablePaths is a test-first Issue #204 seam for require_clean_worktree.
+	EphemeralWritablePaths []string
 	Commands         []CommandSpec
 	HostWorkspaceDir string
 	// ContainerName, when non-empty, makes RunCommands execute every command inside the
