@@ -76,6 +76,7 @@ This repository implements **sofa (SOftware FActory)** (`github.com/lonegunmanb/
   - All HCL block and attribute names in workflow configs MUST use `lower_snake_case` (`*.sofa.hcl`).
 - **Frontend**: Vue 3 + TypeScript + Vite (under `web/` once the dashboard feature spec is initiated), tested with Vitest + Vue Test Utils under the same Red-Green-Refactor discipline.
   - Untrusted Agent-generated HTML previews MUST be strictly sandboxed (e.g., isolated origin / sandboxed `iframe` without `allow-same-origin` or credential access) so they can never impersonate the dashboard or submit human decisions.
+  - For repeated WebUI development tasks in containers, mount a shared host npm cache directory and set `NPM_CONFIG_CACHE` to its mounted path so npm dependency downloads are reused across container runs.
 - **Runtime Safety Invariants**:
   - Never rely on LLM prompts to enforce filesystem permissions, branch protection, or QC pass/fail gates.
   - Always register `work_branch` ownership before creating branches from a pinned commit SHA.
