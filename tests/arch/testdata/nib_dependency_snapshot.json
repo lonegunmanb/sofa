@@ -609,7 +609,6 @@
         "github.com/lonegunmanb/sofa/internal/git/substrate",
         "github.com/lonegunmanb/sofa/internal/harness/spec",
         "github.com/lonegunmanb/sofa/internal/hcloverride",
-        "github.com/lonegunmanb/sofa/internal/merge/spec",
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",

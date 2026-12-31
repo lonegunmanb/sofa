@@ -179,6 +179,7 @@ type BindMount struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	Overlay  bool
 }
 
 // FlagValue formats the mount for `-v` / `--volume`.

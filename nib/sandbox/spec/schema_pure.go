@@ -74,6 +74,7 @@ type MountSpec struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	Overlay  bool `json:",omitempty"`
 }
 
 // ConstraintSpec is one hard scheduling predicate over a node or device attribute.
