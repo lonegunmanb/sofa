@@ -87,6 +87,22 @@ func decodeWorkerHCL(t *testing.T, source string, variables map[string]cty.Value
 	return w, err
 }
 
+func decodeQCWorker(t *testing.T, qcBody string, variables map[string]cty.Value) (*WorkerBlock, error) {
+	t.Helper()
+	source := `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+
+  qc {
+` + qcBody + `
+  }
+}`
+	return decodeWorkerHCL(t, source, variables)
+}
+
 func testSourceVariables() cty.Value {
 	return cty.ObjectVal(map[string]cty.Value{
 		"repo": cty.ObjectVal(map[string]cty.Value{

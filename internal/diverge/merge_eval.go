@@ -724,9 +724,6 @@ func decodeNodeHCL(req ApplyHCLOverrideRequest, kind, shortName, source string, 
 			return nil, nil, nil, decodeDiagnostic(req.NodeAddr, err)
 		}
 		cfg := block.WorkerConfig()
-		if diags := validateOverrideQCArbitrator(&cfg, ctx, req.NodeAddr); len(diags) > 0 {
-			return nil, nil, nil, diags
-		}
 		if diags := validateOverrideReviseTriage(&cfg, req.NodeAddr); len(diags) > 0 {
 			return nil, nil, nil, diags
 		}
@@ -738,9 +735,6 @@ func decodeNodeHCL(req ApplyHCLOverrideRequest, kind, shortName, source string, 
 		}
 		dynamic := block.DynamicWorkerConfig()
 		for i := range dynamic.Items {
-			if diags := validateOverrideQCArbitrator(&dynamic.Items[i].Config, ctx, req.NodeAddr); len(diags) > 0 {
-				return nil, nil, nil, diags
-			}
 			if diags := validateOverrideReviseTriage(&dynamic.Items[i].Config, req.NodeAddr); len(diags) > 0 {
 				return nil, nil, nil, diags
 			}
@@ -756,34 +750,6 @@ func decodeNodeHCL(req ApplyHCLOverrideRequest, kind, shortName, source string, 
 	default:
 		return nil, nil, nil, []Diagnostic{{NodeAddr: req.NodeAddr, Summary: "unsupported node kind for HCL override"}}
 	}
-}
-
-// validateOverrideQCArbitrator re-applies the frozen `qc.arbitrator` validation matrix to a
-// diverge override. The override is decoded with a bare config (no module registry), so the
-// arbitrator snapshot is resolved from the evaluation context instead.
-func validateOverrideQCArbitrator(cfg *workerspec.Config, ctx *hcl.EvalContext, nodeAddr string) []Diagnostic {
-	if cfg == nil || cfg.QC == nil || strings.TrimSpace(cfg.QC.ArbitratorAddr) == "" {
-		return nil
-	}
-	if cfg.QC.ArbitratorConfig == nil || cfg.QC.ArbitratorConfig.DuoReview == nil {
-		snapshot, ok := workerspec.LookupArbitratorConfig(ctx, cfg.QC.ArbitratorAddr)
-		if !ok {
-			return []Diagnostic{{
-				NodeAddr: nodeAddr,
-				Summary:  "failed to resolve qc arbitrator",
-				Detail:   fmt.Sprintf("qc arbitrator %q is not declared", cfg.QC.ArbitratorAddr),
-			}}
-		}
-		cfg.QC.ArbitratorConfig = snapshot
-	}
-	if err := workerspec.ValidateWorkerQCArbitrator(*cfg, nil); err != nil {
-		return []Diagnostic{{
-			NodeAddr: nodeAddr,
-			Summary:  "failed to validate qc arbitrator",
-			Detail:   err.Error(),
-		}}
-	}
-	return nil
 }
 
 // validateOverrideReviseTriage re-applies the effective revise_triage validation to the
@@ -1255,7 +1221,6 @@ func qcSelfValue(qc *workerspec.QCConfig) cty.Value {
 	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"criteria":                  selfValueOrEmptyObject(qc.Criteria),
-		"arbitrator":                arbitratorRefSelfValue(qc.ArbitratorAddr),
 		"harness":                   selfValueOrNull(qc.Harness),
 		"model_provider":            selfValueOrNull(qc.ModelProvider),
 		"model":                     cty.StringVal(qc.Model),
@@ -1304,17 +1269,6 @@ func reviseTriageSelfValue(rt *workerspec.QCReviseTriageSpec) cty.Value {
 		"max_output_tokens":               cty.NumberIntVal(int64(tokens)),
 		"max_consecutive_pedantic_rounds": cty.NumberIntVal(int64(rt.EffectiveMaxConsecutivePedanticRounds())),
 		"guidance":                        guidance,
-	})
-}
-
-// arbitratorRefSelfValue mirrors the frozen plan export shape of `qc.arbitrator`.
-func arbitratorRefSelfValue(address string) cty.Value {
-	if strings.TrimSpace(address) == "" {
-		return cty.NullVal(cty.EmptyObject)
-	}
-	return cty.ObjectVal(map[string]cty.Value{
-		"address": cty.StringVal(address),
-		"kind":    cty.StringVal("arbitrator"),
 	})
 }
 

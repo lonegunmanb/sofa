@@ -444,6 +444,8 @@ func TestStage17NibPurityRejectsAnyDomainWordRegression(t *testing.T) {
 		{"gatekeeper result", "EventGatekeeperResult"},
 		{"gatekeeper failure", "EventGatekeeperFailure"},
 		{"quality-control role", "qc"},
+		{"arbitrator identifier", "Arbitrator"},
+		{"duo_review literal", "duo_review"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := stage17ScanGo("nib/fixture.go", []byte("package fixture\nconst residue = `"+tc.value+"`\n"))
@@ -454,6 +456,28 @@ func TestStage17NibPurityRejectsAnyDomainWordRegression(t *testing.T) {
 				t.Fatalf("findings = %+v, want one domain finding for %q", got, tc.value)
 			}
 		})
+	}
+}
+
+// TestStage17NibPurityRetiredDomainBansSurviveCompatComments locks in the
+// frozen 298b negative detectors after the live duo_review feature was removed.
+func TestStage17NibPurityRetiredDomainBansSurviveCompatComments(t *testing.T) {
+	arbitratorIdent := "Arbi" + "trator"
+	duoReviewLiteral := "duo_" + "review"
+	src := fmt.Sprintf(
+		"package fixture\n// compat: historical domain residue\nvar %s int\nconst label = %q // compat: historical literal\n",
+		arbitratorIdent, duoReviewLiteral,
+	)
+	got, err := stage17ScanGo("nib/fixture.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []stage17Finding{
+		{path: "nib/fixture.go", line: 3, value: arbitratorIdent},
+		{path: "nib/fixture.go", line: 4, value: duoReviewLiteral},
+	}
+	if !slices.Equal(want, got) {
+		t.Fatalf("findings = %+v, want %+v", got, want)
 	}
 }
 

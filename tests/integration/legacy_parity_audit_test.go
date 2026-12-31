@@ -43,8 +43,9 @@ type parityTestRef struct {
 }
 
 type parityRow struct {
-	Name  string
-	Tests []parityTestRef
+	Name       string
+	Tests      []parityTestRef
+	Superseded []parityTestRef
 }
 
 var parityRows = []parityRow{
@@ -90,6 +91,9 @@ var parityRows = []parityRow{
 	},
 	{
 		Name: "Sidecar Ask native-session fork registration and quota/stall watchdog",
+		Superseded: []parityTestRef{
+			{Name: "TestLiveSessionRegistryRejectsArbitrationExperts", File: "internal/worker/runner/sidecar_executor_test.go"},
+		},
 		Tests: []parityTestRef{
 			{Name: "TestSlice285eProductionFactoriesInjectSidecarOpener", File: "internal/cli/sidecar_events_qc_test.go"},
 			{Name: "TestSlice285eInteractTaskStreamsNDJSON", File: "internal/cli/sidecar_events_qc_test.go"},
@@ -97,7 +101,6 @@ var parityRows = []parityRow{
 			{Name: "TestLiveSessionRegistrationFromWorkAndQCMountLayouts", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestLiveSessionRegistryRegisterResolveSnapshot", File: "internal/worker/runner/sidecar_executor_test.go"},
-			{Name: "TestLiveSessionRegistryRejectsArbitrationExperts", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestSidecarExecutorRejectsUnsupportedForkBeforeLaunch", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestSidecarExecutorFailsWhenForkCapabilityDisappears", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestWatchdog_StallRecoveryRequiresLifecycleBudget", File: "nib/session/watchdog_cancel_test.go"},
@@ -120,14 +123,16 @@ var parityRows = []parityRow{
 	},
 	{
 		Name: "Cross-node independent QC rejection, arbitration, and Merge rework",
+		Superseded: []parityTestRef{
+			{Name: "TestWorkerRunnerDuoReviewRunsMultipleArbitrationsThenPasses", File: "internal/worker/runner/arbitration_test.go"},
+			{Name: "TestRunArbitratorPhaseRetriesThenAccepts", File: "internal/session/arbitration_test.go"},
+		},
 		Tests: []parityTestRef{
 			{Name: "TestNibTerminalAckReworkGenerationIncrement", File: "internal/actor/run/nib_terminal_ack_test.go"},
 			{Name: "TestNibTerminalAckPRClosedReworkAdvancesGeneration", File: "internal/actor/run/nib_terminal_ack_test.go"},
 			{Name: "TestNibTerminalAckIgnoresSupersededGeneration", File: "internal/actor/run/nib_terminal_ack_test.go"},
 			{Name: "TestRunActor_NibOnlyPRClosedContinueReworkDispatchesFreshGeneration", File: "internal/actor/run/nib_trap_qc_regression_test.go"},
 			{Name: "TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration", File: "internal/actor/run/nib_trap_qc_regression_test.go"},
-			{Name: "TestWorkerRunnerDuoReviewRunsMultipleArbitrationsThenPasses", File: "internal/worker/runner/arbitration_test.go"},
-			{Name: "TestRunArbitratorPhaseRetriesThenAccepts", File: "internal/session/arbitration_test.go"},
 			{Name: "TestSofaMergeTaskExecutorConflictAndGatekeeperFailures", File: "internal/worker/runner/sofa_executors_test.go"},
 			{Name: "TestGeneratedMergeActor_AdoptsAuthoritativeTargetTip", File: "internal/actor/gen/merge/qc_rework_test.go"},
 			{Name: "TestLegacyParityAudit", File: "tests/integration/legacy_parity_audit_test.go"},
@@ -249,7 +254,7 @@ func parityRepoRoot(t *testing.T) string {
 
 func assertParityRowMapped(t *testing.T, root string, row parityRow) {
 	t.Helper()
-	require.NoError(t, validateParityRowEvidence(root, row.Name, row.Tests))
+	require.NoError(t, validateParityRowEvidenceWithSuperseded(root, row.Name, row.Tests, row.Superseded))
 }
 
 func TestLegacyParityEvidenceValidation(t *testing.T) {
@@ -328,6 +333,100 @@ func TestLegacyParityEvidenceValidation(t *testing.T) {
 	}
 }
 
+func TestLegacyParitySupersededEvidenceValidation(t *testing.T) {
+	const rowName = "Superseded parity fixture"
+	validPair := parityTestRef{Name: "TestSupersededProof", File: "checks/a_test.go"}
+	retiredPair := parityTestRef{Name: "TestLiveSessionRegistryRejectsArbitrationExperts", File: "internal/worker/runner/sidecar_executor_test.go"}
+	validSource := "package checks\n\nimport \"testing\"\n\nfunc TestSupersededProof(t *testing.T) {}\n"
+	retiredNamedSource := "package checks\n\nimport \"testing\"\n\nfunc TestLiveSessionRegistryRejectsArbitrationExperts(t *testing.T) {}\n"
+
+	row := func(cell string) string {
+		return "| 1 | " + rowName + " | owner | " + cell + " | stale rejected | Complete |"
+	}
+	pair := func(ref parityTestRef) string {
+		return ref.Name + " (" + ref.File + ")"
+	}
+	validCell := pair(validPair)
+	retiredCell := pair(retiredPair)
+	expected := []parityTestRef{validPair}
+	superseded := []parityTestRef{retiredPair}
+
+	cases := []struct {
+		name       string
+		cell       string
+		superseded []parityTestRef
+		files      map[string]string
+		wantError  bool
+	}{
+		{
+			name:       "valid_plus_recognized_retired",
+			cell:       validCell + "; " + retiredCell,
+			superseded: superseded,
+			files:      map[string]string{"checks/a_test.go": validSource},
+		},
+		{
+			name:       "append_missing_test",
+			cell:       validCell + "; " + retiredCell + "; TestMissing (checks/missing_test.go)",
+			superseded: superseded,
+			files:      map[string]string{"checks/a_test.go": validSource},
+			wantError:  true,
+		},
+		{
+			name:       "substitute_retired_file",
+			cell:       validCell + "; " + retiredPair.Name + " (checks/other_test.go)",
+			superseded: superseded,
+			files: map[string]string{
+				"checks/a_test.go":     validSource,
+				"checks/other_test.go": retiredNamedSource,
+			},
+			wantError: true,
+		},
+		{
+			name:       "substitute_valid_file",
+			cell:       "TestSupersededProof (checks/b_test.go); " + retiredCell,
+			superseded: superseded,
+			files: map[string]string{
+				"checks/a_test.go": validSource,
+				"checks/b_test.go": validSource,
+			},
+			wantError: true,
+		},
+		{
+			name:       "duplicate_valid_pair",
+			cell:       validCell + "; " + validCell + "; " + retiredCell,
+			superseded: superseded,
+			files:      map[string]string{"checks/a_test.go": validSource},
+			wantError:  true,
+		},
+		{
+			name:       "duplicate_retired_pair",
+			cell:       validCell + "; " + retiredCell + "; " + retiredCell,
+			superseded: superseded,
+			files:      map[string]string{"checks/a_test.go": validSource},
+			wantError:  true,
+		},
+		{
+			name:       "retired_pair_without_exemption",
+			cell:       validCell + "; " + retiredCell,
+			superseded: nil,
+			files:      map[string]string{"checks/a_test.go": validSource},
+			wantError:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeParityFixture(t, root, parityChecklistFixture(row(tc.cell)), tc.files)
+			err := validateParityRowEvidenceWithSuperseded(root, rowName, expected, tc.superseded)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func parityChecklistFixture(rows ...string) string {
 	return "# Parity fixture\n\n" +
 		"| # | Section 2.4 legacy responsibility | New architecture owner | Runnable new-path tests (file paths) | Negative / rerun / compatibility evidence | Status |\n" +
@@ -348,6 +447,10 @@ func writeParityFixture(t *testing.T, root, checklist string, files map[string]s
 }
 
 func validateParityRowEvidence(root, rowName string, expected []parityTestRef) error {
+	return validateParityRowEvidenceWithSuperseded(root, rowName, expected, nil)
+}
+
+func validateParityRowEvidenceWithSuperseded(root, rowName string, expected, superseded []parityTestRef) error {
 	if strings.TrimSpace(rowName) == "" {
 		return errors.New("parity row name is required")
 	}
@@ -368,6 +471,7 @@ func validateParityRowEvidence(root, rowName string, expected []parityTestRef) e
 	if err != nil {
 		return fmt.Errorf("row %q evidence: %w", rowName, err)
 	}
+	actual = filterSupersededPairs(actual, superseded)
 	if err := compareParityPairs(expected, actual); err != nil {
 		return fmt.Errorf("row %q: %w", rowName, err)
 	}
@@ -574,10 +678,31 @@ func compareParityPairs(expected, actual []parityTestRef) error {
 	return nil
 }
 
+func filterSupersededPairs(actual, superseded []parityTestRef) []parityTestRef {
+	if len(superseded) == 0 {
+		return actual
+	}
+	remaining := parityPairCounts(superseded)
+	filtered := make([]parityTestRef, 0, len(actual))
+	for _, pair := range actual {
+		key := parityPairKey(pair)
+		if remaining[key] > 0 {
+			remaining[key]--
+			continue
+		}
+		filtered = append(filtered, pair)
+	}
+	return filtered
+}
+
+func parityPairKey(pair parityTestRef) string {
+	return pair.Name + "\x00" + pair.File
+}
+
 func parityPairCounts(pairs []parityTestRef) map[string]int {
 	counts := make(map[string]int, len(pairs))
 	for _, pair := range pairs {
-		counts[pair.Name+"\x00"+pair.File]++
+		counts[parityPairKey(pair)]++
 	}
 	return counts
 }

@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
@@ -39,13 +38,6 @@ import (
 type trapPlannedBlock interface {
 	golden.Block
 	TrapConfig() trapspec.TrapConfig
-}
-
-// arbitratorPlannedBlock is the only trait the planner needs from a planned arbitrator
-// block, keeping the arbitrator spec package free of planner export concerns.
-type arbitratorPlannedBlock interface {
-	golden.Block
-	ArbitratorConfig() arbitratorspec.ArbitratorConfig
 }
 
 // ExportOptions configures conversion of a planned *SofaConfig into an immutable *plan.Plan.
@@ -170,9 +162,6 @@ func (c *SofaConfig) collectExportNodes(
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		case trapPlannedBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-		case arbitratorPlannedBlock:
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		}
@@ -301,8 +290,6 @@ func (c *SofaConfig) exportNode(
 		return newPlanNode(addr, canonical, "action", deps, encodeActionConfig(b.ActionConfig(), blockEachValue(b)), origin), nil
 	case trapPlannedBlock:
 		return newPlanNode(addr, canonical, "trap", deps, encodeTrapConfig(b.TrapConfig(), blockEachValue(b)), origin), nil
-	case arbitratorPlannedBlock:
-		return newPlanNode(addr, canonical, "arbitrator", deps, encodeArbitratorConfig(b.ArbitratorConfig(), blockEachValue(b)), origin), nil
 	default:
 		return plan.NodeSpec{}, fmt.Errorf("unsupported block type %T", block)
 	}
@@ -934,8 +921,6 @@ func encodeWorkerQC(qc *workerspec.QCConfig) cty.Value {
 		"max_gatekeeper_reworks":        cty.NumberIntVal(int64(qc.MaxGatekeeperReworks)),
 		"max_gatekeeper_reworks_set":    cty.BoolVal(qc.MaxGatekeeperReworksSet),
 		"max_qc_negotiation_rounds_set": cty.BoolVal(qc.MaxQCNegotiationRoundsSet),
-		"arbitrator":                    encodeQCArbitratorRef(qc),
-		"arbitrator_config":             encodeQCArbitratorConfig(qc),
 		"revise_triage":                 encodeQCReviseTriage(qc.ReviseTriage),
 		"gatekeepers":                   encodeGatekeepers(qc.Gatekeepers),
 		"tool_ids":                      stringListVal(qc.ToolIDs),
@@ -1260,61 +1245,6 @@ func encodeRetryOverride(r providerspec.RetryOverride) cty.Value {
 	})
 }
 
-func encodeArbitratorConfig(cfg arbitratorspec.ArbitratorConfig, eachVal cty.Value) cty.Value {
-	if eachVal == cty.NilVal {
-		eachVal = cty.NullVal(cty.EmptyObject)
-	}
-	var duoReview arbitratorspec.DuoReviewConfig
-	if cfg.DuoReview != nil {
-		duoReview = *cfg.DuoReview
-	}
-	maxArbitrations := duoReview.MaxArbitrations
-	if maxArbitrations <= 0 {
-		maxArbitrations = arbitratorspec.DefaultMaxArbitrations
-	}
-	return cty.ObjectVal(map[string]cty.Value{
-		"address":                           cty.StringVal(cfg.Address),
-		"type":                              cty.StringVal(cfg.Type),
-		"name":                              cty.StringVal(cfg.Name),
-		"trigger_after_round":               cty.NumberIntVal(int64(duoReview.TriggerAfterRound)),
-		"max_arbitrations":                  cty.NumberIntVal(int64(maxArbitrations)),
-		"fresh_qc_after_arbitration":        cty.BoolVal(duoReview.FreshQCAfterArbitration),
-		"require_human_confirm_on_override": cty.BoolVal(duoReview.RequireHumanConfirmOnOverride),
-		"expert1":                           encodeExpertConfig(duoReview.Expert1),
-		"expert2":                           encodeExpertConfig(duoReview.Expert2),
-		"each":                              eachVal,
-	})
-}
-
-func encodeExpertConfig(cfg arbitratorspec.ExpertConfig) cty.Value {
-	harnessVal := cfg.Harness
-	if harnessVal == cty.NilVal {
-		harnessVal = cty.NullVal(cty.EmptyObject)
-	}
-	providerVal := cfg.ModelProvider
-	if providerVal == cty.NilVal {
-		providerVal = cty.NullVal(cty.EmptyObject)
-	}
-	return cty.ObjectVal(map[string]cty.Value{
-		"harness":            harnessVal,
-		"harness_name":       cty.StringVal(cfg.HarnessName),
-		"model_provider":     providerVal,
-		"model_provider_set": cty.BoolVal(cfg.ModelProviderSet),
-		"model":              cty.StringVal(cfg.Model),
-		"profile":            cty.StringVal(cfg.Profile),
-		"reasoning_effort":   cty.StringVal(cfg.ReasoningEffort),
-		"permission":         cty.StringVal(cfg.Permission),
-		"tool_ids":           stringListVal(cfg.ToolIDs),
-		"tool_call_quota":    intMapVal(cfg.ToolCallQuota),
-		"allowed_tools":      optionalStringListVal(cfg.AllowedTools),
-		"disallowed_tools":   optionalStringListVal(cfg.DisallowedTools),
-		"skill_directories":  stringListVal(cfg.SkillDirectories),
-		"skills":             stringListVal(cfg.Skills),
-		"disabled_skills":    stringListVal(cfg.DisabledSkills),
-		"retry":              encodeRetryOverride(cfg.Retry),
-	})
-}
-
 func encodeConditions(conds []corespec.Condition) cty.Value {
 	condType := cty.Object(map[string]cty.Type{
 		"expression":    cty.String,
@@ -1431,25 +1361,4 @@ func savedExpressionSource(attribute *golden.HclAttribute) string {
 		}
 	}
 	return source
-}
-
-// encodeQCArbitratorRef exports the `arbitrator.<type>.<name>` reference object, keeping the
-// three-segment address available to diverge and to plan_refs credential extraction.
-func encodeQCArbitratorRef(qc *workerspec.QCConfig) cty.Value {
-	if qc == nil || qc.ArbitratorAddr == "" {
-		return cty.NullVal(cty.EmptyObject)
-	}
-	return cty.ObjectVal(map[string]cty.Value{
-		"address": cty.StringVal(qc.ArbitratorAddr),
-		"kind":    cty.StringVal(arbitratorspec.Kind),
-	})
-}
-
-// encodeQCArbitratorConfig exports the inline arbitrator snapshot so distributed workers and
-// applyeval never need the control-plane registry to validate the duo-review invariants.
-func encodeQCArbitratorConfig(qc *workerspec.QCConfig) cty.Value {
-	if qc == nil || qc.ArbitratorConfig == nil {
-		return cty.NullVal(cty.EmptyObject)
-	}
-	return encodeArbitratorConfig(*qc.ArbitratorConfig, cty.NullVal(cty.EmptyObject))
 }

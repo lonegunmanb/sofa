@@ -87,7 +87,6 @@ internal/actor/run/types.go directRunClient.ResumeFailedNode # intentional embed
 internal/actor/run/types.go directRunClient.ResumeRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.StartRun # intentional embedded in-process RunActor client seam used by RunActor tests
 internal/actor/run/types.go directRunClient.SubmitTrapDecision # intentional embedded in-process RunActor client seam used by RunActor tests
-internal/arbitrator/spec/registry.go Types # registry introspection helper used by planner tests and tooling
 internal/checkpoint/model.go CloneRecords # retained for embedded callers and tests (used by internal/examples/minimal_domain)
 internal/diverge/types.go ParseOverrideMode # deprecated compatibility alias for hcloverride.ParseOverrideMode
 internal/git/ledger.go RunBranchSegment # deprecated compatibility alias for gitx.RunBranchSegment

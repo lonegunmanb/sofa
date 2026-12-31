@@ -160,9 +160,6 @@ func (d *SerializedWorkerBlock) ExecuteDuringPlan() error {
 		if err := item.block.validateModuleToolsAndMCP(registry); err != nil {
 			return err
 		}
-		if err := item.block.validatePlannedQCArbitrator(registry); err != nil {
-			return err
-		}
 		if err := item.block.validatePlannedReviseTriage(); err != nil {
 			return err
 		}

@@ -89,8 +89,7 @@ func applyQCContextWindow(effective *EffectiveSessionSettings, worker Config, qc
 }
 
 // ReviseTriageSettings is the resolved session configuration of the stateless QC
-// revise-triage judge. Settings inherit revise_triage -> qc -> worker; they never inherit
-// from qc.arbitrator.
+// revise-triage judge. Settings inherit revise_triage -> qc -> worker.
 type ReviseTriageSettings struct {
 	Enabled                      bool
 	ModelProvider                string

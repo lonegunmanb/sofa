@@ -126,7 +126,7 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 支持的 Agent Harness 插件（均通过 `hashicorp/go-plugin` gRPC 边界与引擎隔离）：`copilot`、`codex`、`claude`、`agy`。
 
-同一 `worker` 可配置 Work Session、独立只读 QC Session，以及可选的 `arbitrator "duo_review"` 双专家仲裁协议（在多轮 QC 僵持时并发引入两名独立只读专家裁决或升级人工决策）。同一 epoch 内的 Work 与 QC 共享沙箱容器（通过 `exec` 与只读工作区边界隔离），QC 审查期间冻结待审候选，避免审查过程中代码继续变化。
+同一 `worker` 可配置 Work Session 与独立只读 QC Session。同一 epoch 内的 Work 与 QC 共享沙箱容器（通过 `exec` 与只读工作区边界隔离），QC 审查期间冻结待审候选，避免审查过程中代码继续变化。
 
 节点只有通过配置的质检与确定性门禁（`gatekeeper`）才能发布成功结果。报告中写“通过”不能替代真实命令退出码、测试记录和代码版本校验。
 

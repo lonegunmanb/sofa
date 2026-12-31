@@ -15,7 +15,7 @@
 #     4. Mandatory `## Production Wiring` and `## Rerun & Compat Tests` slots in `summary.md`
 # - Fast test loop: targeted `-run TestXxx` during edits, changed-pkg `go test` + `golangci-lint`
 #   before `sofa_complete_work` (leave full `scripts/check-go-quality.go` to the QC Gatekeeper).
-# - Restrained QC (`max_qc_rounds = 10`, `duo_review` `max_arbitrations = 5`) forbidden from
+# - Restrained QC (`max_qc_rounds = 10`) forbidden from
 #   re-running `scripts/check-go-quality.go` or full-repo `go test ./...`.
 
 source "repo" {
@@ -97,29 +97,6 @@ model_provider "qc" {
   }
 }
 
-# Pairwise distinct (harness, model):
-#   qc      = (codex,   gpt-6.3-astra)
-#   expert1 = (copilot, gpt-6.3-astra)
-#   expert2 = (copilot, gpt-6.2-sol)
-arbitrator "duo_review" "review_board" {
-  trigger_after_round = 2
-  max_arbitrations    = 5
-
-  expert1 {
-    harness          = harness.copilot
-    model_provider   = model_provider.qc
-    model            = "gpt-6.3-astra"
-    reasoning_effort = "high"
-  }
-
-  expert2 {
-    harness          = harness.copilot
-    model_provider   = model_provider.qc
-    model            = "gpt-6.2-sol"
-    reasoning_effort = "high"
-  }
-}
-
 locals {
   proxy_prefix   = "HTTP_PROXY=${var.http_proxy_url} HTTPS_PROXY=${var.http_proxy_url} http_proxy=${var.http_proxy_url} https_proxy=${var.http_proxy_url} NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost"
   go_quality_cmd = "${local.proxy_prefix} go run ./scripts/check-go-quality.go"
@@ -190,7 +167,6 @@ worker "example_slice" {
     model            = var.qc_model
     reasoning_effort = var.qc_reasoning_effort
     max_qc_rounds    = 10
-    arbitrator       = arbitrator.duo_review.review_board
 
     gatekeeper "go_quality" {
       command                = ["sh", "-c", local.go_quality_cmd]

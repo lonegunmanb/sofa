@@ -33,7 +33,6 @@ var (
 		"module":            {},
 		"action":            {},
 		"trap":              {},
-		"arbitrator":        {},
 	}
 )
 

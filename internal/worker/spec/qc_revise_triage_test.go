@@ -289,17 +289,6 @@ func TestQCReviseTriageEffectiveSettingsInheritanceAndValidation(t *testing.T) {
 		require.Error(t, err)
 		require.ErrorContains(t, err, "model_provider")
 	})
-
-	t.Run("does not inherit arbitrator expert provider", func(t *testing.T) {
-		vars := testArbitratorVariables(2, "claude", "claude-opus", "codex", "gpt-5-codex")
-		w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
-    arbitrator = arbitrator.duo_review.default
-    revise_triage {}`, vars)
-		require.NoError(t, err)
-		err = w.validatePlannedReviseTriage()
-		require.Error(t, err)
-		require.ErrorContains(t, err, "model_provider")
-	})
 }
 
 func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
@@ -316,7 +305,7 @@ func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
       timeout = "30s"
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 	require.NoError(t, err)
 	expr := withBlock.WorkerConfig().DeferredExpression
 	require.Contains(t, expr, "revise_triage = {")
@@ -335,7 +324,7 @@ func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
   qc {
     criteria = { correctness = "ok" }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 	require.NoError(t, err)
 	require.NotContains(t, withoutBlock.WorkerConfig().DeferredExpression, "revise_triage")
 }
@@ -355,7 +344,7 @@ func TestDeferredQCReviseTriageDynamicBlock(t *testing.T) {
       content {}
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 		require.NoError(t, err)
 		require.NotContains(t, w.WorkerConfig().DeferredExpression, "revise_triage")
 		require.NoError(t, w.validatePlannedReviseTriage())
@@ -378,7 +367,7 @@ func TestDeferredQCReviseTriageDynamicBlock(t *testing.T) {
       }
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 		require.NoError(t, err)
 		expr := w.WorkerConfig().DeferredExpression
 		require.Contains(t, expr, "revise_triage = {")
@@ -401,7 +390,7 @@ func TestDeferredQCReviseTriageDynamicBlock(t *testing.T) {
       content {}
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 		require.Error(t, err)
 		require.ErrorContains(t, err, "qc supports at most one revise_triage block")
 	})
@@ -535,7 +524,7 @@ func TestIssue136_QCReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
       max_consecutive_pedantic_rounds = -1
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 		require.Error(t, err)
 		require.ErrorContains(t, err, "max_consecutive_pedantic_rounds")
 		require.ErrorContains(t, err, "non-negative")
@@ -554,7 +543,7 @@ func TestIssue136_QCReviseTriageMaxConsecutivePedanticRounds(t *testing.T) {
       max_consecutive_pedantic_rounds = module.front.out
     }
   }
-}`, deferredArbitratorVariables())
+}`, deferredModuleVariables())
 		require.NoError(t, err)
 		require.Contains(t, w.WorkerConfig().DeferredExpression, "max_consecutive_pedantic_rounds")
 		require.NoError(t, w.validatePlannedReviseTriage())

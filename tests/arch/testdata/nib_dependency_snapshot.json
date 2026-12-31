@@ -646,7 +646,6 @@
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",
-        "github.com/lonegunmanb/sofa/internal/session",
         "github.com/lonegunmanb/sofa/internal/worker/spec",
         "github.com/zclconf/go-cty/cty"
       ]
@@ -656,7 +655,6 @@
         "github.com/hashicorp/hcl/v2",
         "github.com/hashicorp/hcl/v2/hclsyntax",
         "github.com/lonegunmanb/golden",
-        "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/config",
         "github.com/lonegunmanb/sofa/internal/merge/spec",
         "github.com/lonegunmanb/sofa/internal/plan",
@@ -668,16 +666,6 @@
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
         "github.com/zclconf/go-cty/cty/function"
-      ]
-    },
-    "github.com/lonegunmanb/sofa/internal/arbitrator/spec": {
-      "imports": [
-        "github.com/hashicorp/hcl/v2",
-        "github.com/lonegunmanb/golden",
-        "github.com/lonegunmanb/sofa/internal/provider",
-        "github.com/lonegunmanb/sofa/internal/spec",
-        "github.com/zclconf/go-cty/cty",
-        "github.com/zclconf/go-cty/cty/json"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/artifact": {
@@ -933,7 +921,6 @@
         "github.com/hashicorp/hcl/v2/hclwrite",
         "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/action/spec",
-        "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/config",
         "github.com/lonegunmanb/sofa/internal/harness/spec",
         "github.com/lonegunmanb/sofa/internal/mcp/spec",
@@ -1179,7 +1166,6 @@
       "imports": [
         "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/action/runtime",
-        "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/checkpoint",
         "github.com/lonegunmanb/sofa/internal/git",
         "github.com/lonegunmanb/sofa/internal/harness",
@@ -1227,7 +1213,6 @@
         "github.com/hashicorp/hcl/v2/hclwrite",
         "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/actor/config",
-        "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/artifact",
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/spec",
