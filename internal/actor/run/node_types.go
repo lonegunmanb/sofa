@@ -496,9 +496,10 @@ type StartOrResumeReq struct {
 	ForceResume           bool                       `json:"force_resume,omitempty"`
 	// ResumeCheckpointSeq/Digest/BlobKey carry the latest persisted checkpoint of a FAILED
 	// node being resumed from a new nib task generation so the worker can import it.
-	ResumeCheckpointSeq     uint64 `json:"resume_checkpoint_seq,omitempty"`
-	ResumeCheckpointDigest  string `json:"resume_checkpoint_digest,omitempty"`
-	ResumeCheckpointBlobKey string `json:"resume_checkpoint_blob_key,omitempty"`
+	ResumeCheckpointSeq            uint64 `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest         string `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey        string `json:"resume_checkpoint_blob_key,omitempty"`
+	ResumeCheckpointGatekeeperTree string `json:"resume_checkpoint_gatekeeper_tree,omitempty"`
 	// ResetQCRounds resets the worker's QC round counter and budget on resume.
 	ResetQCRounds bool `json:"reset_qc_rounds,omitempty"`
 	// QCRoundBudget, when > 0, overrides the effective max QC rounds for the resumed attempt.

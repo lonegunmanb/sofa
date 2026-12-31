@@ -383,23 +383,25 @@ type nodeStateRecord struct {
 	Conversation                   []session.ConversationEntry `json:"conversation,omitempty"` //nolint:tmgocheck // optional persistence field omitted when empty
 	// Resume* fields carry the transient checkpoint + QC-reset context of a FAILED-node resume
 	// bound to ResumeGeneration until that generation's nib dispatch accepts it.
-	ResumeGeneration        uint64                      `json:"resume_generation,omitempty"`
-	ResumeCheckpointSeq     uint64                      `json:"resume_checkpoint_seq,omitempty"`
-	ResumeCheckpointDigest  string                      `json:"resume_checkpoint_digest,omitempty"`
-	ResumeCheckpointBlobKey string                      `json:"resume_checkpoint_blob_key,omitempty"`
-	ResumeResetQCRounds     bool                        `json:"resume_reset_qc_rounds,omitempty"`
-	ResumeQCRoundBudget     int                         `json:"resume_qc_round_budget,omitempty"`
-	ResumeGuidance          string                      `json:"resume_guidance,omitempty"`
-	ResumeGuidanceID        string                      `json:"resume_guidance_id,omitempty"`
-	ResumeGuidanceSource    session.CallerSource        `json:"resume_guidance_source,omitempty"`
-	ResumeConversation      []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	ResumeNextTimelineSeq   uint64                      `json:"resume_next_timeline_seq,omitempty"`
-	ResumeConsumedQCRound   int                         `json:"resume_consumed_qc_round,omitempty"`
+	ResumeGeneration               uint64                      `json:"resume_generation,omitempty"`
+	ResumeCheckpointSeq            uint64                      `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest         string                      `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey        string                      `json:"resume_checkpoint_blob_key,omitempty"`
+	ResumeCheckpointGatekeeperTree string                      `json:"resume_checkpoint_gatekeeper_tree,omitempty"`
+	ResumeResetQCRounds            bool                        `json:"resume_reset_qc_rounds,omitempty"`
+	ResumeQCRoundBudget            int                         `json:"resume_qc_round_budget,omitempty"`
+	ResumeGuidance                 string                      `json:"resume_guidance,omitempty"`
+	ResumeGuidanceID               string                      `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource           session.CallerSource        `json:"resume_guidance_source,omitempty"`
+	ResumeConversation             []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ResumeNextTimelineSeq          uint64                      `json:"resume_next_timeline_seq,omitempty"`
+	ResumeConsumedQCRound          int                         `json:"resume_consumed_qc_round,omitempty"`
 	// InheritedCheckpoint retains the last validated checkpoint across resumes until a newer
 	// completed checkpoint supersedes it, and is cleared only by a deliberate full rerun.
-	InheritedCheckpointSeq     uint64 `json:"inherited_checkpoint_seq,omitempty"`
-	InheritedCheckpointDigest  string `json:"inherited_checkpoint_digest,omitempty"`
-	InheritedCheckpointBlobKey string `json:"inherited_checkpoint_blob_key,omitempty"`
+	InheritedCheckpointSeq      uint64 `json:"inherited_checkpoint_seq,omitempty"`
+	InheritedCheckpointActorSeq uint64 `json:"inherited_checkpoint_actor_seq,omitempty"`
+	InheritedCheckpointDigest   string `json:"inherited_checkpoint_digest,omitempty"`
+	InheritedCheckpointBlobKey  string `json:"inherited_checkpoint_blob_key,omitempty"`
 	// LineageCheckpoints persists the nib task's checkpoint references on the run before the
 	// terminal receipt is ACKed and later expires, so force-succeed and its projections reuse
 	// the same lineage-scoped references instead of requiring a live nib task snapshot.
@@ -4788,6 +4790,7 @@ func clearTransientResumeFields(rec *nodeStateRecord) {
 	rec.ResumeCheckpointSeq = 0
 	rec.ResumeCheckpointDigest = ""
 	rec.ResumeCheckpointBlobKey = ""
+	rec.ResumeCheckpointGatekeeperTree = ""
 	rec.ResumeResetQCRounds = false
 	rec.ResumeQCRoundBudget = 0
 	rec.ResumeGuidance = ""
@@ -4801,6 +4804,7 @@ func clearTransientResumeFields(rec *nodeStateRecord) {
 func clearResumeLineageFields(rec *nodeStateRecord) {
 	clearTransientResumeFields(rec)
 	rec.InheritedCheckpointSeq = 0
+	rec.InheritedCheckpointActorSeq = 0
 	rec.InheritedCheckpointDigest = ""
 	rec.InheritedCheckpointBlobKey = ""
 	rec.LineageCheckpoints = nil
@@ -8370,6 +8374,7 @@ func applyResumeDispatchFields(req *StartOrResumeReq, rec *nodeStateRecord, gene
 	req.ResumeCheckpointSeq = rec.ResumeCheckpointSeq
 	req.ResumeCheckpointDigest = rec.ResumeCheckpointDigest
 	req.ResumeCheckpointBlobKey = rec.ResumeCheckpointBlobKey
+	req.ResumeCheckpointGatekeeperTree = rec.ResumeCheckpointGatekeeperTree
 	req.ResetQCRounds = rec.ResumeResetQCRounds
 	req.QCRoundBudget = rec.ResumeQCRoundBudget
 	req.ResumeGuidance = rec.ResumeGuidance
@@ -11614,7 +11619,7 @@ func (a *RunActor) loadResumeFailedNodePrior(ctx context.Context, addr string, r
 		status:            rec.Status,
 		errMessage:        rec.ErrorMessage,
 		workerMaxQCRounds: rec.WorkerMaxQCRounds,
-		inheritedSeq:      rec.InheritedCheckpointSeq,
+		inheritedSeq:      rec.inheritedCheckpointSourceSeq(),
 		inheritedDigest:   rec.InheritedCheckpointDigest,
 		inheritedBlobKey:  rec.InheritedCheckpointBlobKey,
 	}, nil, nil
@@ -11695,6 +11700,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	rec.ResumeCheckpointSeq = checkpoint.Seq
 	rec.ResumeCheckpointDigest = checkpoint.Digest
 	rec.ResumeCheckpointBlobKey = checkpoint.BlobKey
+	rec.ResumeCheckpointGatekeeperTree = checkpoint.gatekeeperTree
 	rec.ResumeResetQCRounds = resetQCRounds
 	rec.ResumeQCRoundBudget = qcRoundBudget
 	rec.ResumeGuidance = guidance.message
@@ -11712,6 +11718,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	rec.ResumeNextTimelineSeq = guidance.nextTimelineSeq
 	rec.ResumeConsumedQCRound = consumedRound
 	rec.InheritedCheckpointSeq = checkpoint.Seq
+	rec.InheritedCheckpointActorSeq = checkpoint.actorSeq
 	rec.InheritedCheckpointDigest = checkpoint.Digest
 	rec.InheritedCheckpointBlobKey = checkpoint.BlobKey
 	rec.LastResumeGeneration = nibNodeGeneration(rec)
@@ -11784,6 +11791,8 @@ func isResumableWorkerKind(kind string) bool {
 }
 
 type resumeCheckpointRef struct {
+	gatekeeperTree    string
+	actorSeq          uint64 // Original task watermark; Seq is the diary ordinal.
 	Seq               uint64
 	Digest            string
 	BlobKey           string
@@ -11833,12 +11842,15 @@ func (a *RunActor) validateResumeCheckpoint(ctx context.Context, prior resumeFai
 		return resumeCheckpointRef{}, noCheckpoint("no checkpoint reference recorded"), nil
 	}
 	lastCause := ""
-	for _, candidate := range candidates {
-		ref, valid, cause, readErr := validateResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
+	for i, candidate := range candidates {
+		ref, record, valid, cause, readErr := decodeResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
 		if readErr != nil {
 			return resumeCheckpointRef{}, nil, readErr
 		}
 		if valid {
+			if err := a.resolveResumeGatekeeperProof(ctx, &ref, record, candidates[i+1:]); err != nil {
+				return resumeCheckpointRef{}, nil, err
+			}
 			ref.BaseQCRoundBudget = resumeConfiguredQCRoundBudget(prior.workerMaxQCRounds, snapshot)
 			return ref, nil, nil
 		}
@@ -11874,9 +11886,27 @@ func resumeCheckpointCandidates(snapshot *task.GetTaskResp, prior resumeFailedNo
 	return out
 }
 
-func validateResumeCheckpointCandidate(ctx context.Context, store blob.Store, candidate resumeCheckpointCandidate) (resumeCheckpointRef, bool, string, error) {
-	ref, _, valid, cause, err := decodeResumeCheckpointCandidate(ctx, store, candidate)
-	return ref, valid, cause, err
+func (rec *nodeStateRecord) inheritedCheckpointSourceSeq() uint64 {
+	if rec.InheritedCheckpointActorSeq != 0 {
+		return rec.InheritedCheckpointActorSeq
+	}
+	return rec.InheritedCheckpointSeq // Older persisted state has only the diary ordinal.
+}
+
+// A scoped worker may not be able to read legacy sidecars. The actor validates
+// proof while it still has the source watermark and dispatches it with the
+// digest-bound checkpoint it belongs to.
+func (a *RunActor) resolveResumeGatekeeperProof(ctx context.Context, ref *resumeCheckpointRef, record checkpoint.CheckpointRecord, older []resumeCheckpointCandidate) error {
+	sha, _, ok := checkpoint.ValidatePromotableRecord(record)
+	if !ok || ref.gatekeeperTree != "" {
+		return nil
+	}
+	tree, err := a.findCheckpointGatekeeperProof(ctx, *ref, older, sha)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrResumeLookupTransient, err)
+	}
+	ref.gatekeeperTree = tree
+	return nil
 }
 
 func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, candidate resumeCheckpointCandidate) (resumeCheckpointRef, checkpoint.CheckpointRecord, bool, string, error) {
@@ -11886,7 +11916,7 @@ func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, cand
 		return resumeCheckpointRef{}, checkpoint.CheckpointRecord{}, false, "checkpoint blob reference is incomplete", nil
 	}
 	ref := resumeCheckpointRef{
-		Seq: candidate.Seq, Digest: digest, BlobKey: key,
+		Seq: candidate.Seq, actorSeq: candidate.Seq, Digest: digest, BlobKey: key,
 		Generation: candidate.Generation, Attempt: candidate.Attempt,
 	}
 	if store == nil {
@@ -11921,6 +11951,7 @@ func decodeResumeCheckpointCandidate(ctx context.Context, store blob.Store, cand
 		// The task watermark is the worker's per-generation nib checkpoint sequence, which resets
 		// when a new generation starts. The decoded record's ordinal is authoritative across resumes.
 		ref.Seq = record.Seq
+		ref.gatekeeperTree = runner.GatekeeperTreeFromMirror(data, record)
 		if consumed, ok := coresession.QCLedgerSnapshotCurrentRound(record.QCLedgerSnapshot); ok {
 			ref.ConsumedQCRound = consumed
 		}
@@ -17751,7 +17782,7 @@ func collectWritablePathsRefreshTargetsLocked(st persistedRunState) []writablePa
 			canon:           canon,
 			taskID:          rec.TaskID,
 			generation:      nibNodeGeneration(rec),
-			inheritedSeq:    rec.InheritedCheckpointSeq,
+			inheritedSeq:    rec.inheritedCheckpointSourceSeq(),
 			inheritedDigest: rec.InheritedCheckpointDigest,
 			inheritedKey:    rec.InheritedCheckpointBlobKey,
 		})
@@ -17790,12 +17821,15 @@ func (a *RunActor) resolveWritablePathsRefreshCheckpoints(
 			inheritedDigest:  out[i].inheritedDigest,
 			inheritedBlobKey: out[i].inheritedKey,
 		})
-		for _, candidate := range candidates {
-			ref, _, valid, _, readErr := decodeResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
+		for j, candidate := range candidates {
+			ref, record, valid, _, readErr := decodeResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
 			if readErr != nil {
 				return nil, readErr
 			}
 			if valid {
+				if err := a.resolveResumeGatekeeperProof(ctx, &ref, record, candidates[j+1:]); err != nil {
+					return nil, err
+				}
 				out[i].checkpoint = ref
 				out[i].hasCheckpoint = true
 				break
@@ -17880,8 +17914,10 @@ func applyWritablePathsRefreshTargetsLocked(st *persistedRunState, targets []wri
 			rec.ResumeCheckpointSeq = target.checkpoint.Seq
 			rec.ResumeCheckpointDigest = target.checkpoint.Digest
 			rec.ResumeCheckpointBlobKey = target.checkpoint.BlobKey
+			rec.ResumeCheckpointGatekeeperTree = target.checkpoint.gatekeeperTree
 			rec.ResumeConsumedQCRound = target.checkpoint.ConsumedQCRound
 			rec.InheritedCheckpointSeq = target.checkpoint.Seq
+			rec.InheritedCheckpointActorSeq = target.checkpoint.actorSeq
 			rec.InheritedCheckpointDigest = target.checkpoint.Digest
 			rec.InheritedCheckpointBlobKey = target.checkpoint.BlobKey
 		}

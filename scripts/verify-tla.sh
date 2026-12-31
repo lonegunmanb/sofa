@@ -21,7 +21,10 @@
 #      (or all models with --force), walking the //sofa:compose interaction graph
 #      so a MergeActor change also re-verifies the cluster it participates in,
 #      then runs the //go:build formal negative controls against the real
-#      containerised tlc2.TLC.
+#      tlc2.TLC;
+#   3. always checks the hand-written WorkerRunner model under
+#      verification/tla/workerrunner, including witnesses and negative controls.
+#      This model is outside the generated proof lock.
 #
 # Usage:
 #   bash scripts/verify-tla.sh                       # check-lock, incremental
@@ -141,6 +144,11 @@ else
   go run ./cmd/sofa-spec-gen "${spec_args[@]}" "${args[@]}"
 fi
 
+# The hand-written model has no generated lock entry, so it runs on every gate.
+echo "Running the standalone WorkerRunner TLC checks"
+worker_runner_tests='^TestFormal_Issue197WorkerRunner'
+go test -tags formal -parallel 2 ./verification/tla/... -run "${worker_runner_tests}" -count=1 -v -timeout 180m
+
 echo "Running the formal TLC test suite"
 # The publication model's own context allows up to 60 minutes because its
 # liveness graph is much larger than the other fixtures. Go's default 10-minute
@@ -153,4 +161,4 @@ fi
 # the fixed per-test TLC timeouts.
 go test -tags formal -parallel 2 ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
 go test -tags formal -parallel 2 ./nib/specgen/... -run TestFormal -count=1 -v -timeout 180m
-go test -tags formal -parallel 2 ./verification/tla/... -run TestFormal -count=1 -v -timeout 180m
+go test -tags formal -parallel 2 ./verification/tla/... -run TestFormal -skip "${worker_runner_tests}" -count=1 -v -timeout 180m

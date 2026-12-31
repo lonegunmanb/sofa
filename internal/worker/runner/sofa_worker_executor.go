@@ -361,17 +361,18 @@ type SofaWorkerTaskPayload struct {
 	Prompt               string            `json:"prompt,omitempty"`
 	QCPrompt             string            `json:"qc_prompt,omitempty"`
 
-	ResumeCheckpointSeq     uint64                      `json:"resume_checkpoint_seq,omitempty"`
-	ResumeCheckpointDigest  string                      `json:"resume_checkpoint_digest,omitempty"`
-	ResumeCheckpointBlobKey string                      `json:"resume_checkpoint_blob_key,omitempty"`
-	ResetQCRounds           bool                        `json:"reset_qc_rounds,omitempty"`
-	QCRoundBudget           int                         `json:"qc_round_budget,omitempty"`
-	ResumeGuidance          string                      `json:"resume_guidance,omitempty"`
-	ResumeGuidanceID        string                      `json:"resume_guidance_id,omitempty"`
-	ResumeGuidanceSource    session.CallerSource        `json:"resume_guidance_source,omitempty"`
-	ResumeNextTimelineSeq   uint64                      `json:"resume_next_timeline_seq,omitempty"`
-	ResumeConsumedQCRound   int                         `json:"resume_consumed_qc_round,omitempty"`
-	ResumeConversation      []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	ResumeCheckpointSeq            uint64                      `json:"resume_checkpoint_seq,omitempty"`
+	ResumeCheckpointDigest         string                      `json:"resume_checkpoint_digest,omitempty"`
+	ResumeCheckpointBlobKey        string                      `json:"resume_checkpoint_blob_key,omitempty"`
+	ResumeCheckpointGatekeeperTree string                      `json:"resume_checkpoint_gatekeeper_tree,omitempty"`
+	ResetQCRounds                  bool                        `json:"reset_qc_rounds,omitempty"`
+	QCRoundBudget                  int                         `json:"qc_round_budget,omitempty"`
+	ResumeGuidance                 string                      `json:"resume_guidance,omitempty"`
+	ResumeGuidanceID               string                      `json:"resume_guidance_id,omitempty"`
+	ResumeGuidanceSource           session.CallerSource        `json:"resume_guidance_source,omitempty"`
+	ResumeNextTimelineSeq          uint64                      `json:"resume_next_timeline_seq,omitempty"`
+	ResumeConsumedQCRound          int                         `json:"resume_consumed_qc_round,omitempty"`
+	ResumeConversation             []session.ConversationEntry `json:"resume_conversation,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
 	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"`       //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -399,49 +400,50 @@ type SofaWorkerTaskPayload struct {
 // NewSofaWorkerTaskPayload copies the serializable fields of req into an attempt payload.
 func NewSofaWorkerTaskPayload(task nibworker.AssignedTask, req NodeExecutionRequest) SofaWorkerTaskPayload {
 	return SofaWorkerTaskPayload{
-		Fence:                       fenceForTask(task),
-		RunID:                       req.RunID,
-		NodeAddr:                    req.NodeAddr,
-		Epoch:                       req.Epoch,
-		RepoURL:                     req.RepoURL,
-		BasedSource:                 req.BasedSource,
-		BaseSHA:                     req.BaseSHA,
-		Auth:                        req.Auth,
-		Worker:                      req.Worker,
-		SystemPrompt:                req.SystemPrompt,
-		Prompt:                      req.Prompt,
-		QCPrompt:                    req.QCPrompt,
-		ResumeCheckpointSeq:         req.ResumeCheckpointSeq,
-		ResumeCheckpointDigest:      req.ResumeCheckpointDigest,
-		ResumeCheckpointBlobKey:     req.ResumeCheckpointBlobKey,
-		ResetQCRounds:               req.ResetQCRounds,
-		QCRoundBudget:               req.QCRoundBudget,
-		ResumeGuidance:              req.ResumeGuidance,
-		ResumeGuidanceID:            req.ResumeGuidanceID,
-		ResumeGuidanceSource:        req.ResumeGuidanceSource,
-		GrantedWritablePaths:        append([]string(nil), req.GrantedWritablePaths...),
-		ResumeNextTimelineSeq:       req.ResumeNextTimelineSeq,
-		ResumeConsumedQCRound:       req.ResumeConsumedQCRound,
-		ResumeConversation:          append([]session.ConversationEntry(nil), req.ResumeConversation...),
-		Sandboxes:                   req.Sandboxes,
-		Harnesses:                   req.Harnesses,
-		ModelProviders:              req.ModelProviders,
-		MCPServers:                  req.MCPServers,
-		MCPResources:                req.MCPResources,
-		Tools:                       req.Tools,
-		ToolEnvs:                    req.ToolEnvs,
-		Imports:                     req.Imports,
-		BundleDir:                   req.BundleDir,
-		TempRoot:                    req.TempRoot,
-		HostOS:                      req.HostOS,
-		TargetPlatform:              req.TargetPlatform,
-		PluginResolve:               pluginResolvePayloadFrom(req.PluginResolveOpts),
-		MaxGatekeeperReworks:        req.MaxGatekeeperReworks,
-		MaxArtifactReworks:          req.MaxArtifactReworks,
-		StallTimeout:                req.StallTimeout,
-		WatchdogCheckInterval:       req.WatchdogCheckInterval,
-		AllocatedDevices:            req.AllocatedDevices,
-		PreviousBaselineCheckpoints: req.PreviousBaselineCheckpoints,
+		Fence:                          fenceForTask(task),
+		RunID:                          req.RunID,
+		NodeAddr:                       req.NodeAddr,
+		Epoch:                          req.Epoch,
+		RepoURL:                        req.RepoURL,
+		BasedSource:                    req.BasedSource,
+		BaseSHA:                        req.BaseSHA,
+		Auth:                           req.Auth,
+		Worker:                         req.Worker,
+		SystemPrompt:                   req.SystemPrompt,
+		Prompt:                         req.Prompt,
+		QCPrompt:                       req.QCPrompt,
+		ResumeCheckpointSeq:            req.ResumeCheckpointSeq,
+		ResumeCheckpointDigest:         req.ResumeCheckpointDigest,
+		ResumeCheckpointBlobKey:        req.ResumeCheckpointBlobKey,
+		ResumeCheckpointGatekeeperTree: req.ResumeCheckpointGatekeeperTree,
+		ResetQCRounds:                  req.ResetQCRounds,
+		QCRoundBudget:                  req.QCRoundBudget,
+		ResumeGuidance:                 req.ResumeGuidance,
+		ResumeGuidanceID:               req.ResumeGuidanceID,
+		ResumeGuidanceSource:           req.ResumeGuidanceSource,
+		GrantedWritablePaths:           append([]string(nil), req.GrantedWritablePaths...),
+		ResumeNextTimelineSeq:          req.ResumeNextTimelineSeq,
+		ResumeConsumedQCRound:          req.ResumeConsumedQCRound,
+		ResumeConversation:             append([]session.ConversationEntry(nil), req.ResumeConversation...),
+		Sandboxes:                      req.Sandboxes,
+		Harnesses:                      req.Harnesses,
+		ModelProviders:                 req.ModelProviders,
+		MCPServers:                     req.MCPServers,
+		MCPResources:                   req.MCPResources,
+		Tools:                          req.Tools,
+		ToolEnvs:                       req.ToolEnvs,
+		Imports:                        req.Imports,
+		BundleDir:                      req.BundleDir,
+		TempRoot:                       req.TempRoot,
+		HostOS:                         req.HostOS,
+		TargetPlatform:                 req.TargetPlatform,
+		PluginResolve:                  pluginResolvePayloadFrom(req.PluginResolveOpts),
+		MaxGatekeeperReworks:           req.MaxGatekeeperReworks,
+		MaxArtifactReworks:             req.MaxArtifactReworks,
+		StallTimeout:                   req.StallTimeout,
+		WatchdogCheckInterval:          req.WatchdogCheckInterval,
+		AllocatedDevices:               req.AllocatedDevices,
+		PreviousBaselineCheckpoints:    req.PreviousBaselineCheckpoints,
 	}
 }
 
@@ -1431,11 +1433,13 @@ type attemptScopedControlPlane struct {
 	mu              sync.Mutex
 	completed       uint64
 	lastMirroredSeq uint64
+	mirrorObjectSeq uint64 // Allocated JSON keys can outpace local diary ordinals.
 
 	mirrorFloorEnabled    bool
 	taskCheckpointSeq     uint64
 	restoredCheckpointSeq uint64
 	mirrored              map[uint64]mirroredCheckpointIdentity
+	verifiedCommitTrees   map[string]string // Trees proven for exact commit SHAs.
 }
 
 // mirroredCheckpointIdentity records the accepted task-actor sequence and blob
@@ -1444,6 +1448,7 @@ type attemptScopedControlPlane struct {
 type mirroredCheckpointIdentity struct {
 	actorSeq uint64
 	blobKey  string
+	verified bool
 }
 
 // NewAttemptScopedControlPlane wraps base with attempt-scoped branch references and
@@ -1486,6 +1491,11 @@ func (c *attemptScopedControlPlane) refreshMirrorWatermark(ctx context.Context) 
 		return
 	}
 	if durable, valid := source.TaskCheckpointWatermark(ctx); valid {
+		// A stale assignment may be recoverable for Work, but refreshing its
+		// old record must not supersede a newer task checkpoint.
+		if durable > c.taskCheckpointSeq {
+			c.lastMirroredSeq = 0
+		}
 		advanceMirrorCheckpointFloor(c.checkpoints, durable)
 	}
 }
@@ -1663,7 +1673,8 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	record.ConsecutivePedanticRounds = consecutive
 	record.QCCircuitBroken = broken
 	record.QCLedgerSnapshot = append([]byte(nil), qcSnap...)
-	data, err := json.Marshal(record)
+	tree := c.checkpointMirrorTree(ctx, record)
+	data, err := encodeCheckpointMirror(record, tree)
 	if err != nil {
 		return fmt.Errorf("sofa executor: encode checkpoint %d: %w", seq, err)
 	}
@@ -1677,7 +1688,7 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 		}
 		advanceMirrorCheckpointFloor(c.checkpoints, floor)
 	}
-	blobKey := c.checkpointBlobKey(seq)
+	blobKey := c.allocateCheckpointMirrorKey(seq)
 	acceptedSeq, err := c.checkpoints.Save(ctx, nibworker.Checkpoint{
 		Seq:           0,
 		OutcomeDigest: sha256Hex(data),
@@ -1694,8 +1705,17 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	if c.mirrored == nil {
 		c.mirrored = make(map[uint64]mirroredCheckpointIdentity)
 	}
-	c.mirrored[seq] = mirroredCheckpointIdentity{actorSeq: acceptedSeq, blobKey: blobKey}
+	c.mirrored[seq] = mirroredCheckpointIdentity{actorSeq: acceptedSeq, blobKey: blobKey, verified: tree != ""}
+	sha := checkpointRecordCommitSHA(record)
+	if tree != "" {
+		c.rememberGatekeeperCommit(sha, tree)
+	}
 	c.mu.Unlock()
+	if tree != "" {
+		// Keep the sidecar for existing readers. The mirror already carries
+		// the same evidence if the scoped store rejects the sidecar.
+		_ = c.MarkCheckpointGatekeeperVerified(ctx, record.Epoch, seq, sha, tree)
+	}
 	return nil
 }
 
@@ -1703,9 +1723,15 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 // later force-succeed can verify the gatekeeper passed for that exact checkpoint sequence, commit,
 // and tested tree.
 func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context.Context, epoch, seq uint64, sha, treeSHA string) error {
-	if c.checkpoints == nil || seq == 0 || strings.TrimSpace(sha) == "" || strings.TrimSpace(treeSHA) == "" {
+	sha, treeSHA = strings.TrimSpace(sha), strings.TrimSpace(treeSHA)
+	if c.checkpoints == nil || seq == 0 || !git.IsValidCommitSHA(sha) || !git.IsValidCommitSHA(treeSHA) {
 		return nil
 	}
+	c.mu.Lock()
+	c.rememberGatekeeperCommit(sha, treeSHA)
+	identity, mirrored := c.mirrored[seq]
+	isLatestMirrored := c.lastMirroredSeq == seq
+	c.mu.Unlock()
 	markerStore, ok := c.checkpoints.(interface {
 		PutMarker(context.Context, string, []byte) error
 	})
@@ -1714,10 +1740,6 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 	}
 	actorSeq := seq
 	blobKey := c.checkpointBlobKey(seq)
-	c.mu.Lock()
-	identity, mirrored := c.mirrored[seq]
-	isLatestMirrored := c.lastMirroredSeq == seq
-	c.mu.Unlock()
 	if mirrored {
 		if identity.actorSeq != 0 {
 			actorSeq = identity.actorSeq
@@ -1736,8 +1758,8 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 		Version:       1,
 		Verified:      true,
 		CheckpointSeq: actorSeq,
-		CheckpointSHA: strings.TrimSpace(sha),
-		TreeSHA:       strings.TrimSpace(treeSHA),
+		CheckpointSHA: sha,
+		TreeSHA:       treeSHA,
 		Epoch:         epoch,
 	})
 	if err != nil {
@@ -1747,6 +1769,15 @@ func (c *attemptScopedControlPlane) MarkCheckpointGatekeeperVerified(ctx context
 		return fmt.Errorf("sofa executor: persist gatekeeper marker: %w", err)
 	}
 	return nil
+}
+
+// Each accepted reference must keep its original bytes and digest, even if a
+// later mirror adds proof to the same diary record or an acceptance reply is lost.
+func (c *attemptScopedControlPlane) allocateCheckpointMirrorKey(seq uint64) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mirrorObjectSeq = max(c.mirrorObjectSeq+1, seq)
+	return c.checkpointBlobKey(c.mirrorObjectSeq)
 }
 
 func (c *attemptScopedControlPlane) checkpointBlobKey(seq uint64) string {
@@ -2272,7 +2303,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	assignedCheckpointSeq := task.CheckpointSeq
 	inheritedResumeCheckpoint := task.CheckpointSeq == 0 && payload.ResumeCheckpointSeq != 0
 	task = applyResumeCheckpointFallback(task, payload)
-	controlPlane, requiredCheckpointSeq, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
+	controlPlane, requiredCheckpointSeq, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess, inheritedResumeCheckpoint)
 	if err != nil {
 		if cleanup != nil {
 			cleanup()
@@ -2849,7 +2880,7 @@ func (e *SofaWorkerExecutor) resolveTaskSidecarOpener(proxy *llmProxyInfo, rpcEn
 	}}
 }
 
-func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess) (*attemptScopedControlPlane, uint64, error) {
+func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess, inherited bool) (*attemptScopedControlPlane, uint64, error) {
 	base := e.ControlPlane
 	if base == nil {
 		cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{
@@ -2861,7 +2892,7 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 		}
 		base = cp
 	}
-	assignedRecord, err := loadAssignedCheckpoint(ctx, task, rt)
+	assignedRecord, verifiedTree, err := loadAssignedCheckpoint(ctx, task, rt)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2893,10 +2924,19 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 	if assignedRecord != nil {
 		requiredSeq = assignedRecord.Seq
 	}
-	return NewAttemptScopedControlPlane(
+	control := NewAttemptScopedControlPlane(
 		base, payload.RunID, payload.NodeAddr, task.TaskID,
 		scope.generation, scope.attempt, rt.Decisions(), rt.Checkpoints(), secrets,
-	), requiredSeq, nil
+	)
+	if assignedRecord != nil {
+		if verifiedTree == "" && inherited && git.IsValidCommitSHA(payload.ResumeCheckpointGatekeeperTree) {
+			// prepareRun supplied this payload's checkpoint tuple, and its digest was verified above.
+			verifiedTree = payload.ResumeCheckpointGatekeeperTree
+		}
+		control.restoreAssignedGatekeeperVerification(ctx, rt.Artifacts(), task, *assignedRecord, verifiedTree)
+		control.seedAssignedCheckpointMirror(task, *assignedRecord)
+	}
+	return control, requiredSeq, nil
 }
 
 // applyResumeCheckpointFallback carries the checkpoint of a FAILED node's previous nib generation
@@ -2971,45 +3011,45 @@ func seedResumeGuidance(base NodeControlPlane, payload SofaWorkerTaskPayload) er
 	})
 }
 
-func loadAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (*checkpoint.CheckpointRecord, error) {
+func loadAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (*checkpoint.CheckpointRecord, string, error) {
 	if task.CheckpointSeq == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	key := strings.TrimSpace(task.CheckpointBlobKey)
 	digest := strings.TrimSpace(task.CheckpointDigest)
 	if key == "" || digest == "" {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d requires checkpoint_blob_key and checkpoint_digest", task.CheckpointSeq)
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint %d requires checkpoint_blob_key and checkpoint_digest", task.CheckpointSeq)
 	}
 	if rt == nil || rt.Artifacts() == nil {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d requires runtime artifact store", task.CheckpointSeq)
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint %d requires runtime artifact store", task.CheckpointSeq)
 	}
 	reader, meta, err := rt.Artifacts().Get(ctx, key, digest)
 	if err != nil {
-		return nil, fmt.Errorf("sofa executor: load assigned checkpoint %d: %w", task.CheckpointSeq, err)
+		return nil, "", fmt.Errorf("sofa executor: load assigned checkpoint %d: %w", task.CheckpointSeq, err)
 	}
 	defer func() { _ = reader.Close() }()
 	data, err := io.ReadAll(io.LimitReader(reader, maxAssignedCheckpointBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("sofa executor: read assigned checkpoint %d: %w", task.CheckpointSeq, err)
+		return nil, "", fmt.Errorf("sofa executor: read assigned checkpoint %d: %w", task.CheckpointSeq, err)
 	}
 	if len(data) > maxAssignedCheckpointBytes {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d exceeds %d bytes", task.CheckpointSeq, maxAssignedCheckpointBytes)
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint %d exceeds %d bytes", task.CheckpointSeq, maxAssignedCheckpointBytes)
 	}
 	actual := sha256Hex(data)
 	if !strings.EqualFold(actual, digest) || (meta.SHA256 != "" && !strings.EqualFold(meta.SHA256, actual)) {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d digest mismatch", task.CheckpointSeq)
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint %d digest mismatch", task.CheckpointSeq)
 	}
 	var record checkpoint.CheckpointRecord
 	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, fmt.Errorf("sofa executor: decode assigned checkpoint %d: %w", task.CheckpointSeq, err)
+		return nil, "", fmt.Errorf("sofa executor: decode assigned checkpoint %d: %w", task.CheckpointSeq, err)
 	}
 	if record.Seq == 0 {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint record has zero sequence")
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint record has zero sequence")
 	}
 	if record.Status != checkpoint.StatusComplete {
-		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d is %s, expected %s", task.CheckpointSeq, record.Status, checkpoint.StatusComplete)
+		return nil, "", fmt.Errorf("sofa executor: assigned checkpoint %d is %s, expected %s", task.CheckpointSeq, record.Status, checkpoint.StatusComplete)
 	}
-	return &record, nil
+	return &record, GatekeeperTreeFromMirror(data, record), nil
 }
 
 func buildNodeExecutionRequest(
@@ -3020,50 +3060,51 @@ func buildNodeExecutionRequest(
 	rt nibworker.Runtime,
 ) NodeExecutionRequest {
 	return NodeExecutionRequest{
-		RunID:                       payload.RunID,
-		NodeAddr:                    payload.NodeAddr,
-		Epoch:                       payload.Epoch,
-		RepoURL:                     payload.RepoURL,
-		BasedSource:                 payload.BasedSource,
-		BaseSHA:                     payload.BaseSHA,
-		Auth:                        payload.Auth,
-		Worker:                      payload.Worker,
-		SystemPrompt:                payload.SystemPrompt,
-		Prompt:                      payload.Prompt,
-		QCPrompt:                    payload.QCPrompt,
-		ResumeCheckpointSeq:         payload.ResumeCheckpointSeq,
-		ResumeCheckpointDigest:      payload.ResumeCheckpointDigest,
-		ResumeCheckpointBlobKey:     payload.ResumeCheckpointBlobKey,
-		ResetQCRounds:               payload.ResetQCRounds,
-		QCRoundBudget:               payload.QCRoundBudget,
-		ResumeGuidance:              payload.ResumeGuidance,
-		ResumeGuidanceID:            payload.ResumeGuidanceID,
-		ResumeGuidanceSource:        payload.ResumeGuidanceSource,
-		ResumeConversation:          append([]session.ConversationEntry(nil), payload.ResumeConversation...),
-		ResumeNextTimelineSeq:       payload.ResumeNextTimelineSeq,
-		ResumeConsumedQCRound:       payload.ResumeConsumedQCRound,
-		Sandboxes:                   payload.Sandboxes,
-		Harnesses:                   payload.Harnesses,
-		ModelProviders:              payload.ModelProviders,
-		MCPServers:                  payload.MCPServers,
-		MCPResources:                payload.MCPResources,
-		Tools:                       payload.Tools,
-		ToolEnvs:                    payload.ToolEnvs,
-		Imports:                     payload.Imports,
-		BundleDir:                   payload.BundleDir,
-		TempRoot:                    payload.TempRoot,
-		HostOS:                      payload.HostOS,
-		TargetPlatform:              payload.TargetPlatform,
-		PluginResolveOpts:           payload.PluginResolve.resolveOptions(pluginLookup),
-		LookupEnv:                   lookupEnv,
-		MaxGatekeeperReworks:        payload.MaxGatekeeperReworks,
-		MaxArtifactReworks:          payload.MaxArtifactReworks,
-		StallTimeout:                payload.StallTimeout,
-		WatchdogCheckInterval:       payload.WatchdogCheckInterval,
-		PauseRequested:              pauseFlag(rt.PauseRequested()),
-		LiveSessions:                NewLiveSessionRegistry(),
-		AllocatedDevices:            payload.AllocatedDevices,
-		PreviousBaselineCheckpoints: payload.PreviousBaselineCheckpoints,
+		RunID:                          payload.RunID,
+		NodeAddr:                       payload.NodeAddr,
+		Epoch:                          payload.Epoch,
+		RepoURL:                        payload.RepoURL,
+		BasedSource:                    payload.BasedSource,
+		BaseSHA:                        payload.BaseSHA,
+		Auth:                           payload.Auth,
+		Worker:                         payload.Worker,
+		SystemPrompt:                   payload.SystemPrompt,
+		Prompt:                         payload.Prompt,
+		QCPrompt:                       payload.QCPrompt,
+		ResumeCheckpointSeq:            payload.ResumeCheckpointSeq,
+		ResumeCheckpointDigest:         payload.ResumeCheckpointDigest,
+		ResumeCheckpointBlobKey:        payload.ResumeCheckpointBlobKey,
+		ResumeCheckpointGatekeeperTree: payload.ResumeCheckpointGatekeeperTree,
+		ResetQCRounds:                  payload.ResetQCRounds,
+		QCRoundBudget:                  payload.QCRoundBudget,
+		ResumeGuidance:                 payload.ResumeGuidance,
+		ResumeGuidanceID:               payload.ResumeGuidanceID,
+		ResumeGuidanceSource:           payload.ResumeGuidanceSource,
+		ResumeConversation:             append([]session.ConversationEntry(nil), payload.ResumeConversation...),
+		ResumeNextTimelineSeq:          payload.ResumeNextTimelineSeq,
+		ResumeConsumedQCRound:          payload.ResumeConsumedQCRound,
+		Sandboxes:                      payload.Sandboxes,
+		Harnesses:                      payload.Harnesses,
+		ModelProviders:                 payload.ModelProviders,
+		MCPServers:                     payload.MCPServers,
+		MCPResources:                   payload.MCPResources,
+		Tools:                          payload.Tools,
+		ToolEnvs:                       payload.ToolEnvs,
+		Imports:                        payload.Imports,
+		BundleDir:                      payload.BundleDir,
+		TempRoot:                       payload.TempRoot,
+		HostOS:                         payload.HostOS,
+		TargetPlatform:                 payload.TargetPlatform,
+		PluginResolveOpts:              payload.PluginResolve.resolveOptions(pluginLookup),
+		LookupEnv:                      lookupEnv,
+		MaxGatekeeperReworks:           payload.MaxGatekeeperReworks,
+		MaxArtifactReworks:             payload.MaxArtifactReworks,
+		StallTimeout:                   payload.StallTimeout,
+		WatchdogCheckInterval:          payload.WatchdogCheckInterval,
+		PauseRequested:                 pauseFlag(rt.PauseRequested()),
+		LiveSessions:                   NewLiveSessionRegistry(),
+		AllocatedDevices:               payload.AllocatedDevices,
+		PreviousBaselineCheckpoints:    payload.PreviousBaselineCheckpoints,
 	}
 }
 
