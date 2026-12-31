@@ -37,8 +37,6 @@ func TestIssue206SandboxMountOverlayDivergeExport(t *testing.T) {
 		NodeAddr: node.Address, Kind: node.Kind, ShortName: "cache", OriginSource: node.Origin.Source,
 	})
 	t.Logf("sandbox HCL export diagnostics: %v", exported.Diagnostics)
-	// PENDING_IMPL: The HCL exporter must preserve the overlay in the sandbox mount block.
-	t.Skip("pending implementation in next worker")
 	require.Empty(t, exported.Diagnostics)
 	file, diags := hclsyntax.ParseConfig([]byte(exported.HCL), "export.sofa.hcl", hcl.InitialPos)
 	require.False(t, diags.HasErrors(), diags.Error())

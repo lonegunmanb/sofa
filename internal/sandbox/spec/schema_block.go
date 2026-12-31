@@ -13,6 +13,7 @@ type MountBlock struct {
 	Source   string `hcl:"source"`
 	Target   string `hcl:"target"`
 	ReadOnly *bool  `hcl:"read_only,optional"`
+	Overlay  *bool  `hcl:"overlay,optional"`
 }
 
 type ResourcesBlock struct {
@@ -318,11 +319,7 @@ func (b *SandboxBlock) ExecuteDuringPlan() error {
 	network := b.network()
 	mounts := make([]MountSpec, len(b.MountBlocks))
 	for index, mount := range b.MountBlocks {
-		readOnly := true
-		if mount.ReadOnly != nil {
-			readOnly = *mount.ReadOnly
-		}
-		mounts[index] = MountSpec{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly}
+		mounts[index] = mountSpecFromBlock(mount)
 	}
 	config := SandboxConfig{
 		Runtime:          b.Runtime,
@@ -375,11 +372,7 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 	network := b.network()
 	mounts := make([]MountSpec, len(b.MountBlocks))
 	for index, mount := range b.MountBlocks {
-		readOnly := true
-		if mount.ReadOnly != nil {
-			readOnly = *mount.ReadOnly
-		}
-		mounts[index] = MountSpec{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly}
+		mounts[index] = mountSpecFromBlock(mount)
 	}
 	// SandboxConfig has no error channel; the authoritative rejection path is
 	// ExecuteDuringPlan. An unresolvable nesting block simply yields nil here.
@@ -394,6 +387,20 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 		Affinities:       affinitySpecs(b.AffinityBlocks),
 		Resources:        resourcesSpec(b.ResourceBlocks),
 		ContainerNesting: nesting,
+	}
+}
+
+func mountSpecFromBlock(mount MountBlock) MountSpec {
+	overlay := mount.Overlay != nil && *mount.Overlay
+	readOnly := !overlay
+	if mount.ReadOnly != nil {
+		readOnly = *mount.ReadOnly
+	}
+	return MountSpec{
+		Source:   mount.Source,
+		Target:   mount.Target,
+		ReadOnly: readOnly,
+		Overlay:  overlay,
 	}
 }
 

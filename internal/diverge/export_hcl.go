@@ -87,11 +87,11 @@ var referenceAttributeSymbols = map[string]func(AvailableSymbols) []string{
 func ExportNodeHCL(req ExportNodeHCLRequest) ExportNodeHCLResult {
 	result := ExportNodeHCLResult{Symbols: req.Symbols}
 	kind := resolveNodeKind(req.Kind, req.NodeAddr)
-	if kind != "worker" && kind != "dynamic_worker" && kind != "merge" {
+	if kind != "worker" && kind != "dynamic_worker" && kind != "merge" && kind != "sandbox" {
 		result.Diagnostics = append(result.Diagnostics, Diagnostic{
 			NodeAddr: req.NodeAddr,
 			Summary:  "unsupported node kind for HCL export",
-			Detail:   fmt.Sprintf("kind %q is not editable through diverge; expected worker, dynamic_worker or merge", kind),
+			Detail:   fmt.Sprintf("kind %q is not editable through diverge; expected worker, dynamic_worker, merge or sandbox", kind),
 		})
 		return result
 	}

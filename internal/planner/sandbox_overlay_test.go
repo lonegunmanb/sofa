@@ -53,10 +53,6 @@ sandbox "cache" {
 			cfg := newTestPlanner(t, dir, nil)
 			initPlanner(t, cfg, dir)
 			err := cfg.RunPlan()
-			if tc.wantOverlay {
-				// PENDING_IMPL: The planner must decode overlay before validating the mount.
-				t.Skip("pending implementation in next worker")
-			}
 			if len(tc.wantError) > 0 {
 				require.Error(t, err)
 				message := strings.ToLower(strings.ReplaceAll(err.Error(), dir, "<workflow directory>"))
@@ -102,10 +98,55 @@ func TestIssue206SandboxMountOverlayPlanJSON(t *testing.T) {
 		require.Equal(t, cty.StringVal(mount.Target), got[i].GetAttr("target"))
 		require.Equal(t, cty.BoolVal(mount.ReadOnly), got[i].GetAttr("read_only"))
 	}
-	// PENDING_IMPL: The sandbox projection must preserve the overlay flag in plan JSON.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, cty.True, got[0].AsValueMap()["overlay"])
 	if value, present := got[1].AsValueMap()["overlay"]; present {
 		require.Equal(t, cty.False, value)
 	}
+}
+
+func TestIssue206SandboxMountOverlayRejectsColonPathsAtPlanTime(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, target string
+	}{
+		{name: "colon in source", source: "/tmp/cache:v2", target: "/cache"},
+		{name: "colon in target", source: "/tmp/cache", target: "/opt/cache:v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), fmt.Sprintf(`
+sandbox "cache" {
+  runtime = "podman"
+  image = "alpine:3.20"
+  mount {
+    source = %q
+    target = %q
+    overlay = true
+  }
+}
+`, tc.source, tc.target))
+			cfg := newTestPlanner(t, dir, nil)
+			initPlanner(t, cfg, dir)
+			err := cfg.RunPlan()
+			require.Error(t, err)
+			message := strings.ToLower(err.Error())
+			require.Contains(t, message, "overlay")
+			require.Contains(t, message, "colon-free")
+		})
+	}
+
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+sandbox "cache" {
+  runtime = "podman"
+  image = "alpine:3.20"
+  mount {
+    source = "/tmp/cache:v2"
+    target = "/opt/cache:v2"
+    read_only = true
+  }
+}
+`)
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	require.NoError(t, cfg.RunPlan())
 }

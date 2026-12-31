@@ -470,10 +470,11 @@ func encodeSandboxConfig(cfg sandboxspec.SandboxConfig) cty.Value {
 			"source":    cty.StringVal(m.Source),
 			"target":    cty.StringVal(m.Target),
 			"read_only": cty.BoolVal(m.ReadOnly),
+			"overlay":   cty.BoolVal(m.Overlay),
 		})
 	}
 	mountsVal := cty.ListValEmpty(cty.Object(map[string]cty.Type{
-		"source": cty.String, "target": cty.String, "read_only": cty.Bool,
+		"source": cty.String, "target": cty.String, "read_only": cty.Bool, "overlay": cty.Bool,
 	}))
 	if len(mounts) > 0 {
 		mountsVal = cty.ListVal(mounts)

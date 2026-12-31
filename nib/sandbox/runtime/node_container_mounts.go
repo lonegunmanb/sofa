@@ -59,10 +59,17 @@ func appendSandboxAndSystemMountDescriptors(descriptors []sandboxspec.MountDescr
 		if err != nil {
 			return nil, fmt.Errorf("resolve sandbox mount source %q: %w", mount.Source, err)
 		}
+		source := filepath.Clean(absSource)
+		target := path.Clean(mount.Target)
+		if mount.Overlay {
+			if err := validateSandboxOverlayMount(layout.Sandbox.Runtime, source, target); err != nil {
+				return nil, err
+			}
+		}
 		descriptors = append(descriptors, sandboxspec.MountDescriptor{
-			Source:   filepath.Clean(absSource),
-			Target:   path.Clean(mount.Target),
-			ReadOnly: true,
+			Source:   source,
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
 		})
 	}
 	var mountErr error
