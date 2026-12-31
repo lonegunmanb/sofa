@@ -42,8 +42,6 @@ func TestIssue200ResumeHTTPAndUnexpectedBackendErrorLogging(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer issue200-test-token")
 	recorder = httptest.NewRecorder()
 	srv.PublicHandler().ServeHTTP(recorder, req)
-	// PENDING_IMPL: unexpected resume backend errors are logged with their error value.
-	t.Skip("pending implementation in next worker")
 	require.Equal(t, http.StatusInternalServerError, recorder.Code)
 	require.True(t, logs.contains(unexpected.Error()), "captured logs: %s", logs.String())
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"mime"
 	"net/http"
@@ -663,6 +664,7 @@ func decodeRunBackendError(w http.ResponseWriter, err error) {
 	case errors.Is(err, run.ErrRunConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
+		slog.Error("unexpected run backend error", "error", err)
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 	}
 }

@@ -11,8 +11,7 @@ import (
 )
 
 // TestIssue200ResumeRunAsyncModeCoversDurableCommitAndDeferredWake exercises the real
-// ResumeRun entrypoint with a parked task whose bridge resume fails. The requested assertions
-// remain gated until the async post-commit path is implemented.
+// ResumeRun entrypoint with a parked task whose bridge resume fails.
 func TestIssue200ResumeRunAsyncModeCoversDurableCommitAndDeferredWake(t *testing.T) {
 	const runID = "run-issue200-async"
 	sm := newProbeStateManager()
@@ -35,8 +34,6 @@ func TestIssue200ResumeRunAsyncModeCoversDurableCommitAndDeferredWake(t *testing
 	})
 
 	resp, err := a.ResumeRun(context.Background(), &ResumeRunReq{})
-	// PENDING_IMPL: async ResumeRun returns after the durable state commit and defers RPC work.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.True(t, resp.Resumed)
@@ -66,8 +63,6 @@ func TestIssue200ResumeRunSyncModeAndIdempotency(t *testing.T) {
 
 	first, firstErr := a.ResumeRun(context.Background(), &ResumeRunReq{})
 	second, secondErr := a.ResumeRun(context.Background(), &ResumeRunReq{})
-	// PENDING_IMPL: sync ResumeRun remains race-free and an already-RUNNING replay is clean.
-	t.Skip("pending implementation in next worker")
 	require.NoError(t, firstErr)
 	require.NotNil(t, first)
 	require.True(t, first.Resumed)
