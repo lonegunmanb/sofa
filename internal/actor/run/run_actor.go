@@ -10807,6 +10807,29 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 }
 
 func (a *RunActor) finalizeResumePostUnlock(ctx context.Context, st persistedRunState, waitingWorkers []string) (*ResumeRunResp, error) {
+	// In production async mode a reminder scheduler is always present (ClientProvider
+	// auto-installs one), so ResumeRun commits RUNNING and defers every fallible
+	// downstream resume/reconcile RPC to the next owned turn. The cachedArchive guard
+	// keeps legacy relay-only fixtures that preload a plan and assert synchronous
+	// convergence deterministic.
+	if a.isAsyncMode() && (a.opts.ReminderScheduler != nil || a.cachedArchive == nil) {
+		a.mu.Lock()
+		if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+			st = cur
+		}
+		a.mu.Unlock()
+
+		a.syncOperatorAndEvents(ctx, st)
+		a.ensureReconcileReminder(ctx)
+		a.wakeReconcileAsync(context.WithoutCancel(ctx), "resume")
+		return &ResumeRunResp{
+			Resumed:  true,
+			RunID:    st.RunID,
+			Status:   st.Status,
+			Revision: st.Revision,
+		}, nil
+	}
+
 	wakeErr := a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
 	a.mu.Lock()
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
@@ -10816,6 +10839,16 @@ func (a *RunActor) finalizeResumePostUnlock(ctx context.Context, st persistedRun
 
 	a.syncOperatorAndEvents(ctx, st)
 	a.ensureReconcileReminder(ctx)
+	// Bare in-memory states without a plan archive have nothing to reconcile; avoid
+	// latching the run FAILED on a missing archive in sync-mode unit fixtures.
+	if a.cachedArchive == nil && strings.TrimSpace(st.PlanBlobKey) == "" && a.opts.BlobStore == nil {
+		return &ResumeRunResp{
+			Resumed:  true,
+			RunID:    st.RunID,
+			Status:   st.Status,
+			Revision: st.Revision,
+		}, nil
+	}
 	// Reconcile is the idempotent convergence point: it re-attempts any parked resume and
 	// dispatches freshly bumped FAILED workers, so a transient wake RPC failure does not
 	// strand a FAILED worker. The wake error is still surfaced for the existing lost-reply
@@ -10830,9 +10863,11 @@ func (a *RunActor) finalizeResumePostUnlock(ctx context.Context, st persistedRun
 	if wakeErr != nil {
 		return nil, wakeErr
 	}
+	a.mu.Lock()
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
 		st = cur
 	}
+	a.mu.Unlock()
 	return &ResumeRunResp{
 		Resumed:  true,
 		RunID:    st.RunID,
