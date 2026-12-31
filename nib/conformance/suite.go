@@ -1,5 +1,5 @@
-// Package conformance defines reusable test fixtures for nib executors and
-// terminal notifiers. The verifiers are pending implementation.
+// Package conformance defines reusable test fixtures and verifiers for nib
+// executors and terminal notifiers.
 package conformance
 
 import (
@@ -80,6 +80,8 @@ type TaskObservation struct {
 	TerminalEffects int
 }
 
+const conformanceDefaultTimeout = 10 * time.Second
+
 type suiteOptions struct{ timeout time.Duration }
 
 // Option configures a verifier.
@@ -90,21 +92,57 @@ func WithTimeout(timeout time.Duration) Option {
 	return func(o *suiteOptions) { o.timeout = timeout }
 }
 
+func resolveOptions(opts []Option) suiteOptions {
+	options := suiteOptions{timeout: conformanceDefaultTimeout}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	if options.timeout <= 0 {
+		options.timeout = conformanceDefaultTimeout
+	}
+	return options
+}
+
 // VerifyExecutor checks the streaming, cleanup, environment and failure contracts.
-// Planned subtests: streaming, cancellation, secrets, and invalid_input.
 func VerifyExecutor(t *testing.T, factory ExecutorFactory, opts ...Option) {
 	t.Helper()
-	_ = factory(t)
-	// PENDING_IMPL: run the executor contract probes and report violations.
-	t.Skip("pending implementation in next worker")
+	if factory == nil {
+		t.Fatal("conformance: nil executor factory")
+	}
+	options := resolveOptions(opts)
+	t.Run("streaming", func(t *testing.T) {
+		verifyExecutorStreaming(t, factory(t), options)
+	})
+	t.Run("cancellation", func(t *testing.T) {
+		verifyExecutorCancellation(t, factory(t), options)
+	})
+	t.Run("secrets", func(t *testing.T) {
+		verifyExecutorSecrets(t, factory(t))
+	})
+	t.Run("invalid_input", func(t *testing.T) {
+		verifyExecutorInvalidInput(t, factory(t))
+	})
 }
 
 // VerifyTerminalNotifier checks terminal delivery and task fencing contracts.
-// Planned subtests: sequential_duplicates, concurrent_duplicates, unknown_task,
-// and stale_generation.
 func VerifyTerminalNotifier(t *testing.T, factory NotifierFactory, opts ...Option) {
 	t.Helper()
-	_ = factory(t)
-	// PENDING_IMPL: exercise sequential/concurrent duplicates, stale and unknown deliveries.
-	t.Skip("pending implementation in next worker")
+	if factory == nil {
+		t.Fatal("conformance: nil notifier factory")
+	}
+	options := resolveOptions(opts)
+	t.Run("sequential_duplicates", func(t *testing.T) {
+		verifyNotifierSequentialDuplicates(t, factory(t))
+	})
+	t.Run("concurrent_duplicates", func(t *testing.T) {
+		verifyNotifierConcurrentDuplicates(t, factory(t), options)
+	})
+	t.Run("unknown_task", func(t *testing.T) {
+		verifyNotifierUnknownTask(t, factory(t))
+	})
+	t.Run("stale_generation", func(t *testing.T) {
+		verifyNotifierStaleGeneration(t, factory(t))
+	})
 }

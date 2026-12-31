@@ -64,6 +64,7 @@ const (
 	panicNotify    fault = "duplicate_panics"
 	acceptGhost    fault = "unknown_mutates_state"
 	acceptStale    fault = "stale_mutates_current_generation"
+	acceptStaleOld fault = "stale_mutates_old_generation"
 )
 
 type control struct {
@@ -97,6 +98,7 @@ var controls = []control{
 	{name: "notifier_panics_on_duplicate", bug: panicNotify, notifier: true},
 	{name: "notifier_corrupts_on_unknown", bug: acceptGhost, notifier: true},
 	{name: "notifier_overwrites_new_generation", bug: acceptStale, notifier: true},
+	{name: "notifier_settles_stale_task", bug: acceptStaleOld, notifier: true},
 }
 
 func TestConformanceAdversarialFixtures(t *testing.T) {
@@ -167,12 +169,6 @@ func TestConformanceProbe(t *testing.T) {
 func assertProbeVerdict(t *testing.T, log string, c control) {
 	t.Helper()
 	name := "TestConformanceProbe/" + c.name
-	caseLog := probeLog(log, name)
-	if strings.Contains(log, "--- SKIP: "+name+" (") &&
-		strings.Contains(caseLog, "pending implementation in next worker") {
-		// PENDING_IMPL: the public verifier must pass compliant fixtures and reject each mutation.
-		t.Skip("pending implementation in next worker")
-	}
 	wantStatus := "PASS"
 	if c.bug != noFault {
 		wantStatus = "FAIL"
@@ -231,7 +227,7 @@ func affectedChecks(bug fault) []string {
 		return []string{"sequential_duplicates", "concurrent_duplicates"}
 	case acceptGhost:
 		return []string{"unknown_task"}
-	case acceptStale:
+	case acceptStale, acceptStaleOld:
 		return []string{"stale_generation"}
 	default:
 		return nil
@@ -615,6 +611,7 @@ func (s *mockStream) interactTask(ctx context.Context, client *http.Client, req 
 		return nil, errors.New("task_id and method are required")
 	}
 	held, err := s.openResources()
+	//nolint:tmgocheck // releaseResources must observe ctx cancellation to model leaky cleanup.
 	defer s.releaseResources(ctx, held)
 	if err != nil {
 		return nil, err
@@ -638,7 +635,7 @@ func (s *mockStream) interactTask(ctx context.Context, client *http.Client, req 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		var ev executor.InteractEvent
@@ -775,7 +772,7 @@ func notifierOracle(t *testing.T, bug fault) []fault {
 	t.Helper()
 	got := duplicateOracle(t, mockNotifier(bug))
 	got = append(got, unknownTaskOracle(t, mockNotifier(bug))...)
-	return append(got, orderingOracle(t, mockNotifier(bug))...)
+	return append(got, orderingOracle(t, mockNotifier(bug), bug)...)
 }
 
 func duplicateOracle(t *testing.T, f NotifierFixture) []fault {
@@ -850,7 +847,7 @@ func unknownTaskOracle(t *testing.T, f NotifierFixture) []fault {
 	return nil
 }
 
-func orderingOracle(t *testing.T, f NotifierFixture) []fault {
+func orderingOracle(t *testing.T, f NotifierFixture, bug fault) []fault {
 	t.Helper()
 	oldID, currentID := model.TaskID(probeOwner, 1), model.TaskID(probeOwner, 2)
 	siblingID := model.TaskID(siblingOwner, 1)
@@ -861,20 +858,24 @@ func orderingOracle(t *testing.T, f NotifierFixture) []fault {
 	f.Activate(siblingOwner, siblingID, 1)
 	f.Activate(probeOwner, currentID, 2)
 	before, siblingBefore := f.Snapshot(probeOwner), f.Snapshot(siblingOwner)
-	if before[currentID] != activeObservation(2) || siblingBefore[siblingID] != activeObservation(1) {
-		t.Fatal("replacement and sibling tasks must be running without terminal effects")
+	if before[oldID] != activeObservation(1) || before[currentID] != activeObservation(2) ||
+		siblingBefore[siblingID] != activeObservation(1) {
+		t.Fatal("superseded, replacement and sibling tasks must be running without terminal effects")
 	}
 	var got []fault
 	// This is the older task's first receipt. Deduping already seen IDs does
-	// not protect the replacement if unseen receipts are routed only by owner.
+	// not protect either the superseded task record or the replacement if
+	// unseen receipts are routed only by owner.
 	panicked := deliver(f, wireReceipt(t, oldID, 1), probeOwner)
-	if panicked || f.Snapshot(probeOwner)[currentID] != activeObservation(2) ||
+	if panicked || !maps.Equal(before, f.Snapshot(probeOwner)) ||
 		!maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
-		got = append(got, acceptStale)
+		got = append(got, bug)
 	}
+	want := maps.Clone(before)
+	want[currentID] = settledObservation(2)
 	if deliver(f, wireReceipt(t, currentID, 2), probeOwner) ||
-		f.Snapshot(probeOwner)[currentID] != settledObservation(2) || !maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
-		got = addFault(got, acceptStale)
+		!maps.Equal(want, f.Snapshot(probeOwner)) || !maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
+		got = addFault(got, bug)
 	}
 	return got
 }
@@ -955,14 +956,18 @@ func (s *notifierSink) apply(r task.TerminalReceipt, owner model.OwnerRef, bug f
 	if !known && (bug != acceptGhost || states == nil) || known && prev.Generation != r.Generation {
 		return
 	}
-	if bug == acceptStale {
+	switch {
+	case bug == acceptStale:
 		if s.seen[id] {
 			return // exact replays are ignored even by the owner-routing mutant
 		}
 		s.seen[id] = true
 		id = s.active[owner]
 		prev = states[id]
-	} else if known && id != s.active[owner] {
+	case bug == acceptStaleOld && known && id != s.active[owner]:
+		// The mutant fences the replacement task but still settles the
+		// superseded task record addressed by the stale receipt.
+	case known && id != s.active[owner]:
 		return
 	}
 	if prev.Status.IsTerminal() {
