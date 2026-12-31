@@ -2594,7 +2594,7 @@ merge "integrate" {
 	assert.Equal(t, run.RunStatusSucceeded, st.Status)
 }
 
-func TestRunActor_MergeReworkLimitDefaultsToResolvedBranchCount(t *testing.T) {
+func TestRunActor_MergeReworkLimitDefaultsWithResolvedSources(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-merge-rework-default-001")
 
@@ -2674,7 +2674,7 @@ merge "integrate" {
 		}
 	}
 	stBefore := h.nodeCtrl.snapshot(h.runID, "worker.a")
-	assert.Equal(t, uint64(4), stBefore.epoch, "three reworks must be allowed for a 3-branch merge default")
+	assert.Equal(t, uint64(4), stBefore.epoch, "three reworks must be allowed by the default")
 
 	h.completeNode(t, "worker.a", aBranch, shaRew, nil)
 	h.pumpReconcile(t)
@@ -2932,7 +2932,7 @@ func TestRunActor_MergeReworkLimitDefaultsStreamingExpandedValues(t *testing.T) 
 	}{
 		{name: "values_map", sourcesExpr: "values(dynamic_worker.implement_slices.workers)", budget: 3},
 		{name: "for_comprehension", sourcesExpr: "[for _, instance in dynamic_worker.implement_slices.workers : instance]", budget: 3},
-		{name: "set_duplicate_unresolved", sourcesExpr: `toset(concat(values(dynamic_worker.implement_slices.workers), [dynamic_worker.implement_slices.workers["d1"]]))`, budget: 2},
+		{name: "set_duplicate_unresolved", sourcesExpr: `toset(concat(values(dynamic_worker.implement_slices.workers), [dynamic_worker.implement_slices.workers["d1"]]))`, budget: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2996,7 +2996,7 @@ func TestRunActor_MergeReworkLimitDefaultsStreamingExpandedValues(t *testing.T) 
 	}
 }
 
-func TestRunActor_MergeReworkLimitDefaultsToDynamicResolvedBranchCount(t *testing.T) {
+func TestRunActor_MergeReworkLimitDefaultsWithDynamicResolvedSources(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-merge-rework-dynamic-default")
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
@@ -3038,17 +3038,17 @@ func TestRunActor_MergeReworkLimitDefaultsToDynamicResolvedBranchCount(t *testin
 		require.NoError(t, err)
 		h.pumpReconcile(t)
 	}
-	for epoch := uint64(1); epoch <= 2; epoch++ {
+	for epoch := uint64(1); epoch <= 3; epoch++ {
 		deliverNotice(epoch)
 		h.completeNode(t, d1Addr, d1Branch, shaRew, nil)
 		h.pumpReconcile(t)
 	}
-	assert.Equal(t, uint64(3), h.nodeCtrl.snapshot(h.runID, d1Addr).epoch, "two dynamic branches must default to two reworks")
-	deliverNotice(3)
+	assert.Equal(t, uint64(4), h.nodeCtrl.snapshot(h.runID, d1Addr).epoch, "the default stays at three with two dynamic sources")
+	deliverNotice(4)
 	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusFailed, st.Status)
-	assert.Contains(t, st.ErrorMessage, "max_reworks (2)")
+	assert.Contains(t, st.ErrorMessage, "max_reworks (3)")
 }
 
 func TestRunActor_MergeReworkLimitLegacyArchiveExplicitBudget(t *testing.T) {
@@ -3164,7 +3164,7 @@ func TestRunActor_MergeReworkNullOverrideStreaming(t *testing.T) {
 		h.pumpReconcile(t)
 	}
 	assert.Equal(t, uint64(4), h.nodeCtrl.snapshot(h.runID, "worker.a").epoch,
-		"clearing max_reworks with null must default to the branch count while streaming")
+		"clearing max_reworks with null restores the finite default while streaming")
 	deliverNotice(4)
 	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
@@ -4773,7 +4773,7 @@ func TestRunActor_MergeReworkExhaustionKeepsNotificationMetadataVerbatim(t *test
 	assert.Equal(t, resultBranch, mergeRec["target_branch"], "exhaustion must keep the verbatim branch")
 	assert.Equal(t, resultBranch, mergeRec["work_branch"])
 	assert.Equal(t, paddedSHA, mergeRec["latest_target_sha"], "exhaustion must keep the verbatim SHA")
-	assert.Equal(t, float64(4), mergeRec["rework_counts"].(map[string]any)[dAddr])
+	assert.Equal(t, float64(3), mergeRec["rework_counts"].(map[string]any)[dAddr])
 
 	srcRec := persistedNodeRecord(t, state, dAddr)
 	assert.Equal(t, planBranch, srcRec["based_source"], "an exhausted rework must not re-pin the source")
@@ -5154,7 +5154,7 @@ func TestRunActor_MergeReworkExhaustedBudgetSkipsTargetFallback(t *testing.T) {
 	assert.NotContains(t, mergeRec, "work_branch")
 	assert.Equal(t, shaMerge2, mergeRec["latest_target_sha"],
 		"the fresh notification SHA must still be written verbatim on exhaustion")
-	assert.Equal(t, float64(4), mergeRec["rework_counts"].(map[string]any)[dAddr])
+	assert.Equal(t, float64(3), mergeRec["rework_counts"].(map[string]any)[dAddr])
 
 	srcRec := persistedNodeRecord(t, state, dAddr)
 	assert.Equal(t, planBranch, srcRec["based_source"], "exhausted rework must not re-pin the source")
