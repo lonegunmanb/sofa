@@ -396,9 +396,10 @@ type NodeExecutionRequest struct {
 	RequiredCheckpointSeq uint64
 	// ResumeCheckpointSeq/Digest/BlobKey carry a failed node's latest persisted checkpoint when
 	// the resumed nib task generation has no checkpoint of its own yet.
-	ResumeCheckpointSeq     uint64
-	ResumeCheckpointDigest  string
-	ResumeCheckpointBlobKey string
+	ResumeCheckpointSeq            uint64
+	ResumeCheckpointDigest         string
+	ResumeCheckpointBlobKey        string
+	ResumeCheckpointGatekeeperTree string
 	// ResumeInheritedCheckpoint is true only when this attempt restores the pre-resume checkpoint
 	// inherited from the previous generation. Replacement workers restoring a checkpoint produced
 	// natively in the current generation must preserve its QC accounting.

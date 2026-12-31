@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/brand"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -232,7 +234,7 @@ func (a *RunActor) loadForceSucceedNodePrior(ctx context.Context, addr string) (
 		status:               rec.Status,
 		errMessage:           rec.ErrorMessage,
 		runStatus:            st.Status,
-		inheritedSeq:         rec.InheritedCheckpointSeq,
+		inheritedSeq:         rec.inheritedCheckpointSourceSeq(),
 		inheritedDigest:      rec.InheritedCheckpointDigest,
 		inheritedBlobKey:     rec.InheritedCheckpointBlobKey,
 		lineage:              lineageCandidatesFromRecord(rec),
@@ -412,8 +414,8 @@ func (a *RunActor) validateForceSucceedCheckpoint(ctx context.Context, prior for
 		return forceSucceedCheckpoint{}, noCheckpoint("no checkpoint reference recorded"), nil
 	}
 	lastCause := ""
-	for _, candidate := range candidates {
-		cp, valid, cause, badResp, readErr := a.forceSucceedCandidateCheckpoint(ctx, candidate, addr, prior, allowUnverified)
+	for i, candidate := range candidates {
+		cp, valid, cause, badResp, readErr := a.forceSucceedCandidateCheckpoint(ctx, candidate, candidates[i+1:], addr, prior, allowUnverified)
 		if readErr != nil {
 			return forceSucceedCheckpoint{}, nil, readErr
 		}
@@ -459,6 +461,7 @@ func forceSucceedExpectedSHAConflictResp(runID, addr string, prior forceSucceedN
 func (a *RunActor) forceSucceedCandidateCheckpoint(
 	ctx context.Context,
 	candidate resumeCheckpointCandidate,
+	older []resumeCheckpointCandidate,
 	addr string,
 	prior forceSucceedNodePrior,
 	allowUnverified bool,
@@ -474,8 +477,12 @@ func (a *RunActor) forceSucceedCandidateCheckpoint(
 	if !ok {
 		return forceSucceedCheckpoint{}, false, cause, nil, nil
 	}
-	verified := a.forceSucceedGatekeeperVerified(ctx, ref.BlobKey, ref.Seq, sha)
+	tree, proofErr := a.findCheckpointGatekeeperProof(ctx, ref, older, sha)
+	verified := tree != ""
 	if !verified && !allowUnverified {
+		if proofErr != nil {
+			return forceSucceedCheckpoint{}, false, "", nil, fmt.Errorf("%w: %w", ErrForceSucceedLookupTransient, proofErr)
+		}
 		return forceSucceedCheckpoint{}, false, "", &ForceSucceedNodeResp{
 			RunID: a.ID(), NodeAddr: addr, Status: prior.status, RunStatus: prior.runStatus,
 			CheckpointSeq: ref.Seq, CheckpointSHA: sha, GatekeeperVerified: false,
@@ -495,20 +502,66 @@ func (a *RunActor) forceSucceedCandidateCheckpoint(
 	}, true, "", nil, nil
 }
 
-func (a *RunActor) forceSucceedGatekeeperVerified(ctx context.Context, blobKey string, seq uint64, sha string) bool {
-	if a.opts.BlobStore == nil || strings.TrimSpace(blobKey) == "" || seq == 0 || sha == "" {
-		return false
+// Older lineage can prove the selected commit but cannot replace the selected
+// checkpoint. An unreadable witness is inconclusive unless another one proves it.
+func (a *RunActor) findCheckpointGatekeeperProof(ctx context.Context, ref resumeCheckpointRef, older []resumeCheckpointCandidate, sha string) (string, error) {
+	tree, firstErr := a.checkpointGatekeeperTree(ctx, ref, sha)
+	if tree != "" {
+		return tree, nil
 	}
-	reader, _, err := a.opts.BlobStore.Get(ctx, checkpoint.GatekeeperMarkerKey(blobKey), "")
+	for _, candidate := range older {
+		olderRef, record, valid, _, err := decodeResumeCheckpointCandidate(ctx, a.opts.BlobStore, candidate)
+		if valid {
+			commit, _, ok := checkpoint.ValidatePromotableRecord(record)
+			if ok && strings.EqualFold(commit, sha) {
+				tree, err = a.checkpointGatekeeperTree(ctx, olderRef, sha)
+				if tree != "" {
+					return tree, nil
+				}
+			}
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return "", firstErr
+}
+
+func (a *RunActor) checkpointGatekeeperTree(ctx context.Context, ref resumeCheckpointRef, sha string) (string, error) {
+	if ref.gatekeeperTree != "" {
+		return ref.gatekeeperTree, nil
+	}
+	if a.opts.BlobStore == nil || ref.BlobKey == "" || sha == "" {
+		return "", nil
+	}
+	key := checkpoint.GatekeeperMarkerKey(ref.BlobKey)
+	marker, err := readCheckpointGatekeeperMarker(ctx, a.opts.BlobStore, key)
 	if err != nil {
-		return false
+		if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrDigestMismatch) || errors.Is(err, blob.ErrInvalidKey) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read gatekeeper proof %s: %w", key, err)
 	}
-	data, readErr := io.ReadAll(io.LimitReader(reader, 64<<10))
-	_ = reader.Close()
-	if readErr != nil {
-		return false
+	if (marker.CheckpointSeq == ref.actorSeq || marker.CheckpointSeq == ref.Seq) &&
+		strings.EqualFold(strings.TrimSpace(marker.CheckpointSHA), sha) {
+		return strings.TrimSpace(marker.TreeSHA), nil
 	}
-	return checkpoint.GatekeeperVerificationMatches(data, seq, sha)
+	return "", nil
+}
+
+func readCheckpointGatekeeperMarker(ctx context.Context, store blob.Store, key string) (checkpoint.GatekeeperVerification, error) {
+	reader, _, err := store.Get(ctx, key, "")
+	if err != nil {
+		return checkpoint.GatekeeperVerification{}, err
+	}
+	defer func() { _ = reader.Close() }()
+	const maxMarkerBytes = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(reader, maxMarkerBytes+1))
+	if err != nil || len(data) > maxMarkerBytes {
+		return checkpoint.GatekeeperVerification{}, err
+	}
+	marker, _ := checkpoint.DecodeGatekeeperVerification(data)
+	return marker, nil
 }
 
 func (a *RunActor) prepareForceSucceedNode(

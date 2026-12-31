@@ -311,3 +311,28 @@ func issue195QCOpener(t *testing.T, round int, summary string, ids *[]string) fu
 		}}
 	}
 }
+
+func TestIssue197_RoundTwoRationaleEligibility(t *testing.T) {
+	t.Run("two_round_budget_freezes_round_two", func(t *testing.T) {
+		got := runIssue195(t, t.Context(), []string{issue195Original, issue195Changed}, 2)
+		assertIssue195Exhausted(t, got, 2)
+		assertIssue195OldBlockers(t, got, 2)
+		require.Len(t, got.calls, 1)
+		require.Equal(t, issue195Changed, got.verdicts[1].Summary)
+		require.Equal(t, "revise", got.verdicts[1].Decision)
+	})
+	t.Run("three_round_budget_freezes_after_round_two", func(t *testing.T) {
+		got := runIssue195(t, t.Context(), []string{issue195Original, issue195Changed, issue195Changed}, 2)
+		assertIssue195OldBlockers(t, got, 2)
+		require.Len(t, got.calls, 2)
+		require.Equal(t, 2, got.calls[1].Round)
+		require.ElementsMatch(t, got.ids, issue195IDs(got.calls[1].Issues))
+		require.Equal(t, runner.StatusSucceeded, got.outcome.Status)
+	})
+	t.Run("all_downgraded_at_single_round_budget", func(t *testing.T) {
+		got := runIssue195(t, t.Context(), []string{issue195Original}, 1)
+		require.Len(t, got.calls, 1)
+		require.Equal(t, runner.StatusSucceeded, got.outcome.Status)
+		require.Empty(t, got.ledger.OpenBlockerIssuesSnapshot())
+	})
+}

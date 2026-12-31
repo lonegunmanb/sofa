@@ -333,6 +333,12 @@ func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState,
 	if gkFail == nil {
 		st.gatekeeperResults = results
 		st.gatekeeperVerifiedTree = testedTree
+		r.rememberGatekeeperHead(ctx, st, testedTree)
+		if err := r.persistLatestCheckpointGatekeeperPass(ctx, st, testedTree); err != nil {
+			st.emitGatekeeper(harnessruntime.EventVerifierFailure, st.gatekeeperAttempt, err.Error())
+			outcome, failErr := failedOutcome(err)
+			return outcome, loopReturn, failErr
+		}
 		r.markCheckpointsMatchingTree(ctx, st, testedTree)
 		st.emitGatekeeper(harnessruntime.EventVerifierResult, st.gatekeeperAttempt, "gatekeeper passed")
 		return NodeOutcome{}, loopNext, nil

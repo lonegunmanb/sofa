@@ -1030,6 +1030,9 @@ func (s *runState) installCheckpointHelpers(ctx context.Context) {
 		if gateErr := s.runner.revertForbiddenPathsIfPresent(cctx, s.roots.workspaceDir, s.cfg.forbiddenPrefixes); gateErr != nil {
 			return checkpoint.CheckpointRecord{}, gateErr
 		}
+		if s.gatekeeperVerifiedTree != "" {
+			cctx = context.WithValue(cctx, checkpointTestedTreeKey{}, s.testedTreeProof(s.gatekeeperVerifiedTree))
+		}
 		rec, saveErr := s.ckptMgr.SaveCheckpoint(cctx, s.req.Epoch, s.roots.workspaceDir, s.roots.artifactsDir, s.req.Worker.WritablePaths, diary)
 		if saveErr != nil {
 			return rec, saveErr
