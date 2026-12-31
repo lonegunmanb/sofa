@@ -207,21 +207,6 @@ func activeProviderRefs(worker workerspec.Config) []cty.Value {
 	if rt := worker.QC.ReviseTriage; rt != nil && workerspec.BlockAddress(rt.ModelProvider) != "" {
 		refs = append(refs, rt.ModelProvider)
 	}
-	if worker.QC.ArbitratorConfig == nil || worker.QC.ArbitratorConfig.DuoReview == nil {
-		return refs
-	}
-	duo := worker.QC.ArbitratorConfig.DuoReview
-	for _, expert := range []struct {
-		ref cty.Value
-		set bool
-	}{
-		{ref: duo.Expert1.ModelProvider, set: duo.Expert1.ModelProviderSet},
-		{ref: duo.Expert2.ModelProvider, set: duo.Expert2.ModelProviderSet},
-	} {
-		if expert.set || extractBlockAddress(expert.ref) != "" {
-			refs = append(refs, expert.ref)
-		}
-	}
 	return refs
 }
 

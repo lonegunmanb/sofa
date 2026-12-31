@@ -24,8 +24,6 @@ const (
 	mountAliasQCRepros      = "qr"
 	mountAliasPlugin        = "pl"
 	mountAliasPreviousEpoch = "pe"
-	mountAliasExpert1Store  = "e1d"
-	mountAliasExpert2Store  = "e2d"
 )
 
 // containerMountSources holds the short, epoch-owned host bind sources used in place of the
@@ -46,8 +44,6 @@ type containerMountSources struct {
 	qcReprosDir      string
 	pluginSocketDir  string
 	previousEpochDir string
-	expert1Paths     expertRolePaths
-	expert2Paths     expertRolePaths
 }
 
 // prepareContainerMountSources creates a short worker-private directory of symlinks into the
@@ -92,8 +88,6 @@ func linkContainerMountSources(roots *runRoots, aliasRoot string, tcpPlugin bool
 		{&mounts.qcStoreDir, mountAliasQCStore, roots.qcStoreDir},
 		{&mounts.qcReprosDir, mountAliasQCRepros, roots.qcReprosDir},
 		{&mounts.previousEpochDir, mountAliasPreviousEpoch, roots.previousEpochDir},
-		{&mounts.expert1Paths.StoreDir, mountAliasExpert1Store, roots.expert1Paths.StoreDir},
-		{&mounts.expert2Paths.StoreDir, mountAliasExpert2Store, roots.expert2Paths.StoreDir},
 	}
 	if !tcpPlugin {
 		specs = append(specs, mountAliasSpec{&mounts.pluginSocketDir, mountAliasPlugin, roots.pluginSocketDir})
@@ -141,8 +135,6 @@ func linkRoleMountRoots(roots *runRoots, aliasRoot string) error {
 	}
 	if skillsRoot != "" {
 		mounts.skillsRoot = skillsRoot
-		mounts.expert1Paths.SkillsDir = filepath.Join(skillsRoot, NodeExpert1Role)
-		mounts.expert2Paths.SkillsDir = filepath.Join(skillsRoot, NodeExpert2Role)
 	}
 	toolsTarget := ""
 	if trimmed := strings.TrimSpace(roots.workToolsDir); trimmed != "" {
@@ -155,8 +147,6 @@ func linkRoleMountRoots(roots *runRoots, aliasRoot string) error {
 	if toolsRoot != "" {
 		mounts.workToolsDir = filepath.Join(toolsRoot, NodeWorkRole)
 		mounts.qcToolsDir = filepath.Join(toolsRoot, NodeQCRole)
-		mounts.expert1Paths.ToolsDir = filepath.Join(toolsRoot, NodeExpert1Role)
-		mounts.expert2Paths.ToolsDir = filepath.Join(toolsRoot, NodeExpert2Role)
 	}
 	toolIPCRoot, err := linkMountAlias(aliasRoot, mountAliasToolIPC, roots.toolIPCRoot)
 	if err != nil {
@@ -165,8 +155,6 @@ func linkRoleMountRoots(roots *runRoots, aliasRoot string) error {
 	if toolIPCRoot != "" {
 		mounts.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
 		mounts.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
-		mounts.expert1Paths.ToolIPCDir = filepath.Join(toolIPCRoot, NodeExpert1Role)
-		mounts.expert2Paths.ToolIPCDir = filepath.Join(toolIPCRoot, NodeExpert2Role)
 	}
 	return nil
 }

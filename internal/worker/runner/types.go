@@ -91,9 +91,6 @@ type NodeContainerTarget struct {
 	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host, which an isolated
 	// kernel (Kata MicroVM, gVisor Sentry) requires because it cannot forward host AF_UNIX.
 	UseTCPPlugin bool
-	// ExtraHostPluginPorts maps each extra container plugin port (19501/19502) to the host port the
-	// runtime published for it. It is only populated for hosts that publish plugin ports.
-	ExtraHostPluginPorts map[int]int
 	// HarnessMountByRole maps each node role to the deduplicated read-only harness mount
 	// directory inside the shared node container (for example /.sofa/harness/h0). It is
 	// populated for the dual-root node container layout.
@@ -109,14 +106,9 @@ type NodeContainerTarget struct {
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work
-// negotiation sessions, "qc" for read-only QC and QC negotiation sessions, and "expert1"/"expert2"
-// for the read-only expert reviews of duo_review arbitration.
+// negotiation sessions, and "qc" for read-only QC and QC negotiation sessions.
 func (t *NodeContainerTarget) Role(phase string) string {
 	switch {
-	case strings.HasPrefix(phase, NodeExpert1Role):
-		return NodeExpert1Role
-	case strings.HasPrefix(phase, NodeExpert2Role):
-		return NodeExpert2Role
 	case strings.HasPrefix(phase, "qc"):
 		return NodeQCRole
 	default:
@@ -301,8 +293,7 @@ func openNodeContainerLauncher(req SessionLaunchRequest, layout sandboxruntime.S
 		return nil, err
 	}
 	runtimeBin := backend.CLIBin
-	// Each role listens on its own container port, so work/qc and both experts can run at the
-	// same time without colliding on 19500.
+	// Work and QC share the node container plugin listener.
 	containerPort, roleHostPort, _ := req.NodeContainer.PluginPortForRole(req.NodeContainer.Role(req.Phase))
 	opener, err := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
 		RuntimeBin:          runtimeBin,
@@ -394,11 +385,6 @@ type NodeExecutionRequest struct {
 	// forwarded verbatim to the sandbox boundaries; empty keeps the unconstrained behaviour.
 	AllocatedDevices []sandboxspec.AllocatedDevice
 
-	// ArbitrationDirective carries the human ruling for a paused duo_review arbitration, so the next
-	// epoch can approve e2, adopt an expert plan, or rework with the human clarification.
-	ArbitrationDirective *ArbitrationResumeDirective
-	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
-	ArbitrationCompleted bool
 	// PreviousBaselineCheckpoints is the read-only baseline a rework replaced. It is never resumed
 	// automatically; the runner extracts the newest restorable candidate into a read-only reference.
 	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord
@@ -437,8 +423,7 @@ type NodeExecutionRequest struct {
 	PauseRequested func() bool `json:"-"`
 
 	// LiveSessions, when non-nil, receives the live Work and QC harness session records of this
-	// execution so a read-only sidecar ask can natively fork them. duo_review expert sessions are
-	// never registered.
+	// execution so a read-only sidecar ask can natively fork them.
 	LiveSessions *LiveSessionRegistry
 }
 

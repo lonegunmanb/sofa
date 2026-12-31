@@ -81,19 +81,6 @@ type nodeContainerStartParams struct {
 	// NestingEnv carries the dispatch-resolved container_nesting env_refs values for the
 	// nesting sidecar only.
 	NestingEnv map[string]string
-	// Expert1Harness and Expert2Harness configure the optional duo_review arbitration reviewers.
-	// They are nil unless the node runs an `arbitrator "duo_review"` block, and every Expert*Dir
-	// below is only mounted when it is non-empty.
-	Expert1Harness    *harnessspec.HarnessConfig
-	Expert1SkillsDir  string
-	Expert1ToolsDir   string
-	Expert1StoreDir   string
-	Expert1ToolIPCDir string
-	Expert2Harness    *harnessspec.HarnessConfig
-	Expert2SkillsDir  string
-	Expert2ToolsDir   string
-	Expert2StoreDir   string
-	Expert2ToolIPCDir string
 	// NibRORootDir and NibRWRootDir enable the dual security-domain root mount model when
 	// both are non-empty. They are the host roots of <execRoot>/sofa-ro and <execRoot>/sofa-rw.
 	NibRORootDir string
@@ -108,12 +95,6 @@ func (t *NodeContainerTarget) PluginPortForRole(role string) (containerPort int,
 		return 0, 0, false
 	}
 	switch role {
-	case NodeExpert1Role:
-		containerPort = ContainerExpert1PluginPort
-		hostPort = t.ExtraHostPluginPorts[containerPort]
-	case NodeExpert2Role:
-		containerPort = ContainerExpert2PluginPort
-		hostPort = t.ExtraHostPluginPorts[containerPort]
 	case NodeWorkRole, NodeQCRole:
 		containerPort = sandboxruntime.ContainerPluginPort
 		hostPort = t.HostPluginPort
@@ -151,22 +132,9 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, err
 	}
 
-	expert1HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert1Harness, NodeExpert1Role,
-		p.Expert1SkillsDir, p.Expert1ToolsDir, p.Expert1StoreDir, p.Expert1ToolIPCDir)
-	if err != nil {
-		return nil, err
-	}
-	expert2HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert2Harness, NodeExpert2Role,
-		p.Expert2SkillsDir, p.Expert2ToolsDir, p.Expert2StoreDir, p.Expert2ToolIPCDir)
-	if err != nil {
-		return nil, err
-	}
-
 	harnessMounts, harnessMountByRole, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
 		{Role: NodeWorkRole, HostDir: workHarnessDir},
 		{Role: NodeQCRole, HostDir: qcHarnessDir},
-		{Role: NodeExpert1Role, HostDir: expert1HarnessDir},
-		{Role: NodeExpert2Role, HostDir: expert2HarnessDir},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: deduplicate harness mounts: %w", err)
@@ -176,7 +144,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, err
 	}
 
-	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
+	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort)
 	applyLLMProxyToNodeContainer(&spec, nodeContainerProxyInfo(engine))
 	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, nodeContainerTLSRoot(engine))
 	if err != nil {
@@ -201,8 +169,6 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		PluginSocketDir: nodeContainerDialSocketDir(p, publishPluginPort, pluginSocketDir),
 		HostPluginPort:  handle.HostPluginPort,
 		UseTCPPlugin:    publishPluginPort,
-
-		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
 	}
 	if strings.TrimSpace(p.NibRORootDir) != "" && strings.TrimSpace(p.NibRWRootDir) != "" {
 		target.HarnessMountByRole = harnessMountByRole
@@ -283,7 +249,6 @@ func newNodeContainerSpec(
 	p nodeContainerStartParams,
 	workHarnessDir, qcHarnessDir, pluginSocketDir string,
 	publishPluginPort bool,
-	expert1HarnessDir, expert2HarnessDir string,
 ) sandboxruntime.ManagedContainerSpec {
 	sofaSpec := SofaNodeContainerSpec{
 		Sandbox:              p.Sandbox,
@@ -311,56 +276,10 @@ func newNodeContainerSpec(
 		NestingStorageVolume: p.NestingStorageVolume,
 		NestingEnv:           p.NestingEnv,
 		AllocatedDevices:     p.Req.AllocatedDevices,
-
-		Expert1HarnessDir:      expert1HarnessDir,
-		Expert1SkillsDir:       p.Expert1SkillsDir,
-		Expert1ToolsDir:        p.Expert1ToolsDir,
-		Expert1SessionStoreDir: p.Expert1StoreDir,
-		Expert1ToolIPCDir:      p.Expert1ToolIPCDir,
-		Expert2HarnessDir:      expert2HarnessDir,
-		Expert2SkillsDir:       p.Expert2SkillsDir,
-		Expert2ToolsDir:        p.Expert2ToolsDir,
-		Expert2SessionStoreDir: p.Expert2StoreDir,
-		Expert2ToolIPCDir:      p.Expert2ToolIPCDir,
-		SofaRORootDir:          p.NibRORootDir,
-		SofaRWRootDir:          p.NibRWRootDir,
-	}
-	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
-		// The experts run concurrently with work/qc, so each needs its own loopback port.
-		sofaSpec.ExtraPluginPorts = []int{
-			ContainerExpert1PluginPort,
-			ContainerExpert2PluginPort,
-		}
+		SofaRORootDir:        p.NibRORootDir,
+		SofaRWRootDir:        p.NibRWRootDir,
 	}
 	return BuildManagedContainerSpec(sofaSpec)
-}
-
-// prepareExpertNodeRole prepares the optional harness of one duo_review expert and makes sure its
-// role trees exist, because a read-only bind mount cannot be created by the container runtime. The
-// tool-ipc root is widened to 0711 so a non-root container user can traverse it without being able
-// to enumerate the other roles' results.
-func (r *WorkerRunner) prepareExpertNodeRole(ctx context.Context, p nodeContainerStartParams, cfg *harnessspec.HarnessConfig, role string, skillsDir, toolsDir, storeDir, toolIPCDir string) (string, error) {
-	if cfg == nil {
-		return "", nil
-	}
-	harnessDir, err := prepareNodeHarnessDir(ctx, *cfg, p.Platform, p.Req.PluginResolveOpts)
-	if err != nil {
-		return "", err
-	}
-	for _, dir := range []string{skillsDir, toolsDir, storeDir, toolIPCDir} {
-		if strings.TrimSpace(dir) == "" {
-			continue
-		}
-		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-			return "", fmt.Errorf("worker runner: create %s role dir %q: %w", role, dir, mkErr)
-		}
-	}
-	if strings.TrimSpace(toolIPCDir) != "" {
-		if chmodErr := os.Chmod(toolIPCDir, 0o711); chmodErr != nil { //nolint:gosec // G302: 0711 tool-ipc root lets non-root container users traverse without listing
-			return "", fmt.Errorf("worker runner: prepare %s tool ipc dir %q: %w", role, toolIPCDir, chmodErr)
-		}
-	}
-	return harnessDir, nil
 }
 
 // shortNodePluginSocketDir returns a short, private host pathname that resolves to the epoch-owned

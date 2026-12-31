@@ -9,7 +9,6 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -32,7 +31,6 @@ const (
 var (
 	qcAllowedAttrs = map[string]struct{}{
 		"criteria":                  {},
-		"arbitrator":                {},
 		"harness":                   {},
 		"model_provider":            {},
 		"model":                     {},
@@ -193,9 +191,6 @@ type QCConfig struct {
 	MaxQCNegotiationRoundsSet bool
 	MaxGatekeeperReworks      int
 	MaxGatekeeperReworksSet   bool
-	Arbitrator                cty.Value
-	ArbitratorAddr            string
-	ArbitratorConfig          *arbitratorspec.ArbitratorConfig
 	Gatekeepers               []GatekeeperConfig
 	ToolIDs                   []string
 	ToolCallQuota             map[string]int
@@ -228,10 +223,6 @@ func (q QCConfig) Clone() QCConfig {
 	if q.ReviseTriage != nil {
 		cloned.ReviseTriage = q.ReviseTriage.Clone()
 	}
-	if q.ArbitratorConfig != nil {
-		snapshot := q.ArbitratorConfig.Clone()
-		cloned.ArbitratorConfig = &snapshot
-	}
 	return cloned
 }
 
@@ -256,9 +247,6 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		return QCConfig{}, err
 	}
 	if err := decodeQCContextWindow(block, ctx, &result); err != nil {
-		return QCConfig{}, err
-	}
-	if err := decodeQCArbitratorField(block, ctx, deferred, &result); err != nil {
 		return QCConfig{}, err
 	}
 	if err := decodeQCGatekeeperReworks(block, ctx, &result); err != nil {
@@ -390,24 +378,6 @@ func decodeQCContextWindow(block *golden.HclBlock, ctx *hcl.EvalContext, result 
 		result.AutoCompactTokenLimitSet = true
 	}
 	return validateAutoCompactLimit(result.ContextWindow, result.AutoCompactTokenLimit, "qc")
-}
-
-func decodeQCArbitratorField(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, result *QCConfig) error {
-	arbitratorVal, arbitratorAddr, hasArbitrator, err := decodeQCArbitrator(block, ctx, deferred)
-	if err != nil {
-		return err
-	}
-	result.Arbitrator = arbitratorVal
-	result.ArbitratorAddr = arbitratorAddr
-	if !hasArbitrator {
-		return nil
-	}
-	if snapshot, ok := LookupArbitratorConfig(ctx, arbitratorAddr); ok {
-		result.ArbitratorConfig = snapshot
-	} else {
-		result.ArbitratorConfig = &arbitratorspec.ArbitratorConfig{Address: arbitratorAddr}
-	}
-	return nil
 }
 
 func decodeQCGatekeeperReworks(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
@@ -575,7 +545,7 @@ func decodeQCNestedSettings(
 
 // decodeQCReviseTriage decodes the optional `qc { revise_triage { ... } }` nested block.
 // Unknown attribute values defer evaluation to apply time; an unknown model_provider mirrors
-// decodeQCArbitrator and marks the whole worker deferred.
+// the worker block reference decoding and marks the whole worker deferred.
 func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (*QCReviseTriageSpec, error) {
 	if len(block.Labels) != 0 {
 		return nil, fail("qc revise_triage block does not accept labels")
@@ -739,88 +709,6 @@ func (d *reviseTriageDecoder) decodeProvider(dst *cty.Value, set *bool) error {
 	return nil
 }
 
-// decodeQCArbitrator decodes the optional `arbitrator` reference from its already-evaluated
-// cty object. The AST expression is deliberately never inspected: dynamic_worker and
-// serialized_worker elements are re-bound to synthetic `__sofa_leaf_N` variables, so only the
-// resolved object (carrying `kind` and `address`) proves the target block family.
-func decodeQCArbitrator(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (cty.Value, string, bool, error) {
-	attr, ok := block.Attributes()["arbitrator"]
-	if !ok {
-		return cty.NullVal(cty.EmptyObject), "", false, nil
-	}
-	value, diags := attr.Expr.Value(ctx)
-	if diags.HasErrors() {
-		return cty.NilVal, "", false, diags
-	}
-	unmarked, _ := value.UnmarkDeep()
-	if unmarked == cty.NilVal || unmarked.IsNull() {
-		return cty.NullVal(cty.EmptyObject), "", false, nil
-	}
-	if !unmarked.IsKnown() {
-		if deferred != nil {
-			*deferred = true
-			return cty.NullVal(cty.EmptyObject), "", false, nil
-		}
-		return cty.NilVal, "", false, fail("qc arbitrator must reference an arbitrator block")
-	}
-	addr, err := ArbitratorReferenceAddress(unmarked)
-	if err != nil {
-		return cty.NilVal, "", false, err
-	}
-	return value, addr, true, nil
-}
-
-// ArbitratorReferenceAddress validates that an evaluated cty value is a real
-// `arbitrator "<type>" "<name>"` reference and returns its three-segment address.
-func ArbitratorReferenceAddress(val cty.Value) (string, error) {
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.Type().IsObjectType() {
-		return "", fail("qc arbitrator must reference an arbitrator block")
-	}
-	if !unmarked.Type().HasAttribute("kind") || !unmarked.Type().HasAttribute("address") {
-		return "", fail("qc arbitrator must reference an arbitrator block")
-	}
-	kind := unmarked.GetAttr("kind")
-	addr := unmarked.GetAttr("address")
-	if !kind.IsKnown() || kind.IsNull() || !kind.Type().Equals(cty.String) || kind.AsString() != arbitratorspec.Kind {
-		return "", fail("qc arbitrator must reference an arbitrator block")
-	}
-	if !addr.IsKnown() || addr.IsNull() || !addr.Type().Equals(cty.String) || strings.TrimSpace(addr.AsString()) == "" {
-		return "", fail("qc arbitrator must reference an arbitrator block")
-	}
-	return addr.AsString(), nil
-}
-
-// hasNonEmptyQCCriteria reports whether qc.criteria holds at least one entry.
-func hasNonEmptyQCCriteria(criteria cty.Value) bool {
-	unmarked, _ := criteria.UnmarkDeep()
-	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() {
-		return false
-	}
-	if !unmarked.Type().IsMapType() && !unmarked.Type().IsObjectType() {
-		return false
-	}
-	return unmarked.LengthInt() > 0
-}
-
-// EffectiveQCArbitratorHarnessModel resolves the (harness name, model) pair that the
-// duo-review heterogeneity gate compares, inheriting both members from the owning worker
-// when qc omits them.
-func EffectiveQCArbitratorHarnessModel(qc *QCConfig, workerHarness cty.Value, workerModel string) (string, string) {
-	harnessName := ReferenceName(workerHarness)
-	model := strings.TrimSpace(workerModel)
-	if qc == nil {
-		return harnessName, model
-	}
-	if name := ReferenceName(qc.Harness); name != "" {
-		harnessName = name
-	}
-	if trimmed := strings.TrimSpace(qc.Model); trimmed != "" {
-		model = trimmed
-	}
-	return harnessName, model
-}
-
 func optionalNonNegativeIntList(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) ([]int, error) {
 	attr, ok := block.Attributes()[name]
 	if !ok {
@@ -879,294 +767,4 @@ func ReferenceName(val cty.Value) string {
 		}
 	}
 	return ""
-}
-
-// ValidateQCArbitrator validates all cross-block invariants when qc.ArbitratorConfig != nil.
-// effectiveQCHarness and effectiveQCModel are the resolved harness name and model of QC
-// (inheriting from owning worker when omitted on qc).
-func ValidateQCArbitrator(scope string, effectiveQCHarness, effectiveQCModel string, qc *QCConfig) error {
-	if qc == nil || qc.ArbitratorConfig == nil {
-		return nil
-	}
-	if qc.MaxQCNegotiationRoundsSet && qc.MaxQCNegotiationRounds > 0 {
-		return fmt.Errorf("%s: qc max_qc_negotiation_rounds must be 0 or omitted when arbitrator is configured", scope)
-	}
-	if !qc.MaxQCNegotiationRoundsSet {
-		qc.MaxQCNegotiationRounds = 0
-	}
-	if !hasNonEmptyQCCriteria(qc.Criteria) {
-		return fmt.Errorf("%s: qc arbitrator requires non-empty qc criteria", scope)
-	}
-	duo := qc.ArbitratorConfig.DuoReview
-	if duo == nil {
-		return nil
-	}
-	if duo.MaxArbitrations < 1 {
-		return fmt.Errorf("%s: qc arbitrator %q max_arbitrations must be a positive integer", scope, qc.ArbitratorConfig.Address)
-	}
-	if qc.MaxQCRounds < duo.TriggerAfterRound+1 {
-		return fmt.Errorf(
-			"%s: qc max_qc_rounds (%d) must be at least trigger_after_round + 1 (%d) when arbitrator is configured",
-			scope, qc.MaxQCRounds, duo.TriggerAfterRound+1,
-		)
-	}
-	address := qc.ArbitratorConfig.Address
-	qcPair := [2]string{strings.TrimSpace(effectiveQCHarness), strings.TrimSpace(effectiveQCModel)}
-	expert1 := [2]string{strings.TrimSpace(duo.Expert1.HarnessName), strings.TrimSpace(duo.Expert1.Model)}
-	expert2 := [2]string{strings.TrimSpace(duo.Expert2.HarnessName), strings.TrimSpace(duo.Expert2.Model)}
-	if qcPair == expert1 {
-		return fmt.Errorf(
-			"%s: qc arbitrator %q expert1 (%s, %s) must differ from qc (%s, %s)",
-			scope, address, expert1[0], expert1[1], qcPair[0], qcPair[1],
-		)
-	}
-	if qcPair == expert2 {
-		return fmt.Errorf(
-			"%s: qc arbitrator %q expert2 (%s, %s) must differ from qc (%s, %s)",
-			scope, address, expert2[0], expert2[1], qcPair[0], qcPair[1],
-		)
-	}
-	if expert1 == expert2 {
-		return fmt.Errorf(
-			"%s: qc arbitrator %q expert1 and expert2 must not use identical (harness, model): (%s, %s)",
-			scope, address, expert1[0], expert1[1],
-		)
-	}
-	return nil
-}
-
-// LookupArbitratorConfig resolves `arbitrator.<type>.<name>` from an already-built
-// evaluation context (planner or applyeval) into its inline snapshot.
-func LookupArbitratorConfig(ctx *hcl.EvalContext, addr string) (*arbitratorspec.ArbitratorConfig, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	parts := strings.Split(strings.TrimSpace(addr), ".")
-	if len(parts) != 3 || parts[0] != arbitratorspec.Kind {
-		return nil, false
-	}
-	root, ok := lookupEvalVariable(ctx, arbitratorspec.Kind)
-	if !ok {
-		return nil, false
-	}
-	rootUnmarked, _ := root.UnmarkDeep()
-	if rootUnmarked == cty.NilVal || rootUnmarked.IsNull() || !rootUnmarked.IsKnown() || !rootUnmarked.Type().IsObjectType() {
-		return nil, false
-	}
-	if !rootUnmarked.Type().HasAttribute(parts[1]) {
-		return nil, false
-	}
-	typeRaw := rootUnmarked.GetAttr(parts[1])
-	typeVal, _ := typeRaw.UnmarkDeep()
-	if typeVal == cty.NilVal || typeVal.IsNull() || !typeVal.IsKnown() || !typeVal.Type().IsObjectType() {
-		return nil, false
-	}
-	if !typeVal.Type().HasAttribute(parts[2]) {
-		return nil, false
-	}
-	snapshotRaw := typeVal.GetAttr(parts[2])
-	snapshot, _ := snapshotRaw.UnmarkDeep()
-	cfg, err := DecodeArbitratorConfigValue("qc arbitrator "+addr, snapshot)
-	if err != nil {
-		return nil, false
-	}
-	// `ArbitratorBlock.Values()` only publishes `{address, kind, type, name}` during plan-time
-	// expression evaluation, so a context lookup can yield a snapshot without any expert
-	// detail. Such a value is not a usable snapshot: callers must fall back to the module
-	// registry (plan time) or the exported `arbitrator_config` (apply time).
-	if cfg.DuoReview == nil || (strings.TrimSpace(cfg.DuoReview.Expert1.Model) == "" && strings.TrimSpace(cfg.DuoReview.Expert2.Model) == "") {
-		return nil, false
-	}
-	return cfg, true
-}
-
-// DecodeArbitratorConfigValue decodes an inline `qc.arbitrator_config` snapshot back into the
-// plan-time ArbitratorConfig. Retry overrides are intentionally not decoded here: the duo
-// validation and runtime binding only need the experts' (harness, model) and round budget.
-func DecodeArbitratorConfigValue(scope string, val cty.Value) (*arbitratorspec.ArbitratorConfig, error) {
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
-		return nil, fmt.Errorf("%s must be a known object", scope)
-	}
-	address := strings.TrimSpace(stringAttrOr(unmarked, "address", ""))
-	if address == "" {
-		return nil, fmt.Errorf("%s address is required", scope)
-	}
-	parts := strings.Split(address, ".")
-	cfg := &arbitratorspec.ArbitratorConfig{
-		Address: address,
-		Type:    stringAttrOr(unmarked, "type", ""),
-		Name:    stringAttrOr(unmarked, "name", ""),
-	}
-	if cfg.Type == "" && len(parts) == 3 {
-		cfg.Type = parts[1]
-	}
-	if cfg.Name == "" && len(parts) == 3 {
-		cfg.Name = parts[2]
-	}
-	duo := arbitratorspec.DuoReviewConfig{
-		TriggerAfterRound:             arbitratorspec.DefaultTriggerAfterRound,
-		MaxArbitrations:               arbitratorspec.DefaultMaxArbitrations,
-		FreshQCAfterArbitration:       arbitratorspec.DefaultFreshQCAfterArbitration,
-		RequireHumanConfirmOnOverride: arbitratorspec.DefaultRequireHumanOnOverride,
-	}
-	if n, ok := intAttr(unmarked, "trigger_after_round"); ok {
-		duo.TriggerAfterRound = n
-	}
-	if n, ok := intAttr(unmarked, "max_arbitrations"); ok {
-		duo.MaxArbitrations = n
-	}
-	if b, ok := boolAttr(unmarked, "fresh_qc_after_arbitration"); ok {
-		duo.FreshQCAfterArbitration = b
-	}
-	if b, ok := boolAttr(unmarked, "require_human_confirm_on_override"); ok {
-		duo.RequireHumanConfirmOnOverride = b
-	}
-	if expertVal, ok := objectAttr(unmarked, "expert1"); ok {
-		duo.Expert1 = DecodeExpertConfigValue(scope+" expert1", expertVal)
-	}
-	if expertVal, ok := objectAttr(unmarked, "expert2"); ok {
-		duo.Expert2 = DecodeExpertConfigValue(scope+" expert2", expertVal)
-	}
-	cfg.DuoReview = &duo
-	return cfg, nil
-}
-
-// DecodeExpertConfigValue decodes one read-only expert snapshot from cty.
-func DecodeExpertConfigValue(scope string, val cty.Value) arbitratorspec.ExpertConfig {
-	unmarked, _ := val.UnmarkDeep()
-	expert := arbitratorspec.ExpertConfig{
-		Harness:       cty.NullVal(cty.EmptyObject),
-		ModelProvider: cty.NullVal(cty.EmptyObject),
-	}
-	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
-		return expert
-	}
-	if harness, ok := objectAttr(unmarked, "harness"); ok {
-		expert.Harness = harness
-	}
-	expert.HarnessName = strings.TrimSpace(stringAttrOr(unmarked, "harness_name", ""))
-	if expert.HarnessName == "" {
-		expert.HarnessName = ReferenceName(expert.Harness)
-	}
-	if providerVal, ok := objectAttr(unmarked, "model_provider"); ok {
-		expert.ModelProvider = providerVal
-	}
-	if b, ok := boolAttr(unmarked, "model_provider_set"); ok {
-		expert.ModelProviderSet = b
-	}
-	expert.Model = stringAttrOr(unmarked, "model", "")
-	expert.Profile = stringAttrOr(unmarked, "profile", "")
-	expert.ReasoningEffort = stringAttrOr(unmarked, "reasoning_effort", "")
-	expert.Permission = stringAttrOr(unmarked, "permission", "")
-	expert.ToolIDs = stringListAttr(unmarked, "tool_ids")
-	expert.ToolCallQuota = intMapAttr(unmarked, "tool_call_quota")
-	expert.AllowedTools = stringListAttr(unmarked, "allowed_tools")
-	expert.DisallowedTools = stringListAttr(unmarked, "disallowed_tools")
-	expert.SkillDirectories = stringListAttr(unmarked, "skill_directories")
-	expert.Skills = stringListAttr(unmarked, "skills")
-	expert.DisabledSkills = stringListAttr(unmarked, "disabled_skills")
-	return expert
-}
-
-func stringAttrOr(obj cty.Value, name, fallback string) string {
-	val, ok := objectAttr(obj, name)
-	if !ok {
-		return fallback
-	}
-	if !val.IsKnown() || val.IsNull() || !val.Type().Equals(cty.String) {
-		return fallback
-	}
-	return val.AsString()
-}
-
-func intAttr(obj cty.Value, name string) (int, bool) {
-	val, ok := objectAttr(obj, name)
-	if !ok || !val.IsKnown() || val.IsNull() || !val.Type().Equals(cty.Number) {
-		return 0, false
-	}
-	n, err := ctyToWholeInt(val, name)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-func boolAttr(obj cty.Value, name string) (bool, bool) {
-	val, ok := objectAttr(obj, name)
-	if !ok || !val.IsKnown() || val.IsNull() || !val.Type().Equals(cty.Bool) {
-		return false, false
-	}
-	return val.True(), true
-}
-
-func stringListAttr(obj cty.Value, name string) []string {
-	val, ok := objectAttr(obj, name)
-	if !ok || !val.IsKnown() || val.IsNull() {
-		return nil
-	}
-	if !val.Type().IsListType() && !val.Type().IsSetType() && !val.Type().IsTupleType() {
-		return nil
-	}
-	out := make([]string, 0, val.LengthInt())
-	for iterator := val.ElementIterator(); iterator.Next(); {
-		_, elem := iterator.Element()
-		if !elem.IsKnown() || elem.IsNull() || !elem.Type().Equals(cty.String) {
-			continue
-		}
-		out = append(out, elem.AsString())
-	}
-	return out
-}
-
-func intMapAttr(obj cty.Value, name string) map[string]int {
-	val, ok := objectAttr(obj, name)
-	if !ok || !val.IsKnown() || val.IsNull() || !val.Type().IsMapType() {
-		return nil
-	}
-	out := make(map[string]int, val.LengthInt())
-	for iterator := val.ElementIterator(); iterator.Next(); {
-		key, elem := iterator.Element()
-		if !elem.IsKnown() || elem.IsNull() || !elem.Type().Equals(cty.Number) {
-			continue
-		}
-		n, err := ctyToWholeInt(elem, name)
-		if err != nil {
-			continue
-		}
-		out[key.AsString()] = n
-	}
-	return out
-}
-
-// validatePlannedQCArbitrator resolves the referenced arbitrator snapshot and enforces the
-// five frozen duo-review invariants. Deferred workers are validated at apply time instead,
-// because their planned QC may still carry unknown values.
-func (w *WorkerBlock) validatePlannedQCArbitrator(reg ModuleRegistry) error {
-	if reg == nil || w.planned.QC == nil {
-		return nil
-	}
-	if w.planned.DeferredExpression != "" {
-		return nil
-	}
-	return ValidateWorkerQCArbitrator(w.planned, reg)
-}
-
-// ValidateWorkerQCArbitrator resolves qc.arbitrator_config through the registry (when it is
-// not inlined yet) and validates the duo-review invariants against the owning worker config.
-func ValidateWorkerQCArbitrator(worker Config, reg ModuleRegistry) error {
-	qc := worker.QC
-	if qc == nil || qc.ArbitratorAddr == "" {
-		return nil
-	}
-	if reg != nil && (qc.ArbitratorConfig == nil || qc.ArbitratorConfig.DuoReview == nil) {
-		cfg, ok := reg.LookupArbitrator(qc.ArbitratorAddr)
-		if !ok {
-			return fail("qc arbitrator %q is not declared", qc.ArbitratorAddr)
-		}
-		snapshot := cfg.Clone()
-		qc.ArbitratorConfig = &snapshot
-	}
-	harnessName, model := EffectiveQCArbitratorHarnessModel(qc, worker.Harness, worker.Model)
-	return ValidateQCArbitrator("worker", harnessName, model, qc)
 }

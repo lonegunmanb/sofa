@@ -3220,12 +3220,10 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
 				seedPlanNodesRecursive(st, n.Module.Plan, canon)
 			}
-		case "action", "trap", "arbitrator":
+		case "action", "trap":
 			// action and trap blocks are pure declarative resources (Stage 5 slice 050 §3.1 and
 			// slice 051 §3.2): they never own a nodeStateRecord or a NodeActor and are only
 			// executed through the `after` chain of a worker/dynamic_worker/merge host.
-			// arbitrator blocks are declarative protocol resources too (Stage 10 slice 152):
-			// they are consumed by qc bindings, never scheduled on their own.
 		}
 	}
 }
@@ -6171,7 +6169,7 @@ func (a *RunActor) reconcileOnePlanNode(scope *reconcileScope, n plan.NodeSpec, 
 		return a.reconcileDynamicWorkerNodeLocked(scope, n, canon)
 	case "serialized_worker":
 		return a.reconcileSerializedWorkerNodeLocked(scope, n, canon)
-	case "action", "trap", "arbitrator":
+	case "action", "trap":
 		// Declarative only: no top-level dispatch, see seedPlanNodesRecursive. A trap step is
 		// suspended from planAfterStepDispatchesLocked instead.
 		return nil
@@ -14617,7 +14615,7 @@ func (w *exprRefWalker) expandLocal(tr hcl.Traversal) {
 }
 
 // exprBlockAddr returns the block address a static traversal references. Roots that address
-// two-label blocks (action, trap, arbitrator) join both label segments; every other root keeps
+// two-label blocks (action, trap) join both label segments; every other root keeps
 // the historical single attribute segment. Steps after the block address (indices or output
 // attributes) are ignored.
 func exprBlockAddr(tr hcl.Traversal) (string, bool) {
@@ -14630,7 +14628,7 @@ func exprBlockAddr(tr hcl.Traversal) (string, bool) {
 		return "", false
 	}
 	switch root {
-	case "action", "trap", "arbitrator":
+	case "action", "trap":
 		if len(tr) < 3 {
 			return "", false
 		}
@@ -14854,11 +14852,10 @@ func areLocalDepsSucceeded(
 
 func isLocalDepSucceeded(st *persistedRunState, depNode plan.NodeSpec, modulePrefix string) bool {
 	switch depNode.Kind {
-	// `action`, `trap`, and `arbitrator` blocks are pure declarative resources: they never own a
-	// node record, so a dependency on one is always satisfied (Stage 5 slices 050 §3.1 and 051
-	// §3.2, Stage 10 slice 152). A trap after step gates its own host through the host's `after`
-	// chain instead.
-	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve", "action", "trap", "arbitrator":
+	// `action` and `trap` blocks are pure declarative resources: they never own a node record, so a
+	// dependency on one is always satisfied (Stage 5 slices 050 §3.1 and 051 §3.2). A trap after
+	// step gates its own host through the host's `after` chain instead.
+	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve", "action", "trap":
 		return true
 	default:
 		rec := st.Nodes[canonicalForNode(depNode, modulePrefix)]

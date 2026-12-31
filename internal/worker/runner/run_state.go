@@ -14,7 +14,6 @@ import (
 	goruntime "runtime"
 
 	"github.com/google/uuid"
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	internalharness "github.com/lonegunmanb/sofa/internal/harness"
@@ -60,7 +59,6 @@ type runConfig struct {
 	workProvider      provider.Config
 	hasWorkProvider   bool
 	workRetry         provider.RetryPolicy
-	duo               *arbitratorspec.DuoReviewConfig
 	workIsHost        bool
 	qcIsHost          bool
 	hostGit           hostWorkspaceGit
@@ -92,8 +90,6 @@ type runRoots struct {
 	workToolIPCDir      string
 	qcToolIPCDir        string
 	qcReprosDir         string
-	expert1Paths        expertRolePaths
-	expert2Paths        expertRolePaths
 }
 
 type runCleanup struct {
@@ -171,8 +167,6 @@ type runState struct {
 
 	baseSHA               string
 	recErr                error
-	directive             *ArbitrationResumeDirective
-	approveE2             bool
 	restoredCheckpointSeq uint64
 	// recoveredPedanticCircuit* carry the QC circuit-breaker state embedded in the restored
 	// checkpoint record so a replacement with a fresh control plane does not lose it.
@@ -184,12 +178,7 @@ type runState struct {
 	recentDiaries                []session.TimelineCheckpoint
 	recentDiarySeq               uint64
 
-	arbitrationExecuted         bool
-	forceFreshNextQC            bool
-	resumeRound                 int
-	resumeArbitrationWorkPrompt string
-	freshQCHumanDecision        string
-	freshQCHumanPlan            string
+	resumeRound int
 
 	bootstrapConversation []session.ConversationEntry
 	bootstrapUnreplied    int
@@ -200,9 +189,7 @@ type runState struct {
 	saveCheckpoint   func(context.Context, session.DiaryInput) (checkpoint.CheckpointRecord, error)
 	handoffRecover   func(context.Context, []string) error
 
-	nodeContainer   *NodeContainerTarget
-	expert1Resolved *resolvedDuoReviewExpert
-	expert2Resolved *resolvedDuoReviewExpert
+	nodeContainer *NodeContainerTarget
 
 	workBindings      []toolruntime.ToolBinding
 	workGoTools       []plan.ToolSpec
@@ -226,7 +213,6 @@ type runState struct {
 	lastDiary         *session.DiaryInput
 	resultJSON        json.RawMessage
 	reworkPrompt      string
-	stripRepairHints  bool
 	gatekeeperResults []GatekeeperRunResult
 	// gatekeeperVerifiedTree is the Git tree object SHA of the exact trusted worktree the last
 	// passing gatekeeper run tested. Empty means no proven tree hashes; markers are never written.
@@ -334,7 +320,6 @@ func (r *WorkerRunner) resolveRunConfig(ctx context.Context, req NodeExecutionRe
 		workProvider:      workProvider,
 		hasWorkProvider:   hasWorkProvider,
 		workRetry:         workRetry,
-		duo:               duoReviewConfig(req.Worker.QC),
 		workIsHost:        sandboxspec.HostRuntime == workSandbox.Runtime,
 		forbiddenPrefixes: forbiddenPrefixesForPhases(sandboxspec.HostRuntime == workSandbox.Runtime),
 		nestingActive:     workSandbox.ContainerNesting != nil,
@@ -413,10 +398,6 @@ func computeContainerRunRoots(roots *runRoots, cfg *runConfig) {
 	roots.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
 	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
 	roots.qcReprosDir = filepath.Join(sofaRW, "qc-repros")
-	if cfg.duo != nil {
-		roots.expert1Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
-		roots.expert2Paths = expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert2Role)
-	}
 }
 
 func computeHostRunRoots(roots *runRoots, req NodeExecutionRequest, cfg *runConfig) {
@@ -442,10 +423,6 @@ func computeHostRunRoots(roots *runRoots, req NodeExecutionRequest, cfg *runConf
 	roots.workToolIPCDir = filepath.Join(toolIPCRoot, NodeWorkRole)
 	roots.qcToolIPCDir = filepath.Join(toolIPCRoot, NodeQCRole)
 	roots.qcReprosDir = filepath.Join(execRoot, "qc-repros")
-	if cfg.duo != nil {
-		roots.expert1Paths = expertRolePathsFor(execRoot, NodeExpert1Role)
-		roots.expert2Paths = expertRolePathsFor(execRoot, NodeExpert2Role)
-	}
 }
 
 func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
@@ -457,11 +434,6 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 	dirs := []string{roots.workStoreDir, roots.qcStoreDir, roots.workToolsDir, roots.qcToolsDir, roots.toolIPCRoot, roots.workToolIPCDir, roots.qcToolIPCDir}
 	if strings.TrimSpace(roots.qcReprosDir) != "" {
 		dirs = append(dirs, roots.qcReprosDir)
-	}
-	if cfg.duo != nil {
-		for _, paths := range []expertRolePaths{roots.expert1Paths, roots.expert2Paths} {
-			dirs = append(dirs, paths.StoreDir, paths.ToolsDir, paths.SkillsDir, paths.ToolIPCDir)
-		}
 	}
 	switch {
 	case !cfg.workIsHost:
@@ -483,9 +455,6 @@ func createRunRootDirs(roots *runRoots, cfg *runConfig) error {
 		return nil
 	}
 	ipcDirs := []string{roots.toolIPCRoot, roots.workToolIPCDir, roots.qcToolIPCDir}
-	if cfg.duo != nil {
-		ipcDirs = append(ipcDirs, roots.expert1Paths.ToolIPCDir, roots.expert2Paths.ToolIPCDir)
-	}
 	for _, dir := range ipcDirs {
 		if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil { //nolint:gosec // G302: 0711 tool-ipc root lets non-root container users traverse without listing
 			return fmt.Errorf("prepare tool ipc dir %q: %w", dir, chmodErr)
@@ -589,9 +558,6 @@ func (r *WorkerRunner) prepareRunState(ctx context.Context, req NodeExecutionReq
 	if err := r.restoreQCLedgerSnapshot(ctx, st); err != nil {
 		return nil, err
 	}
-	if err := r.applyResumeDirective(ctx, req, st); err != nil {
-		return nil, err
-	}
 	applyResumeQCBudget(st, req)
 	st.initRecoveredQCPrompt()
 	if err := r.loadBootstrapTimeline(ctx, req, st); err != nil {
@@ -653,30 +619,7 @@ func (s *runState) initQCLedger() error {
 
 func (r *WorkerRunner) recoverRunCheckpoint(ctx context.Context, req NodeExecutionRequest, st *runState) error {
 	st.baseSHA = strings.TrimSpace(req.BaseSHA)
-	st.directive = req.ArbitrationDirective
-	st.approveE2 = st.directive != nil && st.directive.Action == ArbitrationDirectiveApproveE2
-	var recRes checkpoint.RecoveryResult
-	var recErr error
-	if st.approveE2 {
-		if fpErr := st.directive.ValidateApproveE2Fingerprint(); fpErr != nil {
-			return fpErr
-		}
-		if _, verifyErr := r.verifyApproveE2Checkpoint(ctx, req, st.directive); verifyErr != nil {
-			return verifyErr
-		}
-		recRes, recErr = st.ckptMgr.RecoverCheckpointExact(ctx, req.Epoch, st.directive.CheckpointSeq, st.roots.workspaceDir, st.roots.artifactsDir)
-	} else {
-		recRes, recErr = st.ckptMgr.RecoverLatestAligned(ctx, req.Epoch, st.roots.workspaceDir, st.roots.artifactsDir)
-	}
-	if st.approveE2 {
-		if recErr != nil {
-			return fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: %w", recErr)
-		}
-		if recRes.Record.Seq == 0 || recRes.Record.Seq != st.directive.CheckpointSeq {
-			return fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: restored sequence %d does not match bound sequence %d",
-				recRes.Record.Seq, st.directive.CheckpointSeq)
-		}
-	}
+	recRes, recErr := st.ckptMgr.RecoverLatestAligned(ctx, req.Epoch, st.roots.workspaceDir, st.roots.artifactsDir)
 	if req.RequiredCheckpointSeq > 0 {
 		if recErr != nil {
 			return fmt.Errorf("worker runner: assigned checkpoint %d is not restorable: %w", req.RequiredCheckpointSeq, recErr)
@@ -798,51 +741,18 @@ func (r *WorkerRunner) restoreRecoveredPedanticCircuit(ctx context.Context, st *
 	return nil
 }
 
-func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecutionRequest, st *runState) error {
-	st.arbitrationExecuted = req.ArbitrationCompleted || st.directive != nil || (st.qcLedger != nil && st.qcLedger.ArbitrationExecuted())
-	st.forceFreshNextQC = st.qcLedger != nil && st.qcLedger.PendingFreshQC()
-	st.stripRepairHints = shouldStripRepairHintsOnRestore(st)
-	if st.directive == nil || st.approveE2 || st.directive.Action == ArbitrationDirectiveFail {
-		return nil
-	}
-	st.resumeRound = st.directive.TriggerRound
-	st.resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPromptWithReprosRoot(req, st.qcCriteria, st.qcLedger, st.directive, st.qcReprosPromptRoot())
-	st.stripRepairHints = true
-	st.freshQCHumanDecision, st.freshQCHumanPlan = arbitrationFreshQCHumanNotice(st.directive)
-	if st.cfg.duo != nil {
-		st.forceFreshNextQC = st.cfg.duo.FreshQCAfterArbitration
-	}
-	if st.qcLedger == nil {
-		return nil
-	}
-	st.qcLedger.MarkArbitrationExecuted(st.forceFreshNextQC)
-	return r.persistQCLedgerForState(ctx, st)
-}
-
 func (s *runState) initRecoveredQCPrompt() {
 	if s.qcLedger == nil || len(s.qcLedger.OpenBlockerIssuesSnapshot()) == 0 {
 		return
 	}
-	s.recoveredQCPrompt = formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.stripRepairHints, s.qcReprosPromptRoot())
+	s.recoveredQCPrompt = formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.qcReprosPromptRoot())
 }
 
 func (s *runState) currentRecoveredQCPrompt() string {
 	if s.qcLedger == nil {
 		return s.recoveredQCPrompt
 	}
-	return formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.stripRepairHints, s.qcReprosPromptRoot())
-}
-
-func (s *runState) currentArbitrationResumeWorkPrompt() string {
-	if s.resumeArbitrationWorkPrompt == "" || s.directive == nil || s.directive.Action == ArbitrationDirectiveFail {
-		return s.resumeArbitrationWorkPrompt
-	}
-	if prompt := formatArbitrationResumeWorkPromptWithReprosRoot(
-		s.req, s.qcCriteria, s.qcLedger, s.directive, s.qcReprosPromptRoot(),
-	); prompt != "" {
-		return prompt
-	}
-	return s.resumeArbitrationWorkPrompt
+	return formatRecoveredQCPromptWithReprosRoot(s.qcLedger, s.qcReprosPromptRoot())
 }
 
 func (s *runState) qcReprosPromptRoot() string {
@@ -931,35 +841,6 @@ func (r *WorkerRunner) snapshotQCReprosToLedger(ctx context.Context, st *runStat
 		st.qcLedger.SetQCReprosSnapshot(meta)
 	}
 	return nil
-}
-
-func shouldStripRepairHintsOnRestore(s *runState) bool {
-	if s.qcLedger == nil {
-		return false
-	}
-	if s.qcLedger.PendingFreshQC() {
-		return true
-	}
-	if !s.qcLedger.ArbitrationExecuted() {
-		return false
-	}
-	triggerRound := 0
-	if s.cfg.duo != nil {
-		triggerRound = s.cfg.duo.TriggerAfterRound
-	}
-	return !qcLedgerAdvancedPastArbitration(s.qcLedger, triggerRound)
-}
-
-func qcLedgerAdvancedPastArbitration(ledger *session.QCLedger, triggerRound int) bool {
-	for _, issue := range ledger.AllIssues() {
-		if issue.ResolutionEvidence == session.QCSupersededByArbitrationReason {
-			return true
-		}
-		if triggerRound > 0 && issue.OpenedRound > triggerRound {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *WorkerRunner) loadBootstrapTimeline(ctx context.Context, req NodeExecutionRequest, st *runState) error {
@@ -1268,10 +1149,6 @@ func (r *WorkerRunner) markCheckpointsMatchingTree(ctx context.Context, st *runS
 }
 
 func (r *WorkerRunner) startRunNodeContainer(ctx context.Context, st *runState, cleanup *runCleanup) error {
-	expert1, expert2, err := r.resolveRunExperts(ctx, st)
-	if err != nil {
-		return err
-	}
 	if st.cfg.workIsHost {
 		return nil
 	}
@@ -1283,7 +1160,7 @@ func (r *WorkerRunner) startRunNodeContainer(ctx context.Context, st *runState, 
 	if nodeHarnessErr != nil {
 		return nodeHarnessErr
 	}
-	startParams := st.nodeContainerStartParams(qcHarnessForNode, expert1, expert2)
+	startParams := st.nodeContainerStartParams(qcHarnessForNode)
 	startParams.NestingEnv = nestingEnv
 	target, nodeErr := r.startNodeContainerForEpoch(ctx, startParams)
 	if nodeErr != nil {
@@ -1296,34 +1173,7 @@ func (r *WorkerRunner) startRunNodeContainer(ctx context.Context, st *runState, 
 	return nil
 }
 
-func (r *WorkerRunner) resolveRunExperts(ctx context.Context, st *runState) (*resolvedDuoReviewExpert, *resolvedDuoReviewExpert, error) {
-	if st.cfg.duo == nil {
-		return nil, nil, nil
-	}
-	base := duoReviewArbitrationParams{
-		Req:             st.req,
-		ExecRoot:        st.roots.execRoot,
-		Expert1Paths:    st.roots.expert1Paths,
-		Expert2Paths:    st.roots.expert2Paths,
-		SofaRORoot:      st.roots.sofaRORoot,
-		SofaRWRoot:      st.roots.sofaRWRoot,
-		HasWorkProvider: st.cfg.hasWorkProvider,
-		WorkProvider:    st.cfg.workProvider,
-	}
-	e1, err := r.resolveDuoReviewExpert(base, NodeExpert1Role, st.cfg.duo.Expert1)
-	if err != nil {
-		return nil, nil, err
-	}
-	e2, err := r.resolveDuoReviewExpert(base, NodeExpert2Role, st.cfg.duo.Expert2)
-	if err != nil {
-		return nil, nil, err
-	}
-	st.expert1Resolved = &e1
-	st.expert2Resolved = &e2
-	return &e1, &e2, nil
-}
-
-func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig, expert1, expert2 *resolvedDuoReviewExpert) nodeContainerStartParams {
+func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig) nodeContainerStartParams {
 	bundleDir := s.req.BundleDir
 	if bundleDir != "" && bundleDir == s.roots.bundleDir {
 		bundleDir = preferShortMountSource(s.roots.mountSources.bundleDir, bundleDir)
@@ -1363,18 +1213,6 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		NibRORootDir:         s.roots.sofaRORoot,
 		NibRWRootDir:         s.roots.sofaRWRoot,
 	}
-	if s.cfg.duo != nil && expert1 != nil && expert2 != nil {
-		params.Expert1Harness = &expert1.Harness
-		params.Expert1SkillsDir = preferShortMountSource(s.roots.mountSources.expert1Paths.SkillsDir, s.roots.expert1Paths.SkillsDir)
-		params.Expert1ToolsDir = preferShortMountSource(s.roots.mountSources.expert1Paths.ToolsDir, s.roots.expert1Paths.ToolsDir)
-		params.Expert1StoreDir = preferShortMountSource(s.roots.mountSources.expert1Paths.StoreDir, s.roots.expert1Paths.StoreDir)
-		params.Expert1ToolIPCDir = preferShortMountSource(s.roots.mountSources.expert1Paths.ToolIPCDir, s.roots.expert1Paths.ToolIPCDir)
-		params.Expert2Harness = &expert2.Harness
-		params.Expert2SkillsDir = preferShortMountSource(s.roots.mountSources.expert2Paths.SkillsDir, s.roots.expert2Paths.SkillsDir)
-		params.Expert2ToolsDir = preferShortMountSource(s.roots.mountSources.expert2Paths.ToolsDir, s.roots.expert2Paths.ToolsDir)
-		params.Expert2StoreDir = preferShortMountSource(s.roots.mountSources.expert2Paths.StoreDir, s.roots.expert2Paths.StoreDir)
-		params.Expert2ToolIPCDir = preferShortMountSource(s.roots.mountSources.expert2Paths.ToolIPCDir, s.roots.expert2Paths.ToolIPCDir)
-	}
 	return params
 }
 
@@ -1413,16 +1251,5 @@ func (r *WorkerRunner) finalizeRun(ctx context.Context, req NodeExecutionRequest
 	return r.publishWorkBranch(
 		ctx, req, st.cfg.basedSource, st.baseSHA, st.roots.workspaceDir,
 		finalRec.FinalSHA, publishedArts, st.resultJSON,
-	)
-}
-
-func (r *WorkerRunner) publishApprovedE2Outcome(ctx context.Context, st *runState) (NodeOutcome, error) {
-	var approvedResult json.RawMessage
-	if st.directive.ResultJSON != nil {
-		approvedResult = append(json.RawMessage(nil), st.directive.ResultJSON...)
-	}
-	return r.publishApprovedE2(
-		ctx, st.req, st.ckptMgr, st.artSvc, st.cfg.basedSource, st.baseSHA, st.restoredCheckpointSeq,
-		st.roots.workspaceDir, st.roots.artifactsDir, st.promptPathLayout().artifactsRoot, st.artifactDecls, approvedResult,
 	)
 }

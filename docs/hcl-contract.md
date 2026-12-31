@@ -495,7 +495,7 @@ worker "implement" {
 
 - `context_window`（`int64 > 0`）：当前会话模型的物理上下文窗口 Token 数（例如 `128000`）。`0` 表示由运行时/插件使用底层上报窗口或平台默认值。
 - `auto_compact_token_limit`（`int64 > 0`）：显式自动压缩触发阈值 Token 数（例如 Codex `context_window = 128000` 时的 `115200`）。当它与 `context_window` 同时为正值时必须满足 `auto_compact_token_limit <= context_window`，否则报错 `auto_compact_token_limit (%d) must not exceed context_window (%d)`；`0` 表示由运行时按平台提前压缩系数折算。
-- `read_only_call_cap`（`int > 0`）：可写 `worker` Work 阶段单快照封顶只读探索额度（令牌桶容量），`0` 表示运行时默认 `35`。该上限仅作用于承担写职责的 `worker` 会话（含 `deny_feedback_mode = "blind"` 的宿主侧可控中断）；纯只读角色 `qc`、`expert1`/`expert2`、`qc-negotiation` 及 `permission_mode == "read_only"` 的 Sidecar Ask / 只读调研会话自动豁免只读总额上限，仅保留同快照完全等价查询的 3 次重复死循环防呆。因此 `qc` 块不接受 `read_only_call_cap`，声明将在 Plan/Apply 解码期报错 `unsupported argument "read_only_call_cap" in qc block`。
+- `read_only_call_cap`（`int > 0`）：可写 `worker` Work 阶段单快照封顶只读探索额度（令牌桶容量），`0` 表示运行时默认 `35`。该上限仅作用于承担写职责的 `worker` 会话（含 `deny_feedback_mode = "blind"` 的宿主侧可控中断）；纯只读角色 `qc`、`qc-negotiation` 及 `permission_mode == "read_only"` 的 Sidecar Ask / 只读调研会话自动豁免只读总额上限，仅保留同快照完全等价查询的 3 次重复死循环防呆。因此 `qc` 块不接受 `read_only_call_cap`，声明将在 Plan/Apply 解码期报错 `unsupported argument "read_only_call_cap" in qc block`。
 
 `qc` 块新增两个可选正整数属性：`context_window` 与 `auto_compact_token_limit`（语义与校验规则同上）。QC 的窗口继承执行**异构模型安全规则**：当 `qc.model` 为空（未覆盖）或与父 `worker.model` 相同（忽略首尾空白）时，未显式声明的 `qc.context_window` / `qc.auto_compact_token_limit` 继承父 `worker` 值；当 `qc.model` 切换到与父 `worker` 不同的模型时，默认不继承父窗口（初始置 `0`，再应用 `qc` 显式声明），避免 Work 小窗口（如 128K DeepSeek）误锁 QC 大窗口模型（如 400K GPT）；显式 `qc.context_window` / `qc.auto_compact_token_limit` 始终优先，且显式将窗口降到低于继承的压缩阈值时会自动清零未显式设置的压缩阈值。上述属性在 `.sofaplan`、`dynamic_worker` / `serialized_worker` Apply 期展开与 `sofa diverge` 覆盖导出中无损往返。
 

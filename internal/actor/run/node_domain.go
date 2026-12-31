@@ -170,11 +170,6 @@ type NodeDomain interface {
 	ClassifyError(err error) string
 	// ValidateRefRegistration enforces protected-source and ownership invariants.
 	ValidateRefRegistration(ctx context.Context, reg RefRegistration) error
-	// ResetLedgerState validates one opaque domain ledger snapshot and rewinds the one-shot
-	// arbitration flags a same-base rework must clear while preserving history and monotonic
-	// sequencing. Returning an error means the snapshot is corrupt: the substrate keeps the
-	// original bytes byte-identical and never fails the rework RPC.
-	ResetLedgerState(raw []byte) ([]byte, error)
 	// WorkerPlanEmpty reports whether plan carries no effective worker configuration.
 	WorkerPlanEmpty(plan json.RawMessage) bool
 	// PromptSensitive reports whether the planned prompts carry sensitivity marks.
@@ -227,8 +222,6 @@ func (NoopNodeDomain) NormalizeRepoURL(repoURL string) string { return strings.T
 func (NoopNodeDomain) ClassifyError(error) string { return "" }
 
 func (NoopNodeDomain) ValidateRefRegistration(context.Context, RefRegistration) error { return nil }
-
-func (NoopNodeDomain) ResetLedgerState(raw []byte) ([]byte, error) { return raw, nil }
 
 func (NoopNodeDomain) WorkerPlanEmpty(plan json.RawMessage) bool {
 	return len(strings.TrimSpace(string(plan))) == 0

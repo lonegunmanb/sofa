@@ -18,7 +18,7 @@ func TestStage301aSofaSingleRootQCReprosBind(t *testing.T) {
 	spec := newNodeContainerSpec(nodeContainerStartParams{
 		Sandbox: stage301aDockerSandbox(), HostOS: "linux", HostWorkspaceDir: root,
 		QCReprosDir: filepath.Join(root, "qc-repros"),
-	}, "", "", "", false, "", "")
+	}, "", "", "", false)
 	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
 	require.Contains(t, layout.ExtraMounts, sandboxruntime.BindMount{Source: filepath.Join(root, "qc-repros"), Target: "/.sofa/qc-repros"})
@@ -37,7 +37,7 @@ func stage301aSofaDualRootFixture(t *testing.T) (nodeContainerStartParams, strin
 	}
 	p.QCReprosDir = filepath.Join(p.NibRWRootDir, "qc-repros")
 	qcHarness := filepath.Join(root, "qc-harness")
-	spec := newNodeContainerSpec(p, "", qcHarness, "", false, "", "")
+	spec := newNodeContainerSpec(p, "", qcHarness, "", false)
 	return p, qcHarness, spec
 }
 

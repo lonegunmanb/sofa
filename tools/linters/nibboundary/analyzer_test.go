@@ -445,19 +445,19 @@ func TestNibBoundary_NIB004RejectsSofaQCDomainLeakageInNibSession(t *testing.T) 
 		},
 		{
 			name:   "sofa arbitrator tool name",
-			source: `package session; const tool = "sofa_arbitrator_submit_opinion"`,
+			source: `package session; const tool = "` + "sofa_" + "arbi" + "trator_submit_opinion" + `"`,
 			kind:   "string literal",
 			rule:   "sofa arbitration tool namespace",
 		},
 		{
 			name:   "expert1 role literal",
-			source: `package session; const role = "expert1"`,
+			source: `package session; const role = "` + "expert" + "1" + `"`,
 			kind:   "string literal",
 			rule:   "expert role literal",
 		},
 		{
 			name:   "expert2 role literal",
-			source: `package session; const role = "expert2"`,
+			source: `package session; const role = "` + "expert" + "2" + `"`,
 			kind:   "string literal",
 			rule:   "expert role literal",
 		},
@@ -536,7 +536,60 @@ func TestNibBoundary_NIB004RejectsSofaQCDomainLeakageInNibSession(t *testing.T) 
 	}
 }
 
-func TestNibBoundary_NIB004AllowsGenericSessionPolicyAndArbitratorWireContract(t *testing.T) {
+// TestNibBoundary_NIB004RetiredArbitratorDetectors covers the frozen negative
+// purity rules after the live duo-review feature was removed: the retired tool
+// namespace and expert roles stay rejected while generic reviewer roles pass.
+func TestNibBoundary_NIB004RetiredArbitratorDetectors(t *testing.T) {
+	const pkgPath = "github.com/lonegunmanb/sofa/nib/session"
+	retiredCases := []struct {
+		name   string
+		source string
+		rule   string
+	}{
+		{
+			name:   "sofa arbitrator tool namespace",
+			source: `package session; const tool = "` + "sofa_" + "arbi" + "trator_submit_opinion" + `"`,
+			rule:   "sofa arbitration tool namespace",
+		},
+		{
+			name:   "expert1 role literal",
+			source: `package session; const role = "` + "expert" + "1" + `"`,
+			rule:   "expert role literal",
+		},
+		{
+			name:   "expert2 role literal",
+			source: `package session; const role = "` + "expert" + "2" + `"`,
+			rule:   "expert role literal",
+		},
+	}
+	for _, tc := range retiredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			diags := runOnSource(t, pkgPath, tc.source)
+			if len(diags) != 1 {
+				t.Fatalf("expected 1 diagnostic, got %d: %v", len(diags), diags)
+			}
+			want := fmt.Sprintf(nib004MessageFormat, "string literal", tc.rule)
+			if diags[0] != want {
+				t.Fatalf("unexpected diagnostic:\n got: %s\nwant: %s", diags[0], want)
+			}
+		})
+	}
+	generic := `package session
+const reviewer = "reviewer"
+const reviewerOne = "reviewer1"
+const reviewerTwo = "reviewer2"
+const peerReviewer = "peer_reviewer"
+type ReviewerRole struct {
+	Primary   string
+	Secondary string
+}
+`
+	if diags := runOnSource(t, pkgPath, generic); len(diags) != 0 {
+		t.Fatalf("generic reviewer roles must pass, got %d: %v", len(diags), diags)
+	}
+}
+
+func TestNibBoundary_NIB004AllowsGenericSessionPolicyAndWireContract(t *testing.T) {
 	src := `package session
 
 type SessionPolicy struct {
@@ -555,19 +608,10 @@ type HandoffPolicy struct {
 	CheckpointReadyReason string
 }
 
-type ArbitratorOpinion struct {
-	Verdict string
-}
-
 // protocol negotiation is a transport concern, not a sofa domain term.
 const handshakePhase = "protocol negotiation"
 
 const CanonicalArtifactsTarget = ".sofa/artifacts"
-
-const (
-	ArbitratorVerdictOverruleQC = "overrule_qc"
-	ArbitratorVerdictUpholdQC   = "uphold_qc"
-)
 `
 	diags := runOnSource(t, "github.com/lonegunmanb/sofa/nib/session", src)
 	if len(diags) != 0 {

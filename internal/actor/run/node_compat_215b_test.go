@@ -69,7 +69,6 @@ func TestSlice215bDecisionCardJSONCompat(t *testing.T) {
 		WidgetBlobKey:     "widgets/card-1.html",
 		WidgetSHA256:      "sha256-abc",
 		Snapshot:          &run.DecisionContextSnapshot{NodeKind: "worker", WorkBranch: "sofa/work/run-1/worker.w1", LastCheckpointSeq: 3},
-		Arbitration:       &run.ArbitrationDecisionContext{TriggerRound: 2, RouteReason: "split"},
 		CreatedAt:         createdAt,
 		UpdatedAt:         updatedAt,
 		AnsweredAt:        &answeredAt,
@@ -82,7 +81,7 @@ func TestSlice215bDecisionCardJSONCompat(t *testing.T) {
 		"options", "trap_options", "trap_type", "trap_name", "recommended", "recommended_reason",
 		"pause_reason", "commit_sha", "artifact_ids", "artifacts", "result_json", "selected_option",
 		"answer_text", "category", "tags", "option_hints", "questions", "answers", "has_widget",
-		"widget_blob_key", "widget_sha256", "snapshot", "arbitration", "created_at", "updated_at",
+		"widget_blob_key", "widget_sha256", "snapshot", "created_at", "updated_at",
 		"answered_at",
 	)
 
@@ -93,7 +92,6 @@ func TestSlice215bDecisionCardJSONCompat(t *testing.T) {
 	assert.Equal(t, card.Answers, decoded.Answers)
 	assert.Equal(t, card.Category, decoded.Category)
 	assert.Equal(t, card.WidgetBlobKey, decoded.WidgetBlobKey)
-	assert.Equal(t, card.Arbitration, decoded.Arbitration)
 	assert.True(t, card.CreatedAt.Equal(decoded.CreatedAt))
 	assert.True(t, card.AnsweredAt.Equal(*decoded.AnsweredAt))
 
@@ -106,7 +104,7 @@ func TestSlice215bDecisionCardJSONCompat(t *testing.T) {
 	assertJSONHasKeys(t, minimal, "card_id", "run_id", "node_addr", "epoch", "kind", "status", "created_at", "updated_at")
 	assertJSONOmitsKeys(t, minimal,
 		"question", "options", "trap_options", "answers", "has_widget", "widget_blob_key",
-		"snapshot", "arbitration", "answered_at", "tags", "category", "invalidated_reason",
+		"snapshot", "answered_at", "tags", "category", "invalidated_reason",
 	)
 }
 

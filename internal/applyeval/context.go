@@ -12,7 +12,6 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -278,8 +277,6 @@ func nodeRuntimeValue(node plan.NodeSpec, state RuntimeState) (cty.Value, bool, 
 		return buildActionValue(node), true, true
 	case "trap":
 		return buildTrapValue(node), true, true
-	case "arbitrator":
-		return buildArbitratorValue(node), true, true
 	default:
 		return cty.NilVal, false, false
 	}
@@ -294,7 +291,7 @@ func publishKindValues(
 		"source", "preserve", "sandbox", "harness", "model_provider",
 		"mcp_server", "go_tool", "external_tool", "worker", "dynamic_worker",
 		"serialized_worker",
-		"merge", "module", "action", "trap", "arbitrator",
+		"merge", "module", "action", "trap",
 	} {
 		merged := mergeKindValues(byKind[kind], indexedByKind[kind])
 		if len(merged) == 0 {
@@ -303,19 +300,6 @@ func publishKindValues(
 			vars[kind] = cty.ObjectVal(merged)
 		}
 	}
-}
-
-// buildArbitratorValue publishes the planned arbitrator snapshot under its
-// `arbitrator.<type>.<name>` address, adding the `kind` marker that the inline
-// qc.arbitrator_config snapshot intentionally omits.
-func buildArbitratorValue(node plan.NodeSpec) cty.Value {
-	attrs := make(map[string]cty.Value, len(node.Config.AsValueMap())+2)
-	for key, val := range node.Config.AsValueMap() {
-		attrs[key] = val
-	}
-	attrs["address"] = cty.StringVal(node.Address)
-	attrs["kind"] = cty.StringVal(arbitratorspec.Kind)
-	return cty.ObjectVal(attrs)
 }
 
 // ModuleRuntimeValue constructs the runtime cty.Object for a completed module's evaluated outputs.

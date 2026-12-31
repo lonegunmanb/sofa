@@ -25,30 +25,6 @@ const (
 	uiDecisionFixedAt   = "2026-01-02T03:04:05Z"
 )
 
-func TestUIContractParity_DecisionCenterArbitrationLifecycle(t *testing.T) {
-	t.Parallel()
-	h := newUIParityHarness(t)
-	conn := uiDialBrowserWS(t, h, uiParityToken, "topics=sofa.run.events,sofa-events")
-	uiWaitHubClients(t, h, 1)
-	stream := uiStreamWS(t, conn)
-	uiWaitNibBridgeReady(t, h, stream)
-	uiMarkNodeWaitingHuman(h)
-
-	cardID := uiEmitDecisionOutcome(t, h, uiArbitrationOutcomeEvent(t, h))
-	uiWaitDecisionRequested(t, stream, cardID)
-
-	card := uiDecisionDetail(t, h, cardID, "run="+uiRunID+"&node="+uiNodeAddr)
-	assertArbitrationDecisionCard(t, card, cardID)
-	assertDecisionDiscoveryAndFilters(t, h, cardID, "P2", "release-gate", "duo-review")
-
-	resp := uiRespondDecision(t, h, cardID, map[string]any{
-		"run_id": uiRunID, "node_addr": uiNodeAddr, "selected_option": "adopt_expert1",
-	})
-	uiAssertDecisionResponse(t, resp, cardID, "arbitration", "adopt_expert1", "")
-	uiAssertTaskResumed(t, h, uiTaskID, 5, 1, cardID)
-	uiAssertDecisionPostAnswer(t, h, cardID, "arbitration", "adopt_expert1", "run="+uiRunID+"&node="+uiNodeAddr)
-}
-
 func TestUIContractParity_DecisionCenterRequestAndBlastRadius(t *testing.T) {
 	t.Parallel()
 	h := newUIParityHarness(t)
@@ -118,45 +94,6 @@ func uiEmitDecisionOutcome(t *testing.T, h *uiContractHarness, event task.TaskEv
 	t.Helper()
 	require.NoError(t, h.nibSrv.EmitTaskEvent(context.Background(), event))
 	return uiExpectedWorkerDecisionID(event.TaskID, event.Generation, event.Attempt)
-}
-
-func uiArbitrationOutcomeEvent(t *testing.T, h *uiContractHarness) task.TaskEvent {
-	t.Helper()
-	payload := map[string]any{
-		"pause_reason": "duo_review split on behavior_and_tests",
-		"arbitration_decision": map[string]any{
-			"trigger_round": 2, "route_reason": "qc_revise_after_round_2",
-			"split_reason":    "experts disagree on whether tests cover lifecycle",
-			"failed_criteria": []string{"behavior_and_tests"},
-			"qc_summary":      "QC requires lifecycle REST assertions.",
-			"expert1": map[string]any{
-				"expert_role": "expert1", "verdict": "uphold_qc",
-				"failed_criteria": []string{"behavior_and_tests"},
-				"evidence": []map[string]any{{
-					"file": "internal/server/ui_contract_parity_test.go", "line": 396,
-					"quote": "only the initial RUNNING fixture is asserted",
-				}},
-				"root_cause":       "The REST assertions hard-code the initial snapshot.",
-				"remediation_plan": "Drive distinct lifecycle snapshots and query REST after each live frame.",
-				"summary":          "Expert 1 upholds QC because lifecycle transitions are unverified.",
-			},
-			"expert2": map[string]any{
-				"expert_role": "expert2", "verdict": "overrule_qc",
-				"evidence": []map[string]any{{
-					"file": "internal/server/ui_contract_parity_fixtures_test.go", "line": 210,
-					"quote": "stateful backend fixture",
-				}},
-				"root_cause":       "The fixture already models the lifecycle in memory.",
-				"remediation_plan": "Add targeted assertions without rewriting the harness.",
-				"summary":          "Expert 2 would accept the existing coverage.",
-			},
-			"arbitrations_used": 1, "max_arbitrations": 2,
-			"result_json":    map[string]any{"verdict": "split"},
-			"checkpoint_seq": 7, "final_sha": strings.Repeat("b", 40),
-			"has_artifacts": true, "artifacts_sha256": strings.Repeat("c", 64),
-		},
-	}
-	return uiTaskOutcomeEvent(t, h, uiTaskID, 5, 1, "lease-1", "proc-1", "app-1", "waiting_human", payload)
 }
 
 func uiRequestOutcomeEvent(t *testing.T, h *uiContractHarness) task.TaskEvent {
@@ -237,91 +174,6 @@ func uiRespondDecision(t *testing.T, h *uiContractHarness, cardID string, body m
 	code, raw := uiRequest(t, h, http.MethodPost, "/api/v1/decisions/"+cardID+"/respond", string(rawBody), true)
 	require.Equal(t, http.StatusOK, code, "respond raw=%s", string(raw))
 	return uiJSONMap(t, raw)
-}
-
-func assertArbitrationDecisionCard(t *testing.T, card map[string]any, cardID string) {
-	t.Helper()
-	require.Equal(t, cardID, uiStringField(t, card, "card_id"))
-	require.Equal(t, uiRunID, uiStringField(t, card, "run_id"))
-	require.Equal(t, uiNodeAddr, uiStringField(t, card, "node_addr"))
-	require.Equal(t, "default", uiStringField(t, card, "namespace"))
-	require.Equal(t, "arbitration", uiStringField(t, card, "kind"))
-	require.Equal(t, "PENDING", uiStringField(t, card, "status"))
-	require.EqualValues(t, 5, card["epoch"])
-	require.Equal(t, "release-gate", uiStringField(t, card, "category"))
-	require.Equal(t, []any{"qc", "duo-review"}, card["tags"])
-	require.Equal(t, []any{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework"}, card["options"])
-	require.Equal(t, "P2", uiStringField(t, card, "priority"))
-	require.EqualValues(t, 0, card["blocking_count"])
-	_, hasBlockingNodes := card["blocking_nodes"]
-	require.False(t, hasBlockingNodes, "zero blocking nodes must be absent: %#v", card)
-	require.Equal(t, uiDecisionFixedAt, uiStringField(t, card, "created_at"))
-	require.Equal(t, uiAgentQuestionForArbitration(), uiStringField(t, card, "question"))
-
-	expectedContext := "duo_review round 2 · arbitrations used 1/2 · route=qc_revise_after_round_2 · " +
-		"split=experts disagree on whether tests cover lifecycle · failed_criteria=behavior_and_tests · " +
-		"QC: QC requires lifecycle REST assertions."
-	require.Equal(t, expectedContext, uiStringField(t, card, "context"))
-	arb := uiMapField(t, card, "arbitration")
-	assertArbitrationContextWire(t, arb)
-}
-
-func uiAgentQuestionForArbitration() string {
-	return "Duo-review experts disagree. Approve e2, adopt one expert remediation plan, or clarify and rework?"
-}
-
-func assertArbitrationContextWire(t *testing.T, arb map[string]any) {
-	t.Helper()
-	require.EqualValues(t, 2, arb["trigger_round"])
-	require.Equal(t, "qc_revise_after_round_2", uiStringField(t, arb, "route_reason"))
-	require.Equal(t, "experts disagree on whether tests cover lifecycle", uiStringField(t, arb, "split_reason"))
-	require.Equal(t, []any{"behavior_and_tests"}, arb["failed_criteria"])
-	require.Equal(t, "QC requires lifecycle REST assertions.", uiStringField(t, arb, "qc_summary"))
-	require.EqualValues(t, 1, arb["arbitrations_used"])
-	require.EqualValues(t, 2, arb["max_arbitrations"])
-	require.EqualValues(t, 7, arb["checkpoint_seq"])
-	require.Equal(t, strings.Repeat("b", 40), uiStringField(t, arb, "final_sha"))
-	require.Equal(t, true, arb["has_artifacts"])
-	require.Equal(t, strings.Repeat("c", 64), uiStringField(t, arb, "artifacts_sha256"))
-	require.Equal(t, "split", uiStringField(t, uiMapField(t, arb, "result_json"), "verdict"))
-	assertArbitrationExpertWire(t, uiMapField(t, arb, "expert1"), "expert1", "uphold_qc",
-		"Expert 1 upholds QC because lifecycle transitions are unverified.")
-	assertArbitrationExpertWire(t, uiMapField(t, arb, "expert2"), "expert2", "overrule_qc",
-		"Expert 2 would accept the existing coverage.")
-}
-
-func assertArbitrationExpertWire(t *testing.T, expert map[string]any, role, verdict, summary string) {
-	t.Helper()
-	require.Equal(t, role, uiStringField(t, expert, "expert_role"))
-	require.Equal(t, verdict, uiStringField(t, expert, "verdict"))
-	require.Equal(t, summary, uiStringField(t, expert, "summary"))
-	require.NotEmpty(t, uiStringField(t, expert, "root_cause"))
-	require.NotEmpty(t, uiStringField(t, expert, "remediation_plan"))
-	evidence, ok := expert["evidence"].([]any)
-	require.True(t, ok, "evidence must be an array: %#v", expert["evidence"])
-	require.NotEmpty(t, evidence)
-	first, ok := evidence[0].(map[string]any)
-	require.True(t, ok, "evidence[0] must be an object: %#v", evidence[0])
-	require.NotEmpty(t, uiStringField(t, first, "file"))
-	require.NotEmpty(t, uiStringField(t, first, "quote"))
-	_, hasLine := first["line"]
-	require.True(t, hasLine, "evidence line must be rendered: %#v", first)
-	if verdict == "uphold_qc" {
-		require.Equal(t, []any{"behavior_and_tests"}, expert["failed_criteria"])
-	}
-}
-
-func assertDecisionDiscoveryAndFilters(t *testing.T, h *uiContractHarness, cardID, priority, category, tag string) {
-	t.Helper()
-	cards := uiDecisionCards(t, h, "status=PENDING")
-	require.Len(t, cards, 1)
-	require.Equal(t, cardID, uiStringField(t, cards[0], "card_id"))
-	require.Equal(t, 1, uiDecisionCount(t, h, "status=PENDING"))
-	require.Equal(t, 0, uiDecisionCount(t, h, "status=ANSWERED"))
-	require.Equal(t, 1, uiDecisionCount(t, h, "status=PENDING&category="+category))
-	require.Equal(t, 1, uiDecisionCount(t, h, "status=PENDING&tag="+tag))
-	require.Equal(t, 1, uiDecisionCount(t, h, "status=PENDING&priority="+priority))
-	require.Equal(t, 1, uiDecisionCount(t, h, "run="+uiRunID))
 }
 
 func assertRequestDecisionCard(t *testing.T, card map[string]any, cardID string) {

@@ -16,7 +16,7 @@ func TestQCListIssuesWorkProtocolLeavesReadBudgetForRepairs(t *testing.T) {
 	require.NoError(t, err)
 	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
 		SessionRole: "worker",
-		ExtraTools:  QCListIssuesWorkExtraTools(ledger, false),
+		ExtraTools:  QCListIssuesWorkExtraTools(ledger),
 	})
 	out := invokeQCListIssuesRaw(t, handlers[ToolSofaQCListIssues], []byte(`{"status":"open"}`))
 	require.NotNil(t, decodeQCListIssues(t, out).Issues)

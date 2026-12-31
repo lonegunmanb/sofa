@@ -26,6 +26,29 @@ const (
 	defaultReviseTriageTimeout = 60 * time.Second
 )
 
+func formatGatekeeperPassSummary(results []GatekeeperRunResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, result := range results {
+		name := strings.TrimSpace(result.Name)
+		if name == "" {
+			name = "gatekeeper"
+		}
+		fmt.Fprintf(&b, "### %s (exit %d)\n\n", name, result.ExitCode)
+		if tail := strings.TrimSpace(result.OutputTail); tail != "" {
+			b.WriteString("```text\n")
+			b.WriteString(tail)
+			if !strings.HasSuffix(tail, "\n") {
+				b.WriteString("\n")
+			}
+			b.WriteString("```\n\n")
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 var errReviseTriageInvalidAssessment = errors.New("revise triage: invalid batch assessment")
 
 type reviseTriageGateResult struct {
@@ -489,20 +512,6 @@ func collectReviseTriagePriorHumanDecisions(st *runState) string {
 	var sections []string
 	if board := formatBoardDecisionContext(st.boardConversation); board != "" {
 		sections = append(sections, board)
-	}
-	if st.directive != nil {
-		if decision := strings.TrimSpace(arbitrationResumeDecision(st.directive)); decision != "" {
-			sections = append(sections, "Operator directive: "+decision)
-		}
-		if plan := strings.TrimSpace(st.directive.Plan()); plan != "" {
-			sections = append(sections, "Human-approved plan:\n"+plan)
-		}
-	}
-	if decision := strings.TrimSpace(st.freshQCHumanDecision); decision != "" {
-		sections = append(sections, "Human decision: "+decision)
-	}
-	if plan := strings.TrimSpace(st.freshQCHumanPlan); plan != "" {
-		sections = append(sections, "Human clarification:\n"+plan)
 	}
 	return strings.Join(sections, "\n\n")
 }

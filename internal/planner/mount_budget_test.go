@@ -230,10 +230,11 @@ func TestPlanKataNerdctlDriverEnforcesMountBudget(t *testing.T) {
 	}
 }
 
-// TestPlanAllowsDualRootKataDuoReviewWithEightWritablePaths pins the Hybrid 2+K budget at Plan
-// time: katacontainer + container_nesting + duo_review (K=3) with 8 writable_paths roots must pass
-// even though the legacy per-subtree layout would overflow containerd's 4096-byte label limit.
-func TestPlanAllowsDualRootKataDuoReviewWithEightWritablePaths(t *testing.T) {
+// TestPlanAllowsDualRootKataHeterogeneousQCWithEightWritablePaths pins the Hybrid 2+K budget
+// at Plan time: katacontainer + container_nesting + heterogeneous QC (K=2) with 8 writable_paths
+// roots must pass even though the legacy per-subtree layout would overflow containerd's
+// 4096-byte label limit.
+func TestPlanAllowsDualRootKataHeterogeneousQCWithEightWritablePaths(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -249,21 +250,10 @@ sandbox "env" {
   container_nesting {}
 }
 harness "local" {}
-harness "expert1" {}
-harness "expert2" {}
+harness "qc" {}
 model_provider "openai" {
   type     = "openai"
   endpoint = "https://api.openai.com/v1"
-}
-arbitrator "duo_review" "default" {
-  expert1 {
-    harness = harness.expert1
-    model   = "expert-model-1"
-  }
-  expert2 {
-    harness = harness.expert2
-    model   = "expert-model-2"
-  }
 }
 worker "work" {
   upstream       = { source = source.project, ref = "main" }
@@ -274,8 +264,8 @@ worker "work" {
   system_prompt  = "do work"
 `+mountBudgetWritablePathsHCL(mountBudgetPaths(8))+`
   qc {
-    criteria   = { correctness = "ok" }
-    arbitrator = arbitrator.duo_review.default
+    criteria = { correctness = "ok" }
+    harness  = harness.qc
   }
 }
 `)

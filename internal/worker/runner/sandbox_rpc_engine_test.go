@@ -173,7 +173,7 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	host := newRecordingSandboxRPC(t)
 	scratch := host.caps.ScratchDir
 	host.caps.NamedHostMounts = []string{"harness", "cache"}
-	host.forwarded = map[uint32]uint32{19500: 42100, 19501: 42101, 19502: 42102}
+	host.forwarded = map[uint32]uint32{19500: 42100, 19503: 42101, 19504: 42102}
 	pathAlias := rpcTestDir(t, filepath.Dir(scratch), "shared cache")
 	spec := rpcManagedSpec(t, host)
 	rpcTestDir(t, spec.HostWorkspaceDir, ".git")
@@ -184,7 +184,7 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	spec.Sandbox.Mounts = []sandboxspec.MountSpec{{Source: pathAlias, Target: "/cache"}}
 	spec.PublishPluginPort = true
 	spec.PluginSocketDir = rpcTestDir(t, scratch, "socket")
-	spec.ExtraPluginPorts = []int{19501, 19500, 19502, 19501}
+	spec.ExtraPluginPorts = []int{19503, 19500, 19504, 19503}
 	spec.Sandbox.Resources = &sandboxspec.ResourcesSpec{CPUs: "1.5", Memory: "256m"}
 	spec.AllocatedDevices = []model.AllocatedDevice{{ID: "gpu-a"}, {ID: "gpu-b"}}
 	spec.Env = map[string]string{"FIXTURE": "value"}
@@ -195,7 +195,7 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	requireRPCCalls(t, host, "sandbox:", "container:sandbox-1", "start:container-1")
 	require.Equal(t, "work-node", handle.ContainerName)
 	require.Equal(t, 42100, handle.HostPluginPort)
-	require.Equal(t, map[int]int{19501: 42101, 19502: 42102}, handle.ExtraHostPluginPorts)
+	require.Equal(t, map[int]int{19503: 42101, 19504: 42102}, handle.ExtraHostPluginPorts)
 	require.False(t, host.sandboxes[0].DockerNesting)
 	require.Equal(t, sb.SandboxResources{MilliCPU: 1500, MemoryBytes: 256 << 20, Devices: []string{"gpu-a", "gpu-b"}}, host.sandboxes[0].Resources)
 	req := host.containers[0]
@@ -205,7 +205,7 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	require.Equal(t, []string{"-c", sandboxruntime.NodeContainerBlockingScript}, req.Args)
 	require.Equal(t, map[string]string{"HOME": sandboxruntime.DefaultContainerHomeDir, "TMPDIR": "/tmp", "GIT_OPTIONAL_LOCKS": "0", "FIXTURE": "value"}, req.Env)
 	require.True(t, req.UseLLMProxy)
-	require.ElementsMatch(t, []uint32{19500, 19501, 19502}, req.ExposePorts)
+	require.ElementsMatch(t, []uint32{19500, 19503, 19504}, req.ExposePorts)
 	require.ElementsMatch(t, []sb.ContainerMount{
 		{HostSubpath: "workspace", ContainerPath: "/workspace", ReadOnly: true},
 		{HostSubpath: "workspace/output", ContainerPath: "/workspace/output"},

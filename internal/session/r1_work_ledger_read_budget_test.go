@@ -12,7 +12,7 @@ func TestQC280bWorkLedgerProtocolDoesNotSpendReadToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{SessionRole: "worker", ExtraTools: QCListIssuesWorkExtraTools(ledger, false)})
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{SessionRole: "worker", ExtraTools: QCListIssuesWorkExtraTools(ledger)})
 	out := invokeQCListIssuesRaw(t, handlers[ToolSofaQCListIssues], []byte(`{"status":"open"}`))
 	if decodeQCListIssues(t, out).Issues == nil {
 		t.Fatalf("ledger listing failed: %s", out.TextResultForLLM)

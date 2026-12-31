@@ -33,7 +33,7 @@ func TestRunQCPhasePropagatesProtocolExhaustionError(t *testing.T) {
 }
 
 // TestRunQCPhasePropagatesTurnError pins that a transport/turn failure is returned to the
-// caller, matching the Work and Arbitrator phases, so the QC round fails as before.
+// caller, matching the Work phase, so the QC round fails as before.
 func TestRunQCPhasePropagatesTurnError(t *testing.T) {
 	turnErr := errors.New("qc transport boom")
 	sess := newCloseTestSession("qc-turn-error")

@@ -259,11 +259,6 @@ func TestReviseTriagePhase_PartialDowngradeKeepsRemainingBlockerIsolated(t *test
 	assert.Equal(t, 1, summaries[0].BlockerCount)
 	assert.Equal(t, 1, summaries[0].NitCount)
 
-	duoIssues := duoReviewBlockingIssues(ledger)
-	require.Len(t, duoIssues, 1)
-	assert.Equal(t, blockers[1].ID, duoIssues[0].ID, "duo_review must never see downgraded nits")
-	assert.Nil(t, duoReviewBlockingIssues(nil))
-
 	prompt := buildQCPrompt(nil, "", 3, criteria, ledger)
 	blockerHeader := "Previously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):"
 	infoHeader := "Previously recorded non-blocking nits/suggestions (informational only; do not block pass):"
@@ -277,7 +272,7 @@ func TestReviseTriagePhase_PartialDowngradeKeepsRemainingBlockerIsolated(t *test
 	downgradedIdx := strings.Index(prompt[infoHeaderIdx:], blockers[0].ID)
 	require.NotEqual(t, -1, downgradedIdx, "downgraded nit must be informational only")
 
-	recovered := formatRecoveredQCPrompt(ledger, true)
+	recovered := formatRecoveredQCPrompt(ledger)
 	require.NotEmpty(t, recovered)
 	require.Contains(t, recovered, blockers[1].ID)
 	require.Contains(t, recovered, blockers[1].Message)
@@ -286,8 +281,8 @@ func TestReviseTriagePhase_PartialDowngradeKeepsRemainingBlockerIsolated(t *test
 func TestReviseTriagePhase_ZeroBlockersRecoveredPromptIsEmptyAndGateSkips(t *testing.T) {
 	t.Parallel()
 	ledger, criteria := newOnlyNitLedger(t)
-	require.Empty(t, formatRecoveredQCPrompt(ledger, false))
-	require.Empty(t, formatRecoveredQCPrompt(nil, false))
+	require.Empty(t, formatRecoveredQCPrompt(ledger))
+	require.Empty(t, formatRecoveredQCPrompt(nil))
 
 	called := false
 	completer := funcReviseTriageCompleter(func(context.Context, ReviseTriageRequest) (ReviseTriageAssessment, error) {
@@ -788,9 +783,6 @@ func TestReviseTriagePhase_ForwardsHostContextAndPriorDecisions(t *testing.T) {
 		{TimelineSeq: 2, Epoch: triageTestEpoch, Kind: session.ConversationKindDecisionResponse, Question: "Plan?", SelectedOption: "Approve", Text: "answer detail"},
 		{TimelineSeq: 3, Epoch: triageTestEpoch, Kind: session.ConversationKindAgentReply, Text: "agent reply text"},
 	}
-	st.freshQCHumanDecision = "approve option A"
-	st.freshQCHumanPlan = "keep scope minimal"
-
 	_, err = r.runReviseTriageGate(context.Background(), st, newQCReviseResult(ledger))
 	require.NoError(t, err)
 
@@ -805,8 +797,6 @@ func TestReviseTriagePhase_ForwardsHostContextAndPriorDecisions(t *testing.T) {
 	assert.Contains(t, captured.PriorHumanDecisions, "Only fix a.txt")
 	assert.Contains(t, captured.PriorHumanDecisions, "Approve")
 	assert.Contains(t, captured.PriorHumanDecisions, "answer detail")
-	assert.Contains(t, captured.PriorHumanDecisions, "approve option A")
-	assert.Contains(t, captured.PriorHumanDecisions, "keep scope minimal")
 	assert.NotContains(t, captured.PriorHumanDecisions, "agent reply text")
 
 	prompt := BuildReviseTriagePrompt(captured)

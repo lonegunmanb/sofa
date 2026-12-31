@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -130,8 +129,6 @@ type workRuntimeContractInput struct {
 	Fallbacks        []workerspec.FallbackConfig
 	ContainerNesting *sandboxspec.ContainerNestingSpec
 	QCLedger         *session.QCLedger
-	// StripRepairHints omits QC repair hints during post-arbitration rework prompts.
-	StripRepairHints bool
 	// BoardConversation is the node board conversation rendered read-only so an audit cannot
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
@@ -223,7 +220,7 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		}
 	}
 
-	if section := criticalQCReworkContractWithReprosRoot(in.QCLedger, in.StripRepairHints, layout.qcReprosRoot); section != "" {
+	if section := criticalQCReworkContractWithReprosRoot(in.QCLedger, layout.qcReprosRoot); section != "" {
 		b.WriteString("\n")
 		b.WriteString(section)
 	}
@@ -335,7 +332,7 @@ func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) str
 	b.WriteString("- If a finding cannot be soundly repaired inside the frozen scope, or QC flags a scope-boundary blocker alongside a functional blocker, call `" + session.ToolSofaRequestDecision + "` immediately to request operator scope approval instead of accepting, disputing, or attempting edits. The negotiation edit lock stays active and the run pauses for the human decision.\n")
 	if ledger != nil {
 		b.WriteString("\n")
-		b.WriteString(formatQCLedgerHistoryForPrompt(ledger, false))
+		b.WriteString(formatQCLedgerHistoryForPrompt(ledger))
 		b.WriteString("\n")
 	}
 	return appendPromptSection(base, strings.TrimSpace(b.String()))
@@ -367,7 +364,7 @@ func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLed
 	}
 	if ledger != nil {
 		b.WriteString("\n\n")
-		b.WriteString(formatQCLedgerHistoryForPrompt(ledger, false))
+		b.WriteString(formatQCLedgerHistoryForPrompt(ledger))
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -421,18 +418,15 @@ func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedg
 	return strings.TrimSpace(b.String())
 }
 
-func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) string {
-	return criticalQCReworkContractWithReprosRoot(ledger, stripRepairHints, ContainerQCReprosDir)
+func criticalQCReworkContract(ledger *session.QCLedger) string {
+	return criticalQCReworkContractWithReprosRoot(ledger, ContainerQCReprosDir)
 }
 
-func criticalQCReworkContractWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
+func criticalQCReworkContractWithReprosRoot(ledger *session.QCLedger, qcReprosRoot string) string {
 	if ledger == nil || len(ledger.OpenBlockerIssuesSnapshot()) == 0 {
 		return ""
 	}
-	regressionRule := ""
-	if !stripRepairHints {
-		regressionRule = "\n- For every genuine blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's `repair_hint` (such as its `Regression test:` block — exact setup, input, boundary/interaction condition, and expected assertion) to lock in the fix and prevent follow-up regressions."
-	}
+	regressionRule := "\n- For every genuine blocker you fix, you MUST also implement the concrete regression test case(s) specified in QC's `repair_hint` (such as its `Regression test:` block — exact setup, input, boundary/interaction condition, and expected assertion) to lock in the fix and prevent follow-up regressions."
 	reproRule := ""
 	for _, iss := range ledger.OpenBlockerIssuesSnapshot() {
 		if strings.TrimSpace(iss.ReproFile) != "" {
@@ -447,68 +441,19 @@ func criticalQCReworkContractWithReprosRoot(ledger *session.QCLedger, stripRepai
 - Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.` + reproRule + regressionRule + `
 - If QC raises a scope-boundary blocker alongside a functional blocker, do not burn extra QC rounds debating scope with QC: immediately call ` + "`" + session.ToolSofaRequestDecision + "`" + ` to request operator scope approval.
 - If context compaction drops the rework list, call ` + "`" + toolSofaQCListIssues + "`" + ` to re-fetch the current QC ledger instead of re-reading files.`)
-	history := formatQCLedgerHistoryForPrompt(ledger, stripRepairHints)
+	history := formatQCLedgerHistoryForPrompt(ledger)
 	if history == "" {
 		return contract
 	}
 	return strings.TrimSpace(contract + "\n\n" + history)
 }
 
-type qcLedgerPromptSnapshot struct {
-	Criteria            map[string]string `json:"criteria"`
-	NextSeq             int               `json:"next_seq"`
-	History             []session.QCIssue `json:"history"`
-	ArbitrationExecuted bool              `json:"arbitration_executed,omitempty"`
-	PendingFreshQC      bool              `json:"pending_fresh_qc,omitempty"`
-}
-
-// formatQCLedgerHistoryForPrompt renders the ledger history for a prompt while keeping withheld
-// repair hints suppressed. It projects through the snapshot API so the live ledger is never mutated.
-func formatQCLedgerHistoryForPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
+// formatQCLedgerHistoryForPrompt renders the ledger history for a prompt.
+func formatQCLedgerHistoryForPrompt(ledger *session.QCLedger) string {
 	if ledger == nil {
 		return ""
 	}
-	if !stripRepairHints && !qcLedgerHasSupersededIssue(ledger) {
-		return ledger.FormatHistoryForPrompt()
-	}
-	raw, err := ledger.Snapshot()
-	if err != nil {
-		return ""
-	}
-	var snap qcLedgerPromptSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return ""
-	}
-	for i := range snap.History {
-		withheld := stripRepairHints || snap.History[i].ResolutionEvidence == session.QCSupersededByArbitrationReason
-		if !withheld {
-			continue
-		}
-		snap.History[i].RepairHint = ""
-		for j := range snap.History[i].NegotiationHistory {
-			if snap.History[i].NegotiationHistory[j].Action == "update_hint" {
-				snap.History[i].NegotiationHistory[j].Rationale = ""
-			}
-		}
-	}
-	filtered, err := json.Marshal(snap)
-	if err != nil {
-		return ""
-	}
-	var projected session.QCLedger
-	if err := projected.Restore(filtered); err != nil {
-		return ""
-	}
-	return projected.FormatHistoryForPrompt()
-}
-
-func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
-	for _, issue := range ledger.AllIssues() {
-		if issue.ResolutionEvidence == session.QCSupersededByArbitrationReason {
-			return true
-		}
-	}
-	return false
+	return ledger.FormatHistoryForPrompt()
 }
 
 // frozenQCAuditSystemPrompt is the narrowed lead instruction for frozen verification rounds (relRound > F).

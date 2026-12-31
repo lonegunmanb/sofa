@@ -71,7 +71,7 @@ func context288c(t *testing.T) context.Context {
 func runner288c(host sb.SandboxManager) *sandboxPluginRunner {
 	return &sandboxPluginRunner{manager: host, id: "node-logical", containerID: "container-opaque",
 		pidFile: "/tmp/work-fixture.pid", cmd: exec.Command("/fixture/harness", "fixture argument"),
-		useTCP: true, containerPort: 19501, hostPort: 42001, containerPluginDir: "/.sofa/plugin"}
+		useTCP: true, containerPort: 19510, hostPort: 42001, containerPluginDir: "/.sofa/plugin"}
 }
 
 func lastExec288c(t *testing.T, host *recordingSandboxRPC) sb.ExecStreamRequest {
@@ -107,7 +107,7 @@ func test288cEnvironment(t *testing.T) {
 			require.Len(t, host.execs, 1)
 			want := map[string]string{"NIB_HARNESS_PLUGIN": "1", "SOFA_HARNESS_PLUGIN": "1", "PLUGIN_CLIENT_CERT": "fixture-certificate", "PLUGIN_OTHER": "kept"}
 			if tcp {
-				want["PLUGIN_MIN_PORT"], want["PLUGIN_MAX_PORT"] = "19501", "19501"
+				want["PLUGIN_MIN_PORT"], want["PLUGIN_MAX_PORT"] = "19510", "19510"
 			} else {
 				want["PLUGIN_UNIX_SOCKET_DIR"] = "/.sofa/plugin"
 			}
@@ -131,7 +131,7 @@ func test288cStartWait(t *testing.T) {
 		case <-ctx.Done():
 			return sb.ExecStreamResult{}, ctx.Err()
 		}
-		for _, c := range []sb.ExecStreamChunk{{Stream: "stdout", Data: []byte("1|2|tcp|0.0.0.0:19501|grpc\n")}, {Stream: "stderr", Data: []byte("fixture diagnostic\n")}} {
+		for _, c := range []sb.ExecStreamChunk{{Stream: "stdout", Data: []byte("1|2|tcp|0.0.0.0:19510|grpc\n")}, {Stream: "stderr", Data: []byte("fixture diagnostic\n")}} {
 			if err := send(c); err != nil {
 				return sb.ExecStreamResult{}, err
 			}
@@ -161,7 +161,7 @@ func test288cStartWait(t *testing.T) {
 	require.NoError(t, streamCtx.Err())
 	out, diag := bufio.NewReader(r.Stdout()), bufio.NewReader(r.Stderr())
 	close(emit)
-	require288cRead(t, ctx, func() (string, error) { return out.ReadString('\n') }, "1|2|tcp|0.0.0.0:19501|grpc\n", nil)
+	require288cRead(t, ctx, func() (string, error) { return out.ReadString('\n') }, "1|2|tcp|0.0.0.0:19510|grpc\n", nil)
 	require288cRead(t, ctx, func() (string, error) { return diag.ReadString('\n') }, "fixture diagnostic\n", nil)
 	require.Contains(t, r.Diagnose(ctx), "fixture diagnostic")
 	waiting := make(chan error, 1)
@@ -273,8 +273,8 @@ func test288cTCP(t *testing.T) {
 		port, published int
 	}{
 		{"127.0.0.1:19500", "127.0.0.1:42000", 19500, 42000},
-		{"0.0.0.0:19501", "127.0.0.1:42001", 19501, 42001},
-		{"[::]:19502", "127.0.0.1:42002", 19502, 42002},
+		{"0.0.0.0:19510", "127.0.0.1:42001", 19510, 42001},
+		{"[::]:19511", "127.0.0.1:42002", 19511, 42002},
 		{"[::1]:19500", "127.0.0.1:42000", 19500, 42000},
 		{":19500", "127.0.0.1:42000", 19500, 42000},
 	} {
@@ -388,16 +388,16 @@ func test288cShared(t *testing.T) {
 	t.Parallel()
 	ctx, host := context288c(t), newRecordingSandboxRPC(t)
 	req, l := request288c(t, host, true)
-	workPort, expert1Port, expert2Port := port288c(t), port288c(t), port288c(t)
-	host.forwarded = map[uint32]uint32{19500: workPort, 19501: expert1Port, 19502: expert2Port}
+	workPort := port288c(t)
+	host.forwarded = map[uint32]uint32{19500: workPort}
 	host.onExec = loopback288c(t, host, "")
 	spec := rpcManagedSpec(t, host)
-	spec.PublishPluginPort, spec.ExtraPluginPorts = true, []int{19501, 19502}
+	spec.PublishPluginPort = true
 	managed, err := l.engine.StartManagedContainer(ctx, spec)
 	require.NoError(t, err)
 	require.Equal(t, "work-node", managed.ContainerName)
-	req.NodeContainer = &NodeContainerTarget{ContainerName: managed.ContainerName, HostOS: "linux", UseTCPPlugin: true, HostPluginPort: int(workPort), ExtraHostPluginPorts: map[int]int{19501: int(expert1Port), 19502: int(expert2Port)}}
-	firstGroup := []struct{ role, port string }{{"work", "19500"}, {NodeExpert1Role, "19501"}, {NodeExpert2Role, "19502"}}
+	req.NodeContainer = &NodeContainerTarget{ContainerName: managed.ContainerName, HostOS: "linux", UseTCPPlugin: true, HostPluginPort: int(workPort)}
+	firstGroup := []struct{ role, port string }{{"work", "19500"}}
 	exerciseSharedRoles288c(t, ctx, l, req, firstGroup)
 	qcGroup := []struct{ role, port string }{{"qc", "19500"}}
 	exerciseSharedRoles288c(t, ctx, l, req, qcGroup)

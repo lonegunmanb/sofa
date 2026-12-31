@@ -103,7 +103,7 @@ func (tc *qc275NerdctlCase) prepareRootsAndParams(t *testing.T) {
 		workPlatform:     harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
 	}
 	require.NoError(t, stageRunBundle(tc.st))
-	tc.staged = tc.st.nodeContainerStartParams(&harnessspec.HarnessConfig{Name: "qc"}, nil, nil)
+	tc.staged = tc.st.nodeContainerStartParams(&harnessspec.HarnessConfig{Name: "qc"})
 	tc.legacy = tc.staged
 	tc.legacy.NibRORootDir = ""
 	tc.legacy.NibRWRootDir = ""
@@ -157,7 +157,7 @@ func TestQC275NerdctlStagedMountLayoutFitsAndReachesLauncher(t *testing.T) {
 
 func assertQC275DualRootMountIsolation(t *testing.T, tc *qc275NerdctlCase) {
 	t.Helper()
-	stagedSpec := newNodeContainerSpec(tc.staged, tc.workHarness, tc.qcHarness, tc.staged.PluginSocketDir, false, "", "")
+	stagedSpec := newNodeContainerSpec(tc.staged, tc.workHarness, tc.qcHarness, tc.staged.PluginSocketDir, false)
 	stagedDescriptors, err := sandboxruntime.ManagedContainerMountDescriptors(stagedSpec, "")
 	require.NoError(t, err)
 	var sawRO, sawRW, sawHarness bool
@@ -501,7 +501,7 @@ func assertQC275PluginSocketTransport(t *testing.T, hostOS, runtimeName string, 
 	}
 
 	st := &runState{cfg: *cfg, req: req, roots: *roots, workWorkspaceDir: roots.workspaceDir}
-	params := st.nodeContainerStartParams(nil, nil, nil)
+	params := st.nodeContainerStartParams(nil)
 	if wantTCP {
 		assert.Empty(t, params.PluginSocketDir)
 	} else {
@@ -511,7 +511,7 @@ func assertQC275PluginSocketTransport(t *testing.T, hostOS, runtimeName string, 
 		assert.Equal(t, roots.pluginSocketDir, resolved)
 	}
 
-	spec := newNodeContainerSpec(params, t.TempDir(), t.TempDir(), params.PluginSocketDir, wantTCP, "", "")
+	spec := newNodeContainerSpec(params, t.TempDir(), t.TempDir(), params.PluginSocketDir, wantTCP)
 	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
 	hasRWRoot := false

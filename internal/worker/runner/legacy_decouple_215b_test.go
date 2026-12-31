@@ -149,24 +149,18 @@ func TestSlice215bExecutorDTOJSONCompat(t *testing.T) {
 		DecisionRequest:   &session.DecisionRequest{Question: "Proceed?", Options: []string{"yes", "no"}},
 		PauseReason:       "human",
 		FailureReason:     "none",
-		ArbitrationDecision: &ArbitrationDecisionPayload{
-			TriggerRound: 2,
-			RouteReason:  "split",
-			FinalSHA:     strings.Repeat("c", 40),
-		},
 	}
 	rawOutcome, err := json.Marshal(outcome)
 	require.NoError(t, err)
 	assertRunnerJSONHasKeys(t, rawOutcome,
 		"status", "work_branch", "commit_sha", "result_json", "artifacts", "fallback_name",
 		"fallback_target", "fallback_reason", "fallback_artifacts", "decision_request",
-		"pause_reason", "failure_reason", "arbitration_decision",
+		"pause_reason", "failure_reason",
 	)
 	var decodedOutcome NodeOutcome
 	require.NoError(t, json.Unmarshal(rawOutcome, &decodedOutcome))
 	assert.Equal(t, outcome.Status, decodedOutcome.Status)
 	assert.Equal(t, outcome.DecisionRequest, decodedOutcome.DecisionRequest)
-	assert.Equal(t, outcome.ArbitrationDecision, decodedOutcome.ArbitrationDecision)
 	rerunOutcome, err := json.Marshal(decodedOutcome)
 	require.NoError(t, err)
 	assert.Equal(t, string(rawOutcome), string(rerunOutcome), "outcome round-trip must be stable")
@@ -175,7 +169,7 @@ func TestSlice215bExecutorDTOJSONCompat(t *testing.T) {
 	require.NoError(t, err)
 	assertRunnerJSONOmitsKeys(t, minimalOutcome,
 		"work_branch", "commit_sha", "result_json", "artifacts", "fallback_name",
-		"decision_request", "pause_reason", "failure_reason", "arbitration_decision",
+		"decision_request", "pause_reason", "failure_reason",
 	)
 
 	req := ExecuteNodeRequest{

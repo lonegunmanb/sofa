@@ -6,10 +6,6 @@ const (
 	QCSeveritySuggestion = "suggestion"
 )
 
-// QCSupersededByArbitrationReason is the resolution evidence recorded when arbitration archives
-// every open issue before a stateless fresh QC starts.
-const QCSupersededByArbitrationReason = "superseded_by_arbitration"
-
 // QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
 type QCIssueInput struct {
 	Criterion        string `json:"criterion"`

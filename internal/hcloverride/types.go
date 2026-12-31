@@ -65,6 +65,5 @@ type AvailableSymbols struct {
 	Tools          []string `json:"tools,omitempty"`
 	MCPTools       []string `json:"mcp_tools,omitempty"`
 	MCPResources   []string `json:"mcp_resources,omitempty"`
-	Arbitrators    []string `json:"arbitrators,omitempty"`
 	SelfAttrs      []string `json:"self_attrs,omitempty"`
 }

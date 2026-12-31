@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
@@ -1452,10 +1451,6 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.E
 	if strings.TrimSpace(cfg.Model) == "" {
 		return fmt.Errorf("%s model must not be empty", scope)
 	}
-	fillWorkerArbitratorSnapshot(cfg, ctx)
-	if err := workerspec.ValidateWorkerQCArbitrator(*cfg, nil); err != nil {
-		return err
-	}
 	if _, err := requireKnownNonBlankStringVal(cfg.SystemPrompt, scope+" system_prompt"); err != nil {
 		return err
 	}
@@ -1506,18 +1501,6 @@ func validateWorkerBlockRefs(cfg *workerspec.Config, scope string) error {
 		}
 	}
 	return nil
-}
-
-func fillWorkerArbitratorSnapshot(cfg *workerspec.Config, ctx *hcl.EvalContext) {
-	if cfg.QC == nil || cfg.QC.ArbitratorAddr == "" {
-		return
-	}
-	if cfg.QC.ArbitratorConfig != nil && cfg.QC.ArbitratorConfig.DuoReview != nil {
-		return
-	}
-	if snapshot, ok := workerspec.LookupArbitratorConfig(ctx, cfg.QC.ArbitratorAddr); ok {
-		cfg.QC.ArbitratorConfig = snapshot
-	}
 }
 
 func validateWorkerPrompt(cfg *workerspec.Config, scope string) error {
@@ -1816,10 +1799,6 @@ func decodeQCFromPlanValMode(val cty.Value, plannedQC *workerspec.QCConfig, scop
 		skillDirs = slices.Clone(plannedQC.SkillDirectories)
 	}
 	negotiationSet := resolveQCNegotiationSet(val, maxNegotiationRounds)
-	arbitratorVal, arbitratorAddr, arbitratorCfg, err := decodeQCArbitratorFields(val, scope)
-	if err != nil {
-		return nil, err
-	}
 	reviseTriage, err := decodeQCReviseTriageFromPlanValMode(val, scope, allowUnknownTriage)
 	if err != nil {
 		return nil, err
@@ -1842,9 +1821,6 @@ func decodeQCFromPlanValMode(val cty.Value, plannedQC *workerspec.QCConfig, scop
 		MaxQCNegotiationRoundsSet: negotiationSet,
 		MaxGatekeeperReworks:      maxGKReworks,
 		MaxGatekeeperReworksSet:   maxGKReworksSet,
-		Arbitrator:                arbitratorVal,
-		ArbitratorAddr:            arbitratorAddr,
-		ArbitratorConfig:          arbitratorCfg,
 		ReviseTriage:              reviseTriage,
 		Gatekeepers:               gatekeepers,
 		ToolIDs:                   readStringSliceAttr(val, "tool_ids"),
@@ -2168,34 +2144,6 @@ func resolveQCNegotiationSet(val cty.Value, maxNegotiationRounds int) bool {
 		return maxNegotiationRounds != workerspec.DefaultMaxQCNegotiationRounds
 	}
 	return false
-}
-
-func decodeQCArbitratorFields(val cty.Value, scope string) (cty.Value, string, *arbitratorspec.ArbitratorConfig, error) {
-	arbitratorVal := cty.NullVal(cty.EmptyObject)
-	arbitratorAddr := ""
-	if raw := attrOrNil(val, "arbitrator"); raw != cty.NilVal {
-		unmarkedArbitrator, _ := raw.UnmarkDeep()
-		if !unmarkedArbitrator.IsNull() {
-			addr, err := workerspec.ArbitratorReferenceAddress(raw)
-			if err != nil {
-				return cty.NilVal, "", nil, fmt.Errorf("%s: %w", scope, err)
-			}
-			arbitratorVal = raw
-			arbitratorAddr = addr
-		}
-	}
-	var arbitratorCfg *arbitratorspec.ArbitratorConfig
-	if raw := attrOrNil(val, "arbitrator_config"); raw != cty.NilVal {
-		unmarkedSnapshot, _ := raw.UnmarkDeep()
-		if !unmarkedSnapshot.IsNull() {
-			decoded, err := workerspec.DecodeArbitratorConfigValue(scope+" qc arbitrator", raw)
-			if err != nil {
-				return cty.NilVal, "", nil, err
-			}
-			arbitratorCfg = decoded
-		}
-	}
-	return arbitratorVal, arbitratorAddr, arbitratorCfg, nil
 }
 
 func decodeFallbacksFromPlanList(val cty.Value) ([]workerspec.FallbackConfig, error) {

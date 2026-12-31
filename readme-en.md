@@ -126,7 +126,7 @@ A `worker` can describe a small task or an entire specification-driven implement
 
 Supported Agent Harness plugins (all isolated behind a `hashicorp/go-plugin` gRPC boundary): `copilot`, `codex`, `claude`, and `agy`.
 
-A `worker` may configure a Work Session, an independent read-only QC Session, and an optional `arbitrator "duo_review"` dual-expert arbitration protocol (concurrently invoking two independent read-only experts when QC deadlocks, or escalating to a human decision). Work and QC within the same epoch share one sandbox container (isolated via `exec` and read-only workspace boundaries); the candidate is frozen during QC so code cannot change while being reviewed.
+A `worker` may configure a Work Session and an independent read-only QC Session. Work and QC within the same epoch share one sandbox container (isolated via `exec` and read-only workspace boundaries); the candidate is frozen during QC so code cannot change while being reviewed.
 
 A node may publish a successful result only after passing configured quality checks and deterministic `gatekeeper` commands. A report claiming "passed" never substitutes for real exit codes, test records, and commit verification.
 
