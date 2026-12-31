@@ -188,8 +188,7 @@ function processEvent(state: StreamState, ev: LogEvent): void {
   if (DELTA_KINDS.has(kind)) {
     const streamKey = streamKeyOf(ev, kind)
     // Close any other open stream belonging to this same session so intra-session transitions
-    // never reopen closed lines, while concurrent sessions (e.g. duo_review expert1/expert2)
-    // each keep their own open delta line.
+    // never reopen closed lines, while concurrent sessions each keep their own open delta line.
     closeOpenForSession(state, sessionKey, streamKey)
     if (!text) return
 
