@@ -914,7 +914,7 @@ func (a *RunActor) dispatchGitTasks(ctx context.Context, tasks []gitTaskAction) 
 	for _, task := range tasks {
 		key := gitDeleteCancelKey{RunID: task.runID, NodeAddr: task.nodeAddr, Kind: task.kind, Token: task.token}
 		dispatchCtx, cancel, completion := withTrackedGitDispatch(ctx, key)
-		if !a.registerGitDispatch(task.runID, completion, cancel) {
+		if !a.registerGitDispatch(ctx, task, completion, cancel) {
 			cancel()
 			continue
 		}
@@ -1004,20 +1004,32 @@ func (a *RunActor) rollbackGitDeletionFenceIfRunning(ctx context.Context, runID 
 	}
 }
 
-// registerGitDispatch records one tracked dispatch unless deletion has already fenced the run.
-func (a *RunActor) registerGitDispatch(runID string, completion *gitDispatchCompletion, cancel context.CancelFunc) bool {
+// registerGitDispatch is the handoff admission point. A pause, rerun or callback
+// can supersede the saved plan while reconciliation is outside the lock.
+func (a *RunActor) registerGitDispatch(ctx context.Context, task gitTaskAction, completion *gitDispatchCompletion, cancel context.CancelFunc) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.isGitDeletionFencedLocked(runID) {
+	if a.isGitDeletionFencedLocked(task.runID) {
+		return false
+	}
+	st, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || st.RunID != task.runID || isRunDeletingOrDeleted(st.Status) || pauseFencesGitWork(&st) {
+		return false
+	}
+	rec := st.Nodes[task.nodeAddr]
+	if !ownsPendingGitOp(rec, task.kind, task.token) {
+		return false
+	}
+	if isTerminalRunStatus(st.Status) && (!rec.ForceAcceptPending || !isForceAcceptAllowedGitKind(task.kind)) {
 		return false
 	}
 	if a.gitDispatchTrackers == nil {
 		a.gitDispatchTrackers = make(map[string]*gitDispatchRunTracker)
 	}
-	tracker := a.gitDispatchTrackers[runID]
+	tracker := a.gitDispatchTrackers[task.runID]
 	if tracker == nil {
 		tracker = newGitDispatchRunTracker()
-		a.gitDispatchTrackers[runID] = tracker
+		a.gitDispatchTrackers[task.runID] = tracker
 	}
 	tracker.add(completion, cancel)
 	return true
@@ -1178,13 +1190,9 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	if !exists {
 		return persistedRunState{}, nil, PendingGitOpRecord{}, &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
-	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted ||
-		(isTerminalRunStatus(st.Status) && !hasPendingForceAccept(st)) {
-		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
-	}
-	// A parked run never accepts an out-of-turn Git answer: pause fences every outstanding
-	// suspension, and a late callback must stay inert until an explicit resume re-queues it.
-	if st.Status == RunStatusPaused && !hasPendingForceAccept(st) {
+	// A parked run never accepts an out-of-turn Git answer. A cooperative
+	// pause still waiting for its workers may settle an owned in-flight op.
+	if isRunDeletingOrDeleted(st.Status) || st.Status == RunStatusPaused {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	rec := st.Nodes[req.NodeAddr]
@@ -1195,21 +1203,27 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 	// A FAILED run with a pending force-accept admits only that node's promotion operations.
 	// Every other callback (for example a sibling's base-anchor result) stays stale until the
 	// acceptance is confirmed and the ordinary planner makes the run runnable again.
-	if isTerminalRunStatus(st.Status) && hasPendingForceAccept(st) &&
-		(!rec.ForceAcceptPending || !isForceAcceptAllowedGitKind(op.Kind)) {
+	if isTerminalRunStatus(st.Status) && (!rec.ForceAcceptPending || !isForceAcceptAllowedGitKind(op.Kind)) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
-	// Work promotions are ref-scoped and deliberately outlive a node epoch bump: a rework must not
-	// invalidate the answer to a push that is already in flight. The unique token still fences every
-	// other operation.
-	if strings.TrimSpace(op.Token) == "" || op.Token != req.Token || op.Kind != req.Kind ||
-		(op.NodeEpoch != rec.CurrentEpoch && !isWorkPromotionKind(op.Kind)) ||
+	if !ownsPendingGitOp(rec, req.Kind, req.Token) ||
 		(req.Ref != "" && req.Ref != op.Ref) ||
 		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) ||
 		(req.CandidateRef != "" && req.CandidateRef != op.CandidateRef) {
 		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	return st, rec, op, nil, nil
+}
+
+// ownsPendingGitOp requires the current token and epoch. Ref-scoped work
+// promotions can outlive an epoch bump, but still require their original token.
+func ownsPendingGitOp(rec *nodeStateRecord, kind GitOpKind, token string) bool {
+	if rec == nil || rec.PendingGitOp == nil {
+		return false
+	}
+	op := rec.PendingGitOp
+	return strings.TrimSpace(op.Token) != "" && op.Token == token && op.Kind == kind &&
+		(op.NodeEpoch == rec.CurrentEpoch || isWorkPromotionKind(kind))
 }
 
 // handleGitTaskError records a failed out-of-band Git operation. It unlocks a.mu before publishing.

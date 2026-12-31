@@ -4865,9 +4865,25 @@ func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, s
 	if paused {
 		return dispatchedNow, false, nil
 	}
+	if blocked, err := a.reconcileDispatchBlocked(ctx); blocked || err != nil {
+		lease.release(ctx)
+		return dispatchedNow, false, err
+	}
 	outcomes := a.dispatchNodes(ctx, runID, plan.dispatches)
 	lease.release(ctx)
 	return a.foldReconcileDispatches(ctx, st, plan, outcomes, dispatchedNow)
+}
+
+// reconcileDispatchBlocked checks the current run after the scheduling lease
+// was granted. PauseRun may have committed since the worker dispatch was planned.
+func (a *RunActor) reconcileDispatchBlocked(ctx context.Context) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	current, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists || isRunDeletingOrDeleted(current.Status) || current.Status == RunStatusPaused {
+		return true, err
+	}
+	return pauseFencesGitWork(&current), nil
 }
 
 // foldReconcileDispatches writes the concurrent dispatch batch back in plan order.
@@ -4997,9 +5013,6 @@ func (a *RunActor) adoptReconcileTerminalOutcome(
 // exactly one enqueue iteration before returning.
 func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, plan *reconcilePlanResult, stopAfterFirst bool) (int, bool, error) {
 	enqueuedNow := 0
-	if status, ok := a.existingRunStatus(ctx); ok && isRunDeletingOrDeleted(status) {
-		return enqueuedNow, false, nil
-	}
 	for _, enq := range plan.enqueues {
 		lease, paused, pauseErr := a.beginSchedulingAdmission(ctx, st.RunID)
 		if pauseErr != nil {
@@ -5007,6 +5020,14 @@ func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunS
 		}
 		if paused {
 			return enqueuedNow, false, nil
+		}
+		blocked, err := a.reconcileEnqueueBlocked(ctx, enq)
+		if blocked || err != nil {
+			lease.release(ctx)
+			if err != nil {
+				return enqueuedNow, false, err
+			}
+			continue
 		}
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
@@ -5049,6 +5070,29 @@ func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunS
 		}
 	}
 	return enqueuedNow, false, nil
+}
+
+// reconcileEnqueueBlocked rechecks pause and ownership after acquiring the
+// scheduling lease. A recovery plan can outlive the force tick that retired it.
+func (a *RunActor) reconcileEnqueueBlocked(ctx context.Context, enq enqueueMergeAction) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists || isRunDeletingOrDeleted(st.Status) || st.Status == RunStatusPaused {
+		return true, err
+	}
+	if st.Status == RunStatusPausing && (st.ForcePause || pauseGraceExpired(a, &st)) {
+		return true, nil
+	}
+	if st.Status != RunStatusPausing && !enq.recovery {
+		return false, nil
+	}
+	merge, source := st.Nodes[enq.mergeCanonAddr], st.Nodes[enq.sourceCanon]
+	if merge == nil || source == nil || merge.MergeEpoch != enq.mergeEpoch || source.CurrentEpoch != enq.sourceEpoch {
+		return true, nil
+	}
+	track := merge.MergeCandidates[enq.sourceCanon]
+	return track.SourceEpoch != enq.sourceEpoch || track.State != protocol.MergeTrackEnqueuing, nil
 }
 
 // foldMergeEnqueueLocked folds one EnqueueCandidate response into its merge host record.
@@ -10320,6 +10364,8 @@ func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickAc
 	tick.forceMerges = pauseForceMergeActions(st, "pause:grace_expired")
 	st.ForcePause = true
 	st.PauseGraceDeadline = time.Time{}
+	// Fence callbacks in the same save as ForcePause, even if cancel cannot finish.
+	clearPendingGitOps(st)
 	return tick
 }
 
@@ -11087,8 +11133,8 @@ func resumeNodeRecordWithMode(st *persistedRunState, canon string, rec *nodeStat
 		// A FAILED node's nib task is terminal and cannot be resumed in place. Bump the
 		// deterministic generation so Reconcile submits a fresh attempt while preserving
 		// the node's checkpoints and work-branch state. A global resume never revives
-		// failed work.
-		if !preserveFailed {
+		// failed work. An accepted checkpoint still being promoted owns this generation.
+		if !preserveFailed && !rec.ForceAcceptPending {
 			convergeNodeLeftWaitingHumanLocked(st, rec, time.Now().UTC(), false)
 			bumpNibTaskGenerationIfOwned(rec)
 			rec.Status = StatusPending

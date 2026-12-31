@@ -134,21 +134,24 @@ func (a *RunActor) ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeRe
 	if pausedResp, err := a.systemPausedForceSucceedResp(ctx, addr); err != nil || pausedResp != nil {
 		return pausedResp, err
 	}
-	prior, earlyResp, err := a.loadForceSucceedNodePrior(ctx, addr)
-	if err != nil || earlyResp != nil {
-		return earlyResp, err
-	}
 	expectedSHA := strings.TrimSpace(req.ExpectedCheckpointSHA)
+	prior, earlyResp, err := a.loadForceSucceedNodePrior(ctx, addr, expectedSHA)
+	if err != nil {
+		return nil, err
+	}
+	if earlyResp != nil {
+		return a.replyForceSucceedReplay(ctx, addr, earlyResp), nil
+	}
 	cp, badResp, err := a.validateForceSucceedCheckpoint(ctx, prior, addr, allow, expectedSHA)
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
-	cur, recSnap, priorStatus, priorErr, awakened, pending, idemResp, badResp, err := a.prepareForceSucceedNode(ctx, addr, prior, cp, reason, source)
+	cur, recSnap, priorStatus, priorErr, awakened, pending, idemResp, badResp, err := a.prepareForceSucceedNode(ctx, addr, prior, cp, expectedSHA, reason, source)
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
 	if idemResp != nil {
-		return idemResp, nil
+		return a.replyForceSucceedReplay(ctx, addr, idemResp), nil
 	}
 	if !pending {
 		a.syncOperatorAndEvents(ctx, cur)
@@ -203,7 +206,7 @@ func (a *RunActor) systemPausedForceSucceedResp(ctx context.Context, addr string
 	}, nil
 }
 
-func (a *RunActor) loadForceSucceedNodePrior(ctx context.Context, addr string) (forceSucceedNodePrior, *ForceSucceedNodeResp, error) {
+func (a *RunActor) loadForceSucceedNodePrior(ctx context.Context, addr, expectedSHA string) (forceSucceedNodePrior, *ForceSucceedNodeResp, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -219,7 +222,7 @@ func (a *RunActor) loadForceSucceedNodePrior(ctx context.Context, addr string) (
 		badResp.RunID = st.RunID
 		return forceSucceedNodePrior{}, badResp, nil
 	}
-	rec, idemResp, badResp := forceSucceedPrecheckNode(st, addr, "", 0, false)
+	rec, idemResp, badResp := forceSucceedPrecheckNode(st, addr, expectedSHA, "", 0, false)
 	if idemResp != nil {
 		return forceSucceedNodePrior{}, idemResp, nil
 	}
@@ -246,7 +249,7 @@ func (a *RunActor) loadForceSucceedNodePrior(ctx context.Context, addr string) (
 
 // forceSucceedPrecheckNode validates node existence, idempotency, and guard rails. When
 // checkTaskIdentity is true it also rejects a node whose nib identity changed since validation.
-func forceSucceedPrecheckNode(st persistedRunState, addr, taskID string, generation uint64, checkTaskIdentity bool) (*nodeStateRecord, *ForceSucceedNodeResp, *ForceSucceedNodeResp) {
+func forceSucceedPrecheckNode(st persistedRunState, addr, expectedSHA, taskID string, generation uint64, checkTaskIdentity bool) (*nodeStateRecord, *ForceSucceedNodeResp, *ForceSucceedNodeResp) {
 	rec, ok := st.Nodes[addr]
 	if !ok {
 		return nil, nil, &ForceSucceedNodeResp{
@@ -256,12 +259,10 @@ func forceSucceedPrecheckNode(st persistedRunState, addr, taskID string, generat
 		}
 	}
 	if rec.Status == StatusSucceeded {
-		if rec.WorkPromotionPending && rec.ForceAcceptPending {
-			return rec, forceSucceedPendingResp(st, addr, rec, forceSucceedCheckpoint{}, st.RunID), nil
+		if !rec.ForceAcceptPending {
+			return rec, forceSucceedIdempotentResp(st, addr, rec), nil
 		}
-		return rec, forceSucceedIdempotentResp(st, addr, rec), nil
-	}
-	if badResp := forceSucceedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
+	} else if badResp := forceSucceedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
 		badResp.RunID = st.RunID
 		return nil, nil, badResp
 	}
@@ -271,6 +272,19 @@ func forceSucceedPrecheckNode(st persistedRunState, addr, taskID string, generat
 			ErrorCode: ErrCodeConflict, ErrorMessage: "node state changed while preparing force-succeed",
 			AwakenedDownstream: []string{},
 		}
+	}
+	// The first acceptance owns the checkpoint and metadata until promotion settles
+	// or a rerun invalidates the execution. A retry does not validate or publish again.
+	if rec.ForceAcceptPending {
+		cp := forceSucceedCheckpoint{
+			Ref:       resumeCheckpointRef{Seq: rec.ForceAcceptCheckpointSeq},
+			CommitSHA: rec.ForceAcceptCheckpointSHA, GatekeeperVerified: rec.ForceAcceptGatekeeperVerified,
+		}
+		prior := forceSucceedNodePrior{status: rec.Status, runStatus: st.Status}
+		if badResp := forceSucceedExpectedSHAConflictResp(st.RunID, addr, prior, cp, expectedSHA); badResp != nil {
+			return nil, nil, badResp
+		}
+		return rec, forceSucceedPendingResp(st, addr, rec, cp, st.RunID), nil
 	}
 	return rec, nil, nil
 }
@@ -569,7 +583,7 @@ func (a *RunActor) prepareForceSucceedNode(
 	addr string,
 	prior forceSucceedNodePrior,
 	cp forceSucceedCheckpoint,
-	reason string,
+	expectedSHA, reason string,
 	source session.CallerSource,
 ) (persistedRunState, *nodeStateRecord, NodeStatus, string, []string, bool, *ForceSucceedNodeResp, *ForceSucceedNodeResp, error) {
 	a.mu.Lock()
@@ -597,7 +611,7 @@ func (a *RunActor) prepareForceSucceedNode(
 			AwakenedDownstream: []string{},
 		}, nil
 	}
-	if _, idem, badResp := forceSucceedPrecheckNode(cur, addr, prior.taskID, prior.generation, true); idem != nil || badResp != nil {
+	if _, idem, badResp := forceSucceedPrecheckNode(cur, addr, expectedSHA, prior.taskID, prior.generation, true); idem != nil || badResp != nil {
 		return persistedRunState{}, nil, "", "", nil, false, idem, badResp, nil
 	}
 	loaded, stateErr, gone, loadErr := a.loadArchiveForNodeEventLocked(ctx, &cur)
@@ -610,7 +624,7 @@ func (a *RunActor) prepareForceSucceedNode(
 			AwakenedDownstream: []string{},
 		}, nil
 	}
-	rec, idem, badResp := forceSucceedPrecheckNode(cur, addr, prior.taskID, prior.generation, true)
+	rec, idem, badResp := forceSucceedPrecheckNode(cur, addr, expectedSHA, prior.taskID, prior.generation, true)
 	if idem != nil || badResp != nil {
 		return persistedRunState{}, nil, "", "", nil, false, idem, badResp, nil
 	}
@@ -752,15 +766,31 @@ func (a *RunActor) publishNodeForceAcceptedEvent(ctx context.Context, runID stri
 	}
 }
 
-func (a *RunActor) finishForceSucceedNode(ctx context.Context, st persistedRunState, addr string, rec *nodeStateRecord, cp forceSucceedCheckpoint) (*ForceSucceedNodeResp, error) {
+// replyForceSucceedReplay runs after the state lock has been released. The first
+// acceptance may have committed before a reminder or wake reached its destination.
+func (a *RunActor) replyForceSucceedReplay(ctx context.Context, addr string, resp *ForceSucceedNodeResp) *ForceSucceedNodeResp {
+	if resp.Pending {
+		if err := a.redriveForceSucceed(ctx, addr); err != nil {
+			resp.ErrorMessage = fmt.Sprintf("force-succeed promotion is pending and retryable: %v", err)
+		}
+	}
+	return resp
+}
+
+func (a *RunActor) redriveForceSucceed(ctx context.Context, addr string) error {
 	if a.isAsyncMode() {
 		a.scheduleAsyncForceSucceed(ctx, addr)
-		return forceSucceedPendingResp(st, addr, rec, cp, a.ID()), nil
+		return nil
 	}
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
 	}
-	if _, err := a.Reconcile(ctx, &ReconcileReq{Reason: "force-succeed:" + addr}); err != nil {
+	_, err := a.Reconcile(ctx, &ReconcileReq{Reason: "force-succeed:" + addr})
+	return err
+}
+
+func (a *RunActor) finishForceSucceedNode(ctx context.Context, st persistedRunState, addr string, rec *nodeStateRecord, cp forceSucceedCheckpoint) (*ForceSucceedNodeResp, error) {
+	if err := a.redriveForceSucceed(ctx, addr); err != nil {
 		latest, latestRec, _ := a.loadForceSucceedOutcomeState(ctx, addr)
 		if latestRec != nil && latestRec.ForceAcceptPending {
 			resp := forceSucceedPendingResp(latest, addr, latestRec, cp, a.ID())
@@ -768,6 +798,9 @@ func (a *RunActor) finishForceSucceedNode(ctx context.Context, st persistedRunSt
 			return resp, nil
 		}
 		return nil, err
+	}
+	if a.isAsyncMode() {
+		return forceSucceedPendingResp(st, addr, rec, cp, a.ID()), nil
 	}
 	latest, latestRec, awakened := a.loadForceSucceedOutcomeState(ctx, addr)
 	if latestRec != nil && !latestRec.ForceAcceptPending && !latestRec.WorkPromotionPending &&
