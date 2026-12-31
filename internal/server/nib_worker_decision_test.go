@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,7 +19,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
-	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -39,12 +37,15 @@ type issue117FakeNibClient struct {
 func (f *issue117FakeNibClient) ListWorkers(context.Context, bool) (*nibclient.WorkersResponse, error) {
 	return &nibclient.WorkersResponse{}, nil
 }
+
 func (f *issue117FakeNibClient) UpdateWorkerTaints(context.Context, string, nibclient.UpdateWorkerTaintsRequest) (*nibclient.WorkerTaintsResponse, error) {
 	return &nibclient.WorkerTaintsResponse{}, nil
 }
+
 func (f *issue117FakeNibClient) ListDecisions(context.Context, ...nibclient.DecisionFilter) (*nibclient.ListDecisionsResponse, error) {
 	return &nibclient.ListDecisionsResponse{}, nil
 }
+
 func (f *issue117FakeNibClient) CreateDecision(_ context.Context, req nibclient.CreateDecisionRequest) (*nibclient.Decision, error) {
 	f.created = append(f.created, req)
 	return &nibclient.Decision{
@@ -58,104 +59,21 @@ func (f *issue117FakeNibClient) CreateDecision(_ context.Context, req nibclient.
 		CreatedAt:  time.Now().UTC(),
 	}, nil
 }
+
 func (f *issue117FakeNibClient) AnswerDecision(context.Context, string, nibclient.AnswerDecisionRequest) (*nibclient.AnswerDecisionResponse, error) {
 	return &nibclient.AnswerDecisionResponse{Accepted: true}, nil
 }
+
 func (f *issue117FakeNibClient) GetTask(context.Context, string, uint64) (*task.GetTaskResp, error) {
 	if f.taskState != nil {
 		return f.taskState, nil
 	}
 	return &task.GetTaskResp{Found: true, ControlVersion: 3, Status: model.TaskStatusDecisionAnswered}, nil
 }
+
 func (f *issue117FakeNibClient) ResumeTask(_ context.Context, req task.ResumeTaskReq) (*task.ResumeTaskResp, error) {
 	f.resumed = append(f.resumed, req)
 	return &task.ResumeTaskResp{Accepted: true, Status: model.TaskStatusQueued}, nil
-}
-
-func TestIssue117_WaitingHumanOutcomeCreatesArbitrationDecisionAndAutoResumes(t *testing.T) {
-	t.Parallel()
-
-	fake := &issue117FakeNibClient{}
-	srv := &Server{
-		cfg: Config{
-			NibClient: fake,
-		},
-	}
-
-	outcomePayload, err := json.Marshal(nibWorkerOutcomePayload{
-		Status:        model.TaskStatusWaitingHuman,
-		OutcomeStatus: string(runner.StatusWaitingHuman),
-		TaskID:        "task-arb-1",
-		Generation:    1,
-		Attempt:       1,
-		PauseReason:   "duo_review arbitration budget exhausted after 2 of 2 consultations",
-		ArbitrationDecision: &runner.ArbitrationDecisionPayload{
-			TriggerRound:      4,
-			IsBudgetExhausted: true,
-			ArbitrationsUsed:  2,
-			MaxArbitrations:   2,
-			RouteReason:       "duo_review arbitration budget exhausted after 2 of 2 consultations",
-			QCSummary:         "QC still sees 1 minor issue",
-			ResultJSON:        json.RawMessage(`{"ok":true}`),
-			CheckpointSeq:     35,
-			FinalSHA:          strings.Repeat("a", 40),
-		},
-	})
-	require.NoError(t, err)
-
-	err = srv.handleNibTaskEvent(context.Background(), task.TaskEvent{
-		TaskID:     "task-arb-1",
-		RunID:      "run-1",
-		NodeAddr:   "worker.s215c",
-		Epoch:      1,
-		Generation: 1,
-		Attempt:    1,
-		Type:       "sofa.worker.outcome",
-		Payload:    outcomePayload,
-	})
-	require.NoError(t, err)
-	require.Len(t, fake.created, 1)
-
-	createdReq := fake.created[0]
-	require.Equal(t, "task-arb-1", createdReq.TaskID)
-	require.Equal(t, uint64(1), createdReq.Generation)
-	require.Equal(t, "run-1", createdReq.OwnerRef.ID)
-	require.Equal(t, "worker.s215c", createdReq.OwnerRef.SubID)
-	require.Contains(t, createdReq.Prompt, "budget exhausted (2/2)")
-
-	// Hydrate back into DecisionCard via decisionCardFromNib.
-	card := decisionCardFromNib(nibclient.Decision{
-		ID:         createdReq.ID,
-		OwnerRef:   createdReq.OwnerRef,
-		TaskID:     createdReq.TaskID,
-		Generation: createdReq.Generation,
-		Status:     "PENDING",
-		Prompt:     createdReq.Prompt,
-		Metadata:   createdReq.Metadata,
-	})
-	require.Equal(t, run.DecisionKindArbitration, card.Kind)
-	require.Equal(t, []string{"approve_e2", "clarify_and_rework", "fail"}, card.Options)
-	require.NotNil(t, card.Arbitration)
-	require.Equal(t, uint64(35), card.Arbitration.CheckpointSeq)
-
-	// Validate directive construction: approve_e2 succeeds with fingerprint.
-	dir, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "approve_e2"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveApproveE2, dir.Action)
-	require.Equal(t, uint64(35), dir.CheckpointSeq)
-	require.JSONEq(t, `{"ok":true}`, string(dir.ResultJSON))
-
-	// clarify_and_rework requires non-empty answer_text.
-	_, err = buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "clarify_and_rework"})
-	require.Error(t, err)
-
-	// Auto-resume increments ControlVersion and binds exact DecisionID.
-	resumed, resumedStatus := srv.nibProxy().resumeTaskAfterDecision(context.Background(), "task-arb-1", 1, createdReq.ID)
-	require.True(t, resumed)
-	require.Equal(t, model.TaskStatusQueued, resumedStatus)
-	require.Len(t, fake.resumed, 1)
-	require.Equal(t, uint64(4), fake.resumed[0].ControlVersion)
-	require.Equal(t, createdReq.ID, fake.resumed[0].DecisionID)
 }
 
 const issue112WidgetHTML = `<html><body><h1>Pick a database</h1></body></html>`
@@ -330,20 +248,6 @@ func issue112OutcomeEvent(t *testing.T, eventID string, outcome nibWorkerOutcome
 	}
 }
 
-func issue112OutcomeEventWithArbitration(t *testing.T, eventID string, arb runner.ArbitrationDecisionPayload) task.TaskEvent {
-	t.Helper()
-	payload := nibWorkerOutcomePayload{
-		Status:              model.TaskStatusWaitingHuman,
-		OutcomeStatus:       string(runner.StatusWaitingHuman),
-		TaskID:              "task-112-1",
-		Generation:          1,
-		Attempt:             1,
-		PauseReason:         arb.RouteReason,
-		ArbitrationDecision: &arb,
-	}
-	return issue112OutcomeEvent(t, eventID, payload)
-}
-
 func issue112HydrateCard(req nibclient.CreateDecisionRequest) run.DecisionCard {
 	return decisionCardFromNib(nibclient.Decision{
 		ID:         req.ID,
@@ -470,151 +374,6 @@ func TestIssue112_RequestDecisionMetadataFallbackWithoutBlobStore(t *testing.T) 
 	require.True(t, card.HasWidget)
 	require.Empty(t, card.WidgetBlobKey)
 	require.Empty(t, card.WidgetSHA256)
-}
-
-func TestIssue112_DuoReviewSplitOptionsAndDirectives(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	fake := &issue112FakeNibClient{}
-	srv := &Server{cfg: Config{NibClient: fake}}
-
-	event := issue112OutcomeEventWithArbitration(t, "evt-112-split", runner.ArbitrationDecisionPayload{
-		TriggerRound:   3,
-		RouteReason:    "duo_review split verdict",
-		SplitReason:    "expert1 overrules QC while expert2 upholds QC",
-		FailedCriteria: []string{"tests"},
-		QCSummary:      "QC flagged missing regression coverage",
-		Expert1: &internalsession.ArbitratorOpinion{
-			ExpertRole:      "expert1",
-			Verdict:         internalsession.ArbitratorVerdictOverruleQC,
-			Summary:         "existing tests are enough",
-			RemediationPlan: "keep the current plan",
-		},
-		Expert2: &internalsession.ArbitratorOpinion{
-			ExpertRole:      "expert2",
-			Verdict:         internalsession.ArbitratorVerdictUpholdQC,
-			Summary:         "add a focused regression test",
-			RemediationPlan: "add regression test for the split path",
-		},
-		ResultJSON:    json.RawMessage(`{"ok":true}`),
-		CheckpointSeq: 12,
-		FinalSHA:      strings.Repeat("a", 40),
-	})
-	require.NoError(t, srv.handleNibTaskEvent(ctx, event))
-	require.Len(t, fake.created, 1)
-
-	req := fake.created[0]
-	require.Contains(t, req.Prompt, "experts disagree")
-	card := issue112HydrateCard(req)
-	require.Equal(t, run.DecisionKindArbitration, card.Kind)
-	require.Equal(t, []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework"}, card.Options)
-	require.NotNil(t, card.Arbitration)
-	require.Equal(t, "expert1", card.Arbitration.Expert1.ExpertRole)
-	require.Equal(t, "expert2", card.Arbitration.Expert2.ExpertRole)
-	require.Contains(t, card.Context, "duo_review round 3")
-	require.Contains(t, card.Context, "split=")
-
-	dir1, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "adopt_expert1"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveAdoptExpert1, dir1.Action)
-	require.Equal(t, "expert1", dir1.SelectedExpertRole)
-	require.Equal(t, "keep the current plan", dir1.SelectedPlan)
-
-	dir2, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "adopt_expert2"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveAdoptExpert2, dir2.Action)
-	require.Equal(t, "expert2", dir2.SelectedExpertRole)
-	require.Equal(t, "add regression test for the split path", dir2.SelectedPlan)
-
-	approve, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "approve_e2"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveApproveE2, approve.Action)
-	require.Equal(t, uint64(12), approve.CheckpointSeq)
-	require.Equal(t, strings.Repeat("a", 40), approve.FinalSHA)
-}
-
-func TestIssue112_DuoReviewOverrideConfirmation(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	fake := &issue112FakeNibClient{}
-	srv := &Server{cfg: Config{NibClient: fake}}
-
-	event := issue112OutcomeEventWithArbitration(t, "evt-112-override", runner.ArbitrationDecisionPayload{
-		TriggerRound:      4,
-		RouteReason:       "duo_review both experts overrule QC",
-		QCSummary:         "QC finding was a false positive",
-		IsOverrideConfirm: true,
-		Expert1: &internalsession.ArbitratorOpinion{
-			ExpertRole: "expert1",
-			Verdict:    internalsession.ArbitratorVerdictOverruleQC,
-			Summary:    "QC finding is invalid",
-		},
-		Expert2: &internalsession.ArbitratorOpinion{
-			ExpertRole: "expert2",
-			Verdict:    internalsession.ArbitratorVerdictOverruleQC,
-			Summary:    "confirmed false positive",
-		},
-		ResultJSON:    json.RawMessage(`{"scope":"ok"}`),
-		CheckpointSeq: 21,
-		FinalSHA:      strings.Repeat("b", 40),
-	})
-	require.NoError(t, srv.handleNibTaskEvent(ctx, event))
-	require.Len(t, fake.created, 1)
-
-	req := fake.created[0]
-	require.Contains(t, req.Prompt, "experts agree that QC was wrong")
-	card := issue112HydrateCard(req)
-	require.Equal(t, run.DecisionKindArbitration, card.Kind)
-	require.Equal(t, []string{"approve_e2", "clarify_and_rework"}, card.Options)
-	require.Equal(t, "approve_e2", card.Recommended)
-	require.NotNil(t, card.Arbitration)
-	require.True(t, card.Arbitration.IsOverrideConfirm)
-
-	dir, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "approve_e2"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveApproveE2, dir.Action)
-	require.Equal(t, uint64(21), dir.CheckpointSeq)
-	require.Equal(t, strings.Repeat("b", 40), dir.FinalSHA)
-	require.JSONEq(t, `{"scope":"ok"}`, string(dir.ResultJSON))
-}
-
-func TestIssue112_DuoReviewBudgetExhaustionFailDirective(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	fake := &issue112FakeNibClient{}
-	srv := &Server{cfg: Config{NibClient: fake}}
-
-	event := issue112OutcomeEventWithArbitration(t, "evt-112-budget", runner.ArbitrationDecisionPayload{
-		TriggerRound:      5,
-		RouteReason:       "duo_review budget exhausted after 2 of 2 consultations",
-		QCSummary:         "QC still sees one issue",
-		IsBudgetExhausted: true,
-		ArbitrationsUsed:  2,
-		MaxArbitrations:   2,
-		Expert1: &internalsession.ArbitratorOpinion{
-			ExpertRole: "expert1",
-			Verdict:    internalsession.ArbitratorVerdictUpholdQC,
-			Summary:    "issue remains",
-		},
-		ResultJSON:    json.RawMessage(`{"ok":true}`),
-		CheckpointSeq: 30,
-		FinalSHA:      strings.Repeat("c", 40),
-	})
-	require.NoError(t, srv.handleNibTaskEvent(ctx, event))
-	require.Len(t, fake.created, 1)
-
-	req := fake.created[0]
-	require.Contains(t, req.Prompt, "budget exhausted (2/2)")
-	card := issue112HydrateCard(req)
-	require.Equal(t, []string{"approve_e2", "clarify_and_rework", "fail"}, card.Options)
-	require.NotNil(t, card.Arbitration)
-	require.True(t, card.Arbitration.IsBudgetExhausted)
-
-	dir, err := buildNibArbitrationDirective(card, RespondDecisionRequest{SelectedOption: "fail", AnswerText: "stop the run"})
-	require.NoError(t, err)
-	require.Equal(t, runner.ArbitrationDirectiveFail, dir.Action)
-	require.Equal(t, "stop the run", dir.HumanFeedback)
-	require.Equal(t, 5, dir.TriggerRound)
 }
 
 func issue112AssertDuplicateConflict(t *testing.T, ctx context.Context) {

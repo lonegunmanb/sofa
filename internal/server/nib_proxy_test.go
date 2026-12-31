@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	internalsession "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -1618,7 +1617,7 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 				RunID: "run-1", NodeAddr: "worker.one", Status: run.StatusWaitingHuman,
 				DecisionCards: []run.DecisionCard{{
 					CardID: "dec-task", RunID: "run-1", NodeAddr: "worker.one",
-					Kind: run.DecisionKindArbitration, Status: run.DecisionStatusPending,
+					Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 					Epoch: 7, Questions: questions,
 				}},
 			},
@@ -1643,7 +1642,7 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 	assert.True(t, resolved.Accepted)
 	require.NotNil(t, resolved.Card)
 	assert.Equal(t, "dec-task", resolved.Card.CardID)
-	assert.Equal(t, run.DecisionKindArbitration, resolved.Card.Kind)
+	assert.Equal(t, run.DecisionKindRequestDecision, resolved.Card.Kind)
 	require.Len(t, resolved.Card.Answers, 1)
 	assert.Equal(t, []string{"yes"}, resolved.Card.Answers["q1"].SelectedOptions)
 	assert.Equal(t, uint64(7), resolved.Epoch)
@@ -1669,7 +1668,7 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &card))
 	require.Len(t, card.Answers, 1)
 	assert.Equal(t, []string{"yes"}, card.Answers["q1"].SelectedOptions)
-	assert.Equal(t, run.DecisionKindArbitration, card.Kind)
+	assert.Equal(t, run.DecisionKindRequestDecision, card.Kind)
 	assert.Equal(t, "ANSWERED", string(card.Status))
 }
 
@@ -2114,17 +2113,15 @@ func assertNibTrapMetadataProjected(t *testing.T, card run.DecisionCard, want ru
 	assert.Equal(t, want.Options, card.Options)
 }
 
-func TestNibProxyDecisionAnswerRejectsInvalidTrapArbitrationAndOversizedAnswers(t *testing.T) {
+func TestNibProxyDecisionAnswerRejectsInvalidTrapAndOversizedAnswers(t *testing.T) {
 	const (
 		runID    = "run-constraints"
 		nodeAddr = "worker.one"
 	)
 	real := startRealNibTestServer(t, []nibclient.Decision{
 		{ID: "dec-trap-feedback", OwnerRef: nibTestHumanTrapOwner(runID, nodeAddr, "trap-human:0:1"), Status: "PENDING", Prompt: "Approve?"},
-		{ID: "dec-arb-clarify", OwnerRef: nibTestOwner(runID, nodeAddr), TaskID: "task-arb", Generation: 1, Status: "PENDING", Prompt: "Arbitrate?"},
 		{ID: "dec-node-big", OwnerRef: nibTestOwner(runID, nodeAddr), TaskID: "task-node", Generation: 1, Status: "PENDING", Prompt: "Describe?"},
 	})
-	arbOptions := []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework", "fail"}
 	backend := &nibTestStateBackend{
 		runStates: map[string]*run.GetRunStateResp{
 			runID: {
@@ -2141,12 +2138,6 @@ func TestNibProxyDecisionAnswerRejectsInvalidTrapArbitrationAndOversizedAnswers(
 						Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
 						Options:     []string{"approve", "reject"},
 						TrapOptions: []run.TrapOption{{ID: "approve", RequireFeedback: true}, {ID: "reject"}},
-					},
-					{
-						CardID: "dec-arb-clarify", RunID: runID, NodeAddr: nodeAddr,
-						Kind: run.DecisionKindArbitration, Status: run.DecisionStatusPending,
-						Options:     arbOptions,
-						Arbitration: &run.ArbitrationDecisionContext{TriggerRound: 2},
 					},
 					{
 						CardID: "dec-node-big", RunID: runID, NodeAddr: nodeAddr,
@@ -2167,15 +2158,13 @@ func TestNibProxyDecisionAnswerRejectsInvalidTrapArbitrationAndOversizedAnswers(
 		body string
 	}{
 		{"dec-trap-feedback", `{"run_id":"run-constraints","node_addr":"worker.one","selected_option":"approve"}`},
-		{"dec-arb-clarify", `{"run_id":"run-constraints","node_addr":"worker.one","selected_option":"clarify_and_rework"}`},
-		{"dec-arb-clarify", `{"run_id":"run-constraints","node_addr":"worker.one","selected_option":"not-a-choice","answer_text":"x"}`},
 		{"dec-node-big", oversized},
 	}
 	for _, tc := range invalid {
 		rec := doNibProxyRequest(t, srv, http.MethodPost, "/api/v1/decisions/"+tc.id+"/respond", tc.body)
 		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	}
-	for _, id := range []string{"dec-trap-feedback", "dec-arb-clarify", "dec-node-big"} {
+	for _, id := range []string{"dec-trap-feedback", "dec-node-big"} {
 		stored, exists, getErr := real.store.Get(context.Background(), id)
 		require.NoError(t, getErr)
 		require.True(t, exists)
@@ -2356,99 +2345,6 @@ func TestNibProxyTrapAnswerRejectsDeletingAndDeletedRuns(t *testing.T) {
 		assert.Equal(t, "PENDING", stored.Status, "run lifecycle rejection must leave %s pending", cardID)
 	}
 	assert.Empty(t, client.answerIDs, "run lifecycle rejections must not reach the nib answer endpoint")
-}
-
-// --- QC-016..QC-020 rework regressions ----------------------------------------
-
-func TestNibProxyArbitrationAnswerRequiresSelectedContext(t *testing.T) {
-	const (
-		runID    = "run-arb-context"
-		nodeAddr = "worker.one"
-	)
-	options := []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework", "fail"}
-	validSHA := strings.Repeat("a", 40)
-	contexts := map[string]*run.ArbitrationDecisionContext{
-		"dec-arb-no-expert1":    {TriggerRound: 2},
-		"dec-arb-no-expert2":    {TriggerRound: 2},
-		"dec-arb-no-fp":         {TriggerRound: 2},
-		"dec-arb-bad-fp":        {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: "not-a-sha"},
-		"dec-arb-bad-artifacts": {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: validSHA, HasArtifacts: true, ArtifactsSHA256: "bad"},
-		"dec-arb-ok-expert1": {
-			TriggerRound: 2,
-			Expert1:      &internalsession.ArbitratorOpinion{ExpertRole: "expert1", Verdict: "overrule_qc", Summary: "fix", RemediationPlan: "plan 1"},
-		},
-		"dec-arb-ok-expert2": {
-			TriggerRound: 2,
-			Expert2:      &internalsession.ArbitratorOpinion{ExpertRole: "expert2", Verdict: "uphold_qc", Summary: "hold", RemediationPlan: "plan 2"},
-		},
-		"dec-arb-ok-approve": {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: validSHA},
-	}
-	seeds := make([]nibclient.Decision, 0, len(contexts))
-	cards := make([]run.DecisionCard, 0, len(contexts))
-	for id, arb := range contexts {
-		seeds = append(seeds, nibclient.Decision{
-			ID: id, OwnerRef: nibTestOwner(runID, nodeAddr), TaskID: "task-" + id, Generation: 1,
-			Status: "PENDING", Prompt: "Arbitrate?",
-		})
-		cards = append(cards, run.DecisionCard{
-			CardID: id, RunID: runID, NodeAddr: nodeAddr, Kind: run.DecisionKindArbitration,
-			Status: run.DecisionStatusPending, Options: options, Arbitration: arb,
-		})
-	}
-	real := startRealNibTestServer(t, seeds)
-	for _, decision := range seeds {
-		real.tasks.tasks[nibTestTaskKey(decision.TaskID, decision.Generation)] = task.GetTaskResp{
-			Found: true, Status: model.TaskStatusWaitingHuman, Generation: decision.Generation,
-		}
-	}
-	backend := &nibTestStateBackend{
-		runStates: map[string]*run.GetRunStateResp{
-			runID: {
-				RunID: runID, Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman}},
-			},
-		},
-		nodeStates: map[string]*run.GetNodeStateResp{
-			runID + "|" + nodeAddr: {RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman, DecisionCards: cards},
-		},
-	}
-	client := &recordingNibClient{NibClient: nibclient.New(real.ts.URL, nibTestToken)}
-	srv, err := New(Config{PublicAddr: "127.0.0.1:0", DevMode: true, NibClient: client, Backend: backend})
-	require.NoError(t, err)
-
-	invalid := []struct{ id, option string }{
-		{"dec-arb-no-expert1", "adopt_expert1"},
-		{"dec-arb-no-expert2", "adopt_expert2"},
-		{"dec-arb-no-fp", "approve_e2"},
-		{"dec-arb-bad-fp", "approve_e2"},
-		{"dec-arb-bad-artifacts", "approve_e2"},
-	}
-	for _, tc := range invalid {
-		body := fmt.Sprintf(`{"run_id":%q,"node_addr":%q,"selected_option":%q}`, runID, nodeAddr, tc.option)
-		rec := doNibProxyRequest(t, srv, http.MethodPost, "/api/v1/decisions/"+tc.id+"/respond", body)
-		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		stored, exists, getErr := real.store.Get(context.Background(), tc.id)
-		require.NoError(t, getErr)
-		require.True(t, exists)
-		assert.Equal(t, "PENDING", stored.Status, "invalid arbitration context must not consume %s", tc.id)
-	}
-	assert.Empty(t, client.answerIDs, "arbitration context rejections must not reach nib")
-
-	valid := []struct{ id, option string }{
-		{"dec-arb-ok-expert1", "adopt_expert1"},
-		{"dec-arb-ok-expert2", "adopt_expert2"},
-		{"dec-arb-ok-approve", "approve_e2"},
-	}
-	for _, tc := range valid {
-		body := fmt.Sprintf(`{"run_id":%q,"node_addr":%q,"selected_option":%q}`, runID, nodeAddr, tc.option)
-		rec := doNibProxyRequest(t, srv, http.MethodPost, "/api/v1/decisions/"+tc.id+"/respond", body)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		stored, exists, getErr := real.store.Get(context.Background(), tc.id)
-		require.NoError(t, getErr)
-		require.True(t, exists)
-		assert.Equal(t, "ANSWERED", stored.Status)
-	}
-	assert.Len(t, client.answerIDs, len(valid))
 }
 
 func TestNibProxyTrapAnswerPropagatesMetadataReadFailure(t *testing.T) {

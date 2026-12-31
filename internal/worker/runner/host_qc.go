@@ -25,8 +25,8 @@ type hostQCStateDirs struct {
 	ArtifactsDir string
 	ImportsDir   string
 	// QCReprosDir, when non-empty, adds /.sofa/qc-repros to the container read-only tamper guard
-	// for non-QC phases (Gatekeeper, Negotiation, DuoReview Experts). Ordinary QC audit rounds
-	// leave it empty so QC can write new repro files.
+	// for non-QC phases (Gatekeeper, Negotiation). Ordinary QC audit rounds leave it empty so QC
+	// can write new repro files.
 	QCReprosDir string
 }
 
@@ -110,17 +110,7 @@ type hostWorkspaceSnapshot struct {
 //
 // The Work state itself (workspace, artifacts, imports) is snapshotted before the clone is created
 // so a later verification can prove QC never wrote back into it.
-// hostQCWorkspaceDirName keeps the frozen QC clone name and derives per-role clone names for the
-// concurrent duo_review experts, so expert1 and expert2 can never share one workspace.
-func hostQCWorkspaceDirName(role string, round int) string {
-	role = strings.TrimSpace(role)
-	if role == "" || role == "qc" {
-		return fmt.Sprintf(qcWorkspaceDirFormat, round)
-	}
-	return fmt.Sprintf("%s-workspace-r%d", role, round)
-}
-
-func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, role, workspaceDir string, state hostQCStateDirs, round int) (*hostQCWorkspace, error) {
+func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, workspaceDir string, state hostQCStateDirs, round int) (*hostQCWorkspace, error) {
 	gitHelper, err := hostWorkspaceGitFor(r.deps.GitAdapter)
 	if err != nil {
 		return nil, err
@@ -129,7 +119,7 @@ func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, rol
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
-	qcDir := filepath.Join(execRoot, hostQCWorkspaceDirName(role, round))
+	qcDir := filepath.Join(execRoot, fmt.Sprintf(qcWorkspaceDirFormat, round))
 	if err := os.RemoveAll(qcDir); err != nil {
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
@@ -535,9 +525,6 @@ type containerQCWorkspace struct {
 	// BoundaryErr records why no restore anchor could be materialized. It is never fatal, but it is
 	// always reported: the window ran without a trusted restore target.
 	BoundaryErr error
-	// StrictWorkspace, when set, additionally makes the workspace itself a fatal comparison. Only
-	// the read-only duo_review experts enable it: ordinary QC keeps restoring workspace writes.
-	StrictWorkspace *hostWorkspaceSnapshot
 }
 
 // captureContainerQCGuard captures the container-mode QC window. A nil target (host runtime) or nil
@@ -583,31 +570,6 @@ func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, s
 	return guard, nil
 }
 
-// captureStrictWorkspace enables the expert-only fatal workspace comparison.
-func (w *containerQCWorkspace) captureStrictWorkspace() error {
-	if w == nil {
-		return nil
-	}
-	snapshot, err := snapshotHostWorkspace(w.WorkspaceDir)
-	if err != nil {
-		return fmt.Errorf("worker runner: snapshot container qc workspace round %d: %w", w.Round, err)
-	}
-	w.StrictWorkspace = snapshot
-	return nil
-}
-
-// verifyStrict is verify plus a fatal workspace comparison, used only for read-only experts. Any
-// write, create or delete inside the audited workspace fails the node instead of being restored.
-func (w *containerQCWorkspace) verifyStrict() error {
-	if err := w.verify(); err != nil {
-		return err
-	}
-	if w == nil || w.StrictWorkspace == nil {
-		return nil
-	}
-	return verifyHostWorkspaceUnchanged(w.StrictWorkspace, w.WorkspaceDir, w.Round)
-}
-
 // verify reports the frozen tamper error when the artifact or import directory changed during the
 // guarded window. It never reports on the workspace: workspace mutations are restored instead.
 func (w *containerQCWorkspace) verify() error {
@@ -644,8 +606,7 @@ func (w *containerQCWorkspace) verify() error {
 }
 
 // qcReprosGuard enforces host-side read-only immutability of a node's qc-repros directory across
-// non-QC phases (Work, Gatekeeper, Negotiation, DuoReview Experts) in both shared-container and
-// host modes.
+// non-QC phases (Work, Gatekeeper, Negotiation) in both shared-container and host modes.
 type qcReprosGuard struct {
 	dir      string
 	phase    string

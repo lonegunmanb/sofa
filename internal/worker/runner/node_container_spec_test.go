@@ -40,52 +40,28 @@ func newSofaNodeSpecFor283b(t *testing.T, hostOS string) SofaNodeContainerSpec {
 		WorkToolIPCDir:      filepath.Join(root, "work-ipc"),
 		QCToolIPCDir:        filepath.Join(root, "qc-ipc"),
 		PluginSocketDir:     filepath.Join(root, "plugin-sock"),
-		ExtraPluginPorts:    []int{ContainerExpert1PluginPort, ContainerExpert2PluginPort},
 	}
 }
 
-// TestNodeContainerExpertRoleMounts migrates the slice-155 contract from the old sandbox
-// runtime test: a node without experts keeps exactly the work/qc mount tree, and every expert
-// adds the same five role mounts after it.
-func TestNodeContainerExpertRoleMounts(t *testing.T) {
+func TestNodeContainerWorkQCRoleMounts(t *testing.T) {
 	t.Parallel()
 	spec := newSofaNodeSpecFor283b(t, "linux")
-	base := BuildManagedContainerSpec(spec)
-	require.Len(t, base.SystemMounts, 5)
-	require.Len(t, base.RoleMounts, 10, "a node container without experts keeps exactly the work/qc mounts")
-
-	root := t.TempDir()
-	spec.Expert1HarnessDir = filepath.Join(root, "expert1-harness")
-	spec.Expert1SkillsDir = filepath.Join(root, "expert1-skills")
-	spec.Expert1ToolsDir = filepath.Join(root, "expert1-tools")
-	spec.Expert1SessionStoreDir = filepath.Join(root, "expert1-store")
-	spec.Expert1ToolIPCDir = filepath.Join(root, "expert1-ipc")
-	spec.Expert2HarnessDir = filepath.Join(root, "expert2-harness")
-	spec.Expert2SkillsDir = filepath.Join(root, "expert2-skills")
-	spec.Expert2ToolsDir = filepath.Join(root, "expert2-tools")
-	spec.Expert2SessionStoreDir = filepath.Join(root, "expert2-store")
-	spec.Expert2ToolIPCDir = filepath.Join(root, "expert2-ipc")
-
 	managed := BuildManagedContainerSpec(spec)
-	require.Len(t, managed.RoleMounts, 20, "each expert adds five mounts after the work/qc pairs")
+	require.Len(t, managed.SystemMounts, 5)
+	require.Len(t, managed.RoleMounts, 10, "a node container keeps exactly the work/qc mounts")
 	want := []sandboxruntime.BindMount{
-		{Source: spec.Expert1HarnessDir, Target: sandboxruntime.ContainerHarnessDir + "/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1SkillsDir, Target: sandboxruntime.ContainerSkillsDir + "/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1ToolsDir, Target: sandboxruntime.ContainerToolsDir + "/" + NodeExpert1Role, ReadOnly: true},
-		{Source: spec.Expert1SessionStoreDir, Target: sandboxruntime.ContainerSessionStoreDir + "/" + NodeExpert1Role, ReadOnly: false},
-		{Source: spec.Expert1ToolIPCDir, Target: NodeExpert1ToolIPCDir, ReadOnly: false},
-		{Source: spec.Expert2HarnessDir, Target: sandboxruntime.ContainerHarnessDir + "/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2SkillsDir, Target: sandboxruntime.ContainerSkillsDir + "/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2ToolsDir, Target: sandboxruntime.ContainerToolsDir + "/" + NodeExpert2Role, ReadOnly: true},
-		{Source: spec.Expert2SessionStoreDir, Target: sandboxruntime.ContainerSessionStoreDir + "/" + NodeExpert2Role, ReadOnly: false},
-		{Source: spec.Expert2ToolIPCDir, Target: NodeExpert2ToolIPCDir, ReadOnly: false},
+		{Source: spec.WorkHarnessDir, Target: sandboxruntime.ContainerHarnessDir + "/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCHarnessDir, Target: sandboxruntime.ContainerHarnessDir + "/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkSkillsDir, Target: sandboxruntime.ContainerSkillsDir + "/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCSkillsDir, Target: sandboxruntime.ContainerSkillsDir + "/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkToolsDir, Target: sandboxruntime.ContainerToolsDir + "/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCToolsDir, Target: sandboxruntime.ContainerToolsDir + "/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkSessionStoreDir, Target: sandboxruntime.ContainerSessionStoreDir + "/" + NodeWorkRole, ReadOnly: false},
+		{Source: spec.QCSessionStoreDir, Target: sandboxruntime.ContainerSessionStoreDir + "/" + NodeQCRole, ReadOnly: false},
+		{Source: spec.WorkToolIPCDir, Target: NodeWorkToolIPCDir, ReadOnly: false},
+		{Source: spec.QCToolIPCDir, Target: NodeQCToolIPCDir, ReadOnly: false},
 	}
-	require.Equal(t, want, managed.RoleMounts[10:])
-
-	assert.Equal(t, "expert1", NodeExpert1Role)
-	assert.Equal(t, "expert2", NodeExpert2Role)
-	assert.Equal(t, "/.sofa/rw/tool-ipc/expert1", NodeExpert1ToolIPCDir)
-	assert.Equal(t, "/.sofa/rw/tool-ipc/expert2", NodeExpert2ToolIPCDir)
+	require.Equal(t, want, managed.RoleMounts)
 
 	layout, err := sandboxruntime.ManagedContainerLayout(managed)
 	require.NoError(t, err)
@@ -93,7 +69,7 @@ func TestNodeContainerExpertRoleMounts(t *testing.T) {
 	require.NoError(t, err)
 	volumes := mountFlagValuesFor283b(runArgs)
 	for _, mount := range want {
-		assert.Contains(t, volumes, mount.FlagValue(), "the expert mount must reach the container argv")
+		assert.Contains(t, volumes, mount.FlagValue(), "each role mount must reach the container argv")
 	}
 }
 
@@ -115,8 +91,7 @@ func TestCanConsolidateRoleGroup(t *testing.T) {
 		got, ok := canConsolidateRoleGroup([]roleMountEntry{
 			{role: NodeWorkRole, source: filepath.Join(parent, NodeWorkRole)},
 			{role: NodeQCRole, source: filepath.Join(parent, NodeQCRole)},
-			{role: NodeExpert1Role, source: filepath.Join(parent, NodeExpert1Role)},
-			{role: NodeExpert2Role, source: filepath.Join(parent, NodeExpert2Role)},
+			{role: "helper", source: filepath.Join(parent, "helper")},
 		})
 		assert.True(t, ok)
 		assert.Equal(t, parent, got)
@@ -126,7 +101,7 @@ func TestCanConsolidateRoleGroup(t *testing.T) {
 		got, ok := canConsolidateRoleGroup([]roleMountEntry{
 			{role: NodeWorkRole, source: filepath.Join(parent, NodeWorkRole)},
 			{role: NodeQCRole, source: ""},
-			{role: NodeExpert1Role, source: filepath.Join(parent, NodeExpert1Role)},
+			{role: "helper", source: filepath.Join(parent, "helper")},
 		})
 		assert.True(t, ok)
 		assert.Equal(t, parent, got)
@@ -167,25 +142,15 @@ func TestBuildSofaNodeContainerMountsConsolidationAndBudget(t *testing.T) {
 	}
 	consolidated.PublishPluginPort = true
 	consolidated.PluginSocketDir = ""
-	consolidated.Expert1HarnessDir = filepath.Join(root, "expert1-harness")
-	consolidated.Expert2HarnessDir = filepath.Join(root, "expert2-harness")
-	consolidated.Expert1SessionStoreDir = filepath.Join(root, "expert1-store")
-	consolidated.Expert2SessionStoreDir = filepath.Join(root, "expert2-store")
 	consolidated.WorkSkillsDir = filepath.Join(root, "skills", NodeWorkRole)
 	consolidated.QCSkillsDir = filepath.Join(root, "skills", NodeQCRole)
-	consolidated.Expert1SkillsDir = filepath.Join(root, "skills", NodeExpert1Role)
-	consolidated.Expert2SkillsDir = filepath.Join(root, "skills", NodeExpert2Role)
 	consolidated.WorkToolsDir = filepath.Join(root, "tools", NodeWorkRole)
 	consolidated.QCToolsDir = filepath.Join(root, "tools", NodeQCRole)
-	consolidated.Expert1ToolsDir = filepath.Join(root, "tools", NodeExpert1Role)
-	consolidated.Expert2ToolsDir = filepath.Join(root, "tools", NodeExpert2Role)
 	consolidated.WorkToolIPCDir = filepath.Join(root, "tool-ipc", NodeWorkRole)
 	consolidated.QCToolIPCDir = filepath.Join(root, "tool-ipc", NodeQCRole)
-	consolidated.Expert1ToolIPCDir = filepath.Join(root, "tool-ipc", NodeExpert1Role)
-	consolidated.Expert2ToolIPCDir = filepath.Join(root, "tool-ipc", NodeExpert2Role)
 
 	consolidatedSpec := BuildManagedContainerSpec(consolidated)
-	require.Len(t, consolidatedSpec.RoleMounts, 11, "four harnesses, consolidated skills/tools/tool-ipc, and four stores")
+	require.Len(t, consolidatedSpec.RoleMounts, 7, "two harnesses, consolidated skills/tools/tool-ipc, and two stores")
 	assert.Contains(t, consolidatedSpec.RoleMounts, sandboxruntime.BindMount{Source: filepath.Join(root, "skills"), Target: sandboxruntime.ContainerSkillsDir, ReadOnly: true})
 	assert.Contains(t, consolidatedSpec.RoleMounts, sandboxruntime.BindMount{Source: filepath.Join(root, "tools"), Target: sandboxruntime.ContainerToolsDir, ReadOnly: true})
 	assert.Contains(t, consolidatedSpec.RoleMounts, sandboxruntime.BindMount{Source: filepath.Join(root, "tool-ipc"), Target: sandboxruntime.ContainerToolIPCDir, ReadOnly: false})
@@ -193,18 +158,12 @@ func TestBuildSofaNodeContainerMountsConsolidationAndBudget(t *testing.T) {
 	unmerged := consolidated
 	unmerged.WorkSkillsDir = filepath.Join(root, "skills-work")
 	unmerged.QCSkillsDir = filepath.Join(root, "skills-qc")
-	unmerged.Expert1SkillsDir = filepath.Join(root, "skills-expert1")
-	unmerged.Expert2SkillsDir = filepath.Join(root, "skills-expert2")
 	unmerged.WorkToolsDir = filepath.Join(root, "tools-work")
 	unmerged.QCToolsDir = filepath.Join(root, "tools-qc")
-	unmerged.Expert1ToolsDir = filepath.Join(root, "tools-expert1")
-	unmerged.Expert2ToolsDir = filepath.Join(root, "tools-expert2")
 	unmerged.WorkToolIPCDir = filepath.Join(root, "ipc-work")
 	unmerged.QCToolIPCDir = filepath.Join(root, "ipc-qc")
-	unmerged.Expert1ToolIPCDir = filepath.Join(root, "ipc-expert1")
-	unmerged.Expert2ToolIPCDir = filepath.Join(root, "ipc-expert2")
 	unmergedSpec := BuildManagedContainerSpec(unmerged)
-	require.Len(t, unmergedSpec.RoleMounts, 20)
+	require.Len(t, unmergedSpec.RoleMounts, 10)
 
 	consolidatedDescriptors, err := sandboxruntime.ManagedContainerMountDescriptors(consolidatedSpec, "")
 	require.NoError(t, err)

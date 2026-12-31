@@ -85,11 +85,6 @@ type ExecuteNodeRequest struct {
 	// AllocatedDevices carries the accelerator devices leased to this execution. It only drives
 	// per-device CDI flags and host-level CUDA_VISIBLE_DEVICES isolation (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-	// ArbitrationDirective carries the human ruling that unblocks a duo_review arbitration pause
-	// (slice 157); the runner consumes it in slice 158.
-	ArbitrationDirective *ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
-	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
-	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
 	// PreviousBaselineCheckpoints carries the read-only baseline a rework replaced, so the worker
 	// can expose its workspace, diff and staged artifacts without resuming them.
 	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	configpkg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -30,11 +29,10 @@ import (
 )
 
 const (
-	stage16WritableRoots           = 8
-	stage16OverBudgetWritableRoots = 11
-	stage16HarnessSlots            = 3
-	stage16PrevEpochContent        = "epoch-two-prev-epoch-content"
-	stage16PrevEpochSHA            = "1111111111111111111111111111111111111111"
+	stage16WritableRoots    = 8
+	stage16HarnessSlots     = 2
+	stage16PrevEpochContent = "epoch-two-prev-epoch-content"
+	stage16PrevEpochSHA     = "1111111111111111111111111111111111111111"
 )
 
 func stage16ShortTempBase(t *testing.T, prefix string) string {
@@ -100,18 +98,17 @@ func stage16NerdctlTOML(t *testing.T, base string) {
 	t.Setenv("CONTAINERD_NAMESPACE", "")
 }
 
-func stage16PlanSource(runtimeName string, writable []string, threeHarnesses bool) string {
+func stage16PlanSource(runtimeName string, writable []string, distinctHarnesses bool) string {
 	quoted := make([]string, 0, len(writable))
 	for _, path := range writable {
 		quoted = append(quoted, fmt.Sprintf("%q", path))
 	}
 	harnessBlocks := `harness "work" {}
-harness "expert1" {}
-harness "expert2" {}`
-	expert1, expert2 := "harness.expert1", "harness.expert2"
-	if !threeHarnesses {
+harness "qc" {}`
+	qcHarness := "harness.qc"
+	if !distinctHarnesses {
 		harnessBlocks = `harness "work" {}`
-		expert1, expert2 = "harness.work", "harness.work"
+		qcHarness = "harness.work"
 	}
 	return fmt.Sprintf(`
 source "project" {
@@ -129,16 +126,6 @@ model_provider "openai" {
   type     = "openai"
   endpoint = "https://api.openai.com/v1"
 }
-arbitrator "duo_review" "default" {
-  expert1 {
-    harness = %s
-    model   = "expert-model-1"
-  }
-  expert2 {
-    harness = %s
-    model   = "expert-model-2"
-  }
-}
 worker "work" {
   upstream       = { source = source.project, ref = "main" }
   sandbox        = sandbox.env
@@ -148,11 +135,11 @@ worker "work" {
   system_prompt  = "do work"
   writable_paths = [%s]
   qc {
+    harness    = %s
     criteria   = { correctness = "ok" }
-    arbitrator = arbitrator.duo_review.default
   }
 }
-`, runtimeName, harnessBlocks, expert1, expert2, strings.Join(quoted, ", "))
+`, runtimeName, harnessBlocks, strings.Join(quoted, ", "), qcHarness)
 }
 
 func stage16RunPlanner(t *testing.T, source string) (*plan.Plan, error) {
@@ -207,10 +194,6 @@ func stage16PlanHarnessCount(_ *testing.T, worker plan.NodeSpec) int {
 	add(worker.Config.GetAttr("harness"))
 	if qc := worker.Config.GetAttr("qc"); !qc.IsNull() {
 		add(qc.GetAttr("harness"))
-		if arb := qc.GetAttr("arbitrator_config"); !arb.IsNull() {
-			add(arb.GetAttr("expert1").GetAttr("harness"))
-			add(arb.GetAttr("expert2").GetAttr("harness"))
-		}
 	}
 	return len(seen)
 }
@@ -271,8 +254,6 @@ type stage16BudgetCase struct {
 	params      nodeContainerStartParams
 	workHarness string
 	qcHarness   string
-	expert1     string
-	expert2     string
 	captured    []sandboxruntime.ManagedContainerSpec
 }
 
@@ -300,7 +281,6 @@ func newStage16BudgetCase(t *testing.T, runtimeName, base string) *stage16Budget
 					StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
 				},
 			},
-			duo: &arbitratorspec.DuoReviewConfig{},
 		},
 		req: NodeExecutionRequest{
 			RunID:     "stage16-budget-run",
@@ -320,8 +300,6 @@ func newStage16BudgetCase(t *testing.T, runtimeName, base string) *stage16Budget
 	require.NoError(t, os.WriteFile(filepath.Join(tc.req.BundleDir, "config", "worker.hcl"), []byte("# bundle\n"), 0o644))
 	tc.workHarness = stage16FixtureDir(t, filepath.Join(base, "h-work"))
 	tc.qcHarness = stage16FixtureDir(t, filepath.Join(base, "h-qc"))
-	tc.expert1 = stage16FixtureDir(t, filepath.Join(base, "h-expert"))
-	tc.expert2 = tc.expert1
 	tc.installStubs(t)
 	tc.prepareRoots(t)
 	return tc
@@ -335,10 +313,6 @@ func (tc *stage16BudgetCase) installStubs(t *testing.T) {
 		switch cfg.Name {
 		case "qc":
 			return tc.qcHarness, nil
-		case "expert1":
-			return tc.expert1, nil
-		case "expert2":
-			return tc.expert2, nil
 		default:
 			return tc.workHarness, nil
 		}
@@ -381,9 +355,7 @@ func (tc *stage16BudgetCase) prepareRoots(t *testing.T) {
 	require.NoError(t, stageRunBundle(st))
 	stage16StagePreviousEpoch(t, st, tc.roots)
 	qc := harnessspec.HarnessConfig{Name: "qc"}
-	expert1 := &resolvedDuoReviewExpert{Harness: harnessspec.HarnessConfig{Name: "expert1"}}
-	expert2 := &resolvedDuoReviewExpert{Harness: harnessspec.HarnessConfig{Name: "expert2"}}
-	tc.params = st.nodeContainerStartParams(&qc, expert1, expert2)
+	tc.params = st.nodeContainerStartParams(&qc)
 	stage16AssertPreviousEpochMount(t, tc.params.PreviousEpochDir, tc.roots.previousEpochDir)
 }
 
@@ -420,7 +392,6 @@ func stage16ExpectedMountModes(runtimeName string) map[string]bool {
 		sandboxruntime.ContainerSofaRWRoot:         false,
 		sandboxruntime.ContainerHarnessDir + "/h0": true,
 		sandboxruntime.ContainerHarnessDir + "/h1": true,
-		sandboxruntime.ContainerHarnessDir + "/h2": true,
 		"/workspace":      true,
 		"/workspace/.git": true,
 		"/tmp":            false,
@@ -475,7 +446,7 @@ func stage16AssertWritableDescriptors(t *testing.T, tc *stage16BudgetCase, byTar
 
 func stage16AssertHarnessDescriptors(t *testing.T, tc *stage16BudgetCase, byTarget map[string]sandboxspec.MountDescriptor) {
 	t.Helper()
-	want := map[string]bool{tc.workHarness: true, tc.qcHarness: true, tc.expert1: true}
+	want := map[string]bool{tc.workHarness: true, tc.qcHarness: true}
 	require.Len(t, want, stage16HarnessSlots)
 	seen := make(map[string]int, stage16HarnessSlots)
 	for index := 0; index < stage16HarnessSlots; index++ {
@@ -533,7 +504,7 @@ func stage16AssertBudgetClosure(t *testing.T, runtimeName string) {
 		"planner model must conservatively bound the rendered mount label")
 }
 
-func TestStage16DualRootBudgetClosureKataDuoPrevEpochNesting(t *testing.T) {
+func TestStage16DualRootBudgetClosureKataPrevEpochNesting(t *testing.T) {
 	for _, runtimeName := range []string{sandboxspec.KataRuntime, sandboxspec.NerdctlRuntime} {
 		t.Run(runtimeName, func(t *testing.T) { stage16AssertBudgetClosure(t, runtimeName) })
 	}
@@ -556,15 +527,23 @@ func TestStage16DualRootBudgetClosureWithLongTempParent(t *testing.T) {
 	}
 }
 
-func TestStage16DualRootPlannerRejectsOverBudgetThreeHarnessFixture(t *testing.T) {
+func TestStage16DualRootPlannerRejectsOverBudgetTwoHarnessFixture(t *testing.T) {
 	for _, runtimeName := range []string{sandboxspec.KataRuntime, sandboxspec.NerdctlRuntime} {
 		t.Run(runtimeName, func(t *testing.T) {
-			_, err := stage16RunPlanner(t, stage16PlanSource(runtimeName, stage16WritablePathsFor(stage16OverBudgetWritableRoots), true))
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "nerdctl/mounts")
-			assert.Contains(t, err.Error(), runtimeName)
-			_, controlErr := stage16RunPlanner(t, stage16PlanSource(runtimeName, stage16WritablePathsFor(stage16OverBudgetWritableRoots), false))
-			require.NoError(t, controlErr, "one-harness control must fit, proving the planner derived three harnesses")
+			overBudgetRoots := 0
+			for roots := stage16WritableRoots + 1; roots <= 32; roots++ {
+				_, err := stage16RunPlanner(t, stage16PlanSource(runtimeName, stage16WritablePathsFor(roots), true))
+				if err == nil {
+					continue
+				}
+				assert.Contains(t, err.Error(), "nerdctl/mounts")
+				assert.Contains(t, err.Error(), runtimeName)
+				_, controlErr := stage16RunPlanner(t, stage16PlanSource(runtimeName, stage16WritablePathsFor(roots), false))
+				require.NoError(t, controlErr, "one-harness control must fit, proving the planner derived two harnesses")
+				overBudgetRoots = roots
+				break
+			}
+			require.NotZero(t, overBudgetRoots, "two-harness layout must exceed the mount budget within 32 writable roots")
 		})
 	}
 }
@@ -573,7 +552,6 @@ func TestStage16DualRootHostPermissionChainAndTLSKeyIsolation(t *testing.T) {
 	cfg := &runConfig{
 		workIsHost: false,
 		hostOS:     "linux",
-		duo:        &arbitratorspec.DuoReviewConfig{},
 	}
 	req := NodeExecutionRequest{
 		RunID:    "stage16-perm-run",
@@ -592,8 +570,6 @@ func TestStage16DualRootHostPermissionChainAndTLSKeyIsolation(t *testing.T) {
 		roots.toolIPCRoot,
 		roots.workToolIPCDir,
 		roots.qcToolIPCDir,
-		roots.expert1Paths.ToolIPCDir,
-		roots.expert2Paths.ToolIPCDir,
 	} {
 		stage16AssertPathPerm(t, dir, 0o711)
 	}
@@ -677,24 +653,18 @@ func stage16FindFileContent(t *testing.T, root, name string) string {
 func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 	root := t.TempDir()
 	dirA := filepath.Join(root, "plugins", "a")
-	dirB := filepath.Join(root, "plugins", "b")
-	dirC := filepath.Join(root, "plugins", "c")
-	for _, dir := range []string{dirA, dirB, dirC} {
+	for _, dir := range []string{dirA} {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 
 	mounts, byRole, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
 		{Role: NodeWorkRole, HostDir: dirA},
 		{Role: NodeQCRole, HostDir: dirA + string(filepath.Separator) + "."},
-		{Role: NodeExpert1Role, HostDir: dirB},
-		{Role: NodeExpert2Role, HostDir: dirC},
 	})
 	require.NoError(t, err)
-	require.Len(t, mounts, 3)
+	require.Len(t, mounts, 1)
 	want := []struct{ source, target string }{
 		{source: filepath.Clean(dirA), target: "/.sofa/harness/h0"},
-		{source: filepath.Clean(dirB), target: "/.sofa/harness/h1"},
-		{source: filepath.Clean(dirC), target: "/.sofa/harness/h2"},
 	}
 	for index, item := range want {
 		assert.Equal(t, item.source, mounts[index].Source)
@@ -703,24 +673,20 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 	}
 	assert.Equal(t, "/.sofa/harness/h0", byRole[NodeWorkRole])
 	assert.Equal(t, "/.sofa/harness/h0", byRole[NodeQCRole])
-	assert.Equal(t, "/.sofa/harness/h1", byRole[NodeExpert1Role])
-	assert.Equal(t, "/.sofa/harness/h2", byRole[NodeExpert2Role])
 
 	spec := BuildManagedContainerSpec(SofaNodeContainerSpec{
-		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.DockerRuntime, Image: "golang:1.27", Network: "bridge"},
-		HostOS:            "linux",
-		ContainerName:     "stage16-harness-node",
-		HostWorkspaceDir:  root,
-		WorkHarnessDir:    dirA,
-		QCHarnessDir:      dirA,
-		Expert1HarnessDir: dirB,
-		Expert2HarnessDir: dirC,
-		SofaRORootDir:     filepath.Join(root, "sofa-ro"),
-		SofaRWRootDir:     filepath.Join(root, "sofa-rw"),
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.DockerRuntime, Image: "golang:1.27", Network: "bridge"},
+		HostOS:           "linux",
+		ContainerName:    "stage16-harness-node",
+		HostWorkspaceDir: root,
+		WorkHarnessDir:   dirA,
+		QCHarnessDir:     dirA,
+		SofaRORootDir:    filepath.Join(root, "sofa-ro"),
+		SofaRWRootDir:    filepath.Join(root, "sofa-rw"),
 	})
 	layout, err := sandboxruntime.ManagedContainerLayout(spec)
 	require.NoError(t, err)
-	require.Len(t, layout.RoleMounts, 3)
+	require.Len(t, layout.RoleMounts, 1)
 	for index, item := range want {
 		assert.Equal(t, item.source, filepath.Clean(layout.RoleMounts[index].Source))
 		assert.Equal(t, item.target, layout.RoleMounts[index].Target)
@@ -741,13 +707,13 @@ func TestStage16DualRootDeduplicatedHarnessMountsAndPluginGuard(t *testing.T) {
 
 	descriptors, err := sandboxruntime.ManagedContainerMountDescriptors(spec, "")
 	require.NoError(t, err)
-	stage16AssertRenderedHarnessDescriptors(t, descriptors, dirA, dirB, dirC)
+	stage16AssertRenderedHarnessDescriptors(t, descriptors, dirA)
 	stage16AssertPluginHarnessDetectors(t)
 }
 
 func stage16AssertRenderedHarnessDescriptors(t *testing.T, descriptors []sandboxspec.MountDescriptor, dirs ...string) {
 	t.Helper()
-	seen := make(map[string]bool, stage16HarnessSlots)
+	seen := make(map[string]bool, len(dirs))
 	for _, descriptor := range descriptors {
 		if !strings.HasPrefix(descriptor.Target, "/.sofa/harness/") {
 			continue
@@ -757,7 +723,7 @@ func stage16AssertRenderedHarnessDescriptors(t *testing.T, descriptors []sandbox
 		assert.True(t, seen[descriptor.Target] == false, "duplicate harness target %s", descriptor.Target)
 		seen[descriptor.Target] = true
 	}
-	require.Len(t, seen, stage16HarnessSlots)
+	require.Len(t, seen, len(dirs))
 	for index, dir := range dirs {
 		descriptor, ok := stage16DescriptorForTarget(descriptors, fmt.Sprintf("/.sofa/harness/h%d", index))
 		require.True(t, ok)

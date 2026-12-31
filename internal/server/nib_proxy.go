@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
-	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -367,8 +366,8 @@ func nibDecisionOwnedBySofa(decision nibclient.Decision) bool {
 
 // validateNibDecisionResponse enforces the same REST answer contract as the legacy NodeActor and
 // RunActor trap path: top-level answers obey the shared byte quota, simple cards require a
-// selection or text, and trap/arbitration cards enforce their declared choices and required
-// feedback before a write can consume a pending decision.
+// selection or text, and trap cards enforce their declared choices and required feedback before
+// a write can consume a pending decision.
 func validateNibDecisionResponse(card runpkg.DecisionCard, req RespondDecisionRequest) error {
 	answer := strings.TrimSpace(req.AnswerText)
 	if len(answer) > session.MaxDecisionAnswerTextBytes {
@@ -386,8 +385,6 @@ func validateNibDecisionResponse(card runpkg.DecisionCard, req RespondDecisionRe
 		return validateNibTrapHumanAnswer(card, selected, answer)
 	case runpkg.DecisionKindTrapPRClosed:
 		return validateNibTrapPRClosedAnswer(selected)
-	case runpkg.DecisionKindArbitration:
-		return validateNibArbitrationAnswer(card, selected, answer)
 	default:
 		return nil
 	}
@@ -426,46 +423,6 @@ func validateNibTrapPRClosedAnswer(selected string) error {
 	default:
 		return fmt.Errorf("trap PR closed decision: unsupported option %q", selected)
 	}
-}
-
-func validateNibArbitrationAnswer(card runpkg.DecisionCard, selected, answer string) error {
-	allowed := card.Options
-	if len(allowed) == 0 {
-		allowed = []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework", "fail"}
-	}
-	if !slices.Contains(allowed, selected) {
-		return fmt.Errorf("invalid arbitration option %q: selected_option is not a declared arbitration choice", selected)
-	}
-	if card.Arbitration == nil {
-		return fmt.Errorf("arbitration card %q is missing its arbitration context", card.CardID)
-	}
-	arb := card.Arbitration
-	switch selected {
-	case "approve_e2":
-		directive := runnerpkg.ArbitrationResumeDirective{
-			Action:          runnerpkg.ArbitrationDirectiveApproveE2,
-			CheckpointSeq:   arb.CheckpointSeq,
-			FinalSHA:        arb.FinalSHA,
-			HasArtifacts:    arb.HasArtifacts,
-			ArtifactsSHA256: arb.ArtifactsSHA256,
-		}
-		if err := directive.ValidateApproveE2Fingerprint(); err != nil {
-			return fmt.Errorf("arbitration card %q cannot approve e2: %w", card.CardID, err)
-		}
-	case "adopt_expert1":
-		if arb.Expert1 == nil {
-			return fmt.Errorf("arbitration card %q is missing the expert1 opinion", card.CardID)
-		}
-	case "adopt_expert2":
-		if arb.Expert2 == nil {
-			return fmt.Errorf("arbitration card %q is missing the expert2 opinion", card.CardID)
-		}
-	case "clarify_and_rework":
-		if answer == "" {
-			return errors.New("clarify_and_rework requires non-empty answer_text: answer_text is required")
-		}
-	}
-	return nil
 }
 
 func validateNibStructuredAnswers(
@@ -543,11 +500,7 @@ func (p *nibProxy) submitDecisionAnswer(
 	card runpkg.DecisionCard,
 	req RespondDecisionRequest,
 ) (*nibclient.AnswerDecisionResponse, *apiError) {
-	directive, err := buildNibArbitrationDirective(card, req)
-	if err != nil {
-		return nil, badRequestAPIError(err.Error())
-	}
-	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive, req.cumulativeGrantedWritablePaths)
+	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, req.cumulativeGrantedWritablePaths)
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
@@ -753,19 +706,17 @@ func findDecisionInList(resp *nibclient.ListDecisionsResponse, cardID string) (*
 }
 
 type nibDecisionAnswer struct {
-	SelectedOption       string                                `json:"selected_option,omitempty"`
-	AnswerText           string                                `json:"answer_text,omitempty"`
-	Outcome              string                                `json:"outcome,omitempty"`
-	Feedback             string                                `json:"feedback,omitempty"`
-	Answers              map[string]runpkg.DecisionAnswer      `json:"answers,omitempty"`
-	ArbitrationDirective *runnerpkg.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
-	GrantedWritablePaths []string                              `json:"granted_writable_paths,omitempty"`
+	SelectedOption       string                           `json:"selected_option,omitempty"`
+	AnswerText           string                           `json:"answer_text,omitempty"`
+	Outcome              string                           `json:"outcome,omitempty"`
+	Feedback             string                           `json:"feedback,omitempty"`
+	Answers              map[string]runpkg.DecisionAnswer `json:"answers,omitempty"`
+	GrantedWritablePaths []string                         `json:"granted_writable_paths,omitempty"`
 }
 
 func encodeNibDecisionAnswer(
 	selected, text string,
 	answers map[string]runpkg.DecisionAnswer,
-	directive *runnerpkg.ArbitrationResumeDirective,
 	grantedWritablePaths []string,
 ) (json.RawMessage, error) {
 	payload := nibDecisionAnswer{
@@ -774,7 +725,6 @@ func encodeNibDecisionAnswer(
 		Outcome:              selected,
 		Feedback:             text,
 		Answers:              answers,
-		ArbitrationDirective: directive,
 		GrantedWritablePaths: grantedWritablePaths,
 	}
 	raw, err := json.Marshal(payload)
@@ -1008,9 +958,6 @@ func mergeDecisionCardPresentation(card, meta runpkg.DecisionCard) runpkg.Decisi
 	}
 	if card.Snapshot == nil {
 		card.Snapshot = meta.Snapshot
-	}
-	if card.Arbitration == nil {
-		card.Arbitration = meta.Arbitration
 	}
 	return card
 }

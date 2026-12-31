@@ -7,7 +7,6 @@ import (
 	goruntime "runtime"
 	"testing"
 
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -29,7 +28,6 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 	cfg := &runConfig{
 		workIsHost: false,
 		hostOS:     "linux",
-		duo:        &arbitratorspec.DuoReviewConfig{},
 	}
 	req := NodeExecutionRequest{
 		RunID:    "run-dual-root",
@@ -48,8 +46,6 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 		roots.toolIPCRoot,
 		roots.workToolIPCDir,
 		roots.qcToolIPCDir,
-		roots.expert1Paths.ToolIPCDir,
-		roots.expert2Paths.ToolIPCDir,
 	} {
 		assertPathPerm(t, dir, 0o711)
 	}
@@ -62,14 +58,11 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "skills"), roots.skillsRoot)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "skills", "work"), roots.workSkillsRoot)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "skills", "qc"), roots.qcSkillsRoot)
-	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "skills", "expert1"), roots.expert1Paths.SkillsDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "tools", "work"), roots.workToolsDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "tools", "qc"), roots.qcToolsDir)
-	assert.Equal(t, filepath.Join(execRoot, "sofa-ro", "tools", "expert2"), roots.expert2Paths.ToolsDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "artifacts"), roots.artifactsDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "session-store", "work"), roots.workStoreDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "session-store", "qc"), roots.qcStoreDir)
-	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "session-store", "expert1"), roots.expert1Paths.StoreDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "tool-ipc"), roots.toolIPCRoot)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "qc-repros"), roots.qcReprosDir)
 	assert.Equal(t, filepath.Join(execRoot, "sofa-rw", "plugin"), roots.pluginSocketDir)
@@ -78,8 +71,6 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 		roots.bundleDir, roots.previousEpochDir, roots.importsDir, roots.artifactsDir,
 		roots.workStoreDir, roots.qcStoreDir, roots.workToolsDir, roots.qcToolsDir,
 		roots.skillsRoot, roots.workSkillsRoot, roots.qcSkillsRoot, roots.pluginSocketDir,
-		roots.expert1Paths.StoreDir, roots.expert1Paths.ToolsDir, roots.expert1Paths.SkillsDir,
-		roots.expert2Paths.StoreDir, roots.expert2Paths.ToolsDir, roots.expert2Paths.SkillsDir,
 	} {
 		info, err := os.Stat(dir)
 		require.NoError(t, err, dir)
@@ -87,11 +78,11 @@ func TestDualRootContainerLayoutAndPermissions(t *testing.T) {
 	}
 
 	st := &runState{roots: *roots, cfg: *cfg}
-	params := st.nodeContainerStartParams(nil, nil, nil)
+	params := st.nodeContainerStartParams(nil)
 	assert.Equal(t, roots.skillsRoot, params.SkillsRootDir)
 	assert.Empty(t, params.BundleDir, "an absent bundle must not add a legacy /.sofa/bundle mount")
 	st.req.BundleDir = roots.bundleDir
-	params = st.nodeContainerStartParams(nil, nil, nil)
+	params = st.nodeContainerStartParams(nil)
 	assert.Equal(t, roots.bundleDir, params.BundleDir)
 	assert.Equal(t, roots.importsDir, params.ImportsDir)
 	assert.Equal(t, roots.artifactsDir, params.ArtifactsDir)
@@ -336,29 +327,9 @@ func TestDualRootHostModeLayoutUnchanged(t *testing.T) {
 	}
 }
 
-func TestExpertRolePathsAndPrepareQCRoundSkillsDualRoot(t *testing.T) {
+func TestPrepareQCRoundSkillsDualRoot(t *testing.T) {
 	execRoot := t.TempDir()
 	sofaRO := filepath.Join(execRoot, "sofa-ro")
-	sofaRW := filepath.Join(execRoot, "sofa-rw")
-	dual := expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
-	assert.Equal(t, filepath.Join(sofaRW, "session-store", "expert1"), dual.StoreDir)
-	assert.Equal(t, filepath.Join(sofaRO, "tools", "expert1"), dual.ToolsDir)
-	assert.Equal(t, filepath.Join(sofaRO, "skills", "expert1"), dual.SkillsDir)
-	assert.Equal(t, filepath.Join(sofaRW, "tool-ipc", "expert1"), dual.ToolIPCDir)
-
-	legacy := expertRolePathsFor(execRoot, NodeExpert1Role)
-	assert.Equal(t, filepath.Join(execRoot, "expert1-session-store"), legacy.StoreDir)
-	assert.Equal(t, filepath.Join(execRoot, "tools", "expert1"), legacy.ToolsDir)
-	assert.Equal(t, filepath.Join(execRoot, "skills", "expert1"), legacy.SkillsDir)
-	assert.Equal(t, filepath.Join(execRoot, "tool-ipc", "expert1"), legacy.ToolIPCDir)
-
-	params := duoReviewArbitrationParams{ExecRoot: execRoot, Expert1Paths: dual}
-	assert.Equal(t, dual, params.expertPathsFor(NodeExpert1Role))
-	params = duoReviewArbitrationParams{ExecRoot: execRoot}
-	assert.Equal(t, legacy, params.expertPathsFor(NodeExpert1Role))
-	params = duoReviewArbitrationParams{ExecRoot: execRoot, SofaRORoot: sofaRO, SofaRWRoot: sofaRW}
-	assert.Equal(t, dual, params.expertPathsFor(NodeExpert1Role))
-
 	bundleDir := filepath.Join(t.TempDir(), "bundle")
 	writeSkill := func(name string) {
 		dir := filepath.Join(bundleDir, "config", "skills", name)

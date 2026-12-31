@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -112,13 +111,6 @@ func TestBuildWorkerTaskSpecScopesSelectedHarnessEnvRefsOnly(t *testing.T) {
 		ModelProvider: ref("model_provider.default"),
 		QC: &workerspec.QCConfig{
 			Harness: ref("harness.qc"),
-			ArbitratorConfig: &arbitratorspec.ArbitratorConfig{
-				Type: "duo_review",
-				DuoReview: &arbitratorspec.DuoReviewConfig{
-					Expert1: arbitratorspec.ExpertConfig{Harness: ref("harness.expert1")},
-					Expert2: arbitratorspec.ExpertConfig{HarnessName: "expert2"},
-				},
-			},
 		},
 	})
 	require.NoError(t, err)
@@ -130,18 +122,16 @@ func TestBuildWorkerTaskSpecScopesSelectedHarnessEnvRefsOnly(t *testing.T) {
 		NodeAddr: "worker.w1",
 		Worker:   workerRaw,
 		Harnesses: map[string]harnessspec.HarnessConfig{
-			"harness.work":    {EnvRefs: map[string]string{"WORK": "WORK_HOST_ENV"}},
-			"harness.qc":      {EnvRefs: map[string]string{"QC": "QC_HOST_ENV"}},
-			"harness.expert1": {EnvRefs: map[string]string{"E1": "E1_HOST_ENV"}},
-			"expert2":         {EnvRefs: map[string]string{"E2": "E2_HOST_ENV"}},
-			"harness.unused":  {EnvRefs: map[string]string{"UNUSED": "UNUSED_HARNESS_ENV"}},
+			"harness.work":   {EnvRefs: map[string]string{"WORK": "WORK_HOST_ENV"}},
+			"harness.qc":     {EnvRefs: map[string]string{"QC": "QC_HOST_ENV"}},
+			"harness.unused": {EnvRefs: map[string]string{"UNUSED": "UNUSED_HARNESS_ENV"}},
 		},
 		ModelProviders: map[string]provider.Config{
 			"model_provider.default": {APIKeyRef: &llmRef},
 		},
 		TokenRef: &gitRef,
 		RequiredEnvKeys: []string{
-			"WORK_HOST_ENV", "QC_HOST_ENV", "E1_HOST_ENV", "E2_HOST_ENV",
+			"WORK_HOST_ENV", "QC_HOST_ENV",
 			"UNUSED_HARNESS_ENV", "SANDBOX_NESTING_ENV", "MCP_ENV", "EXTERNAL_TOOL_ENV",
 			"GH_PAT", "LLM_KEY",
 		},
@@ -153,7 +143,7 @@ func TestBuildWorkerTaskSpecScopesSelectedHarnessEnvRefsOnly(t *testing.T) {
 	for _, secretRef := range spec.SecretRefs {
 		scopes[secretRef.Name] = secretRef.Scope
 	}
-	for _, key := range []string{"WORK_HOST_ENV", "QC_HOST_ENV", "E1_HOST_ENV", "E2_HOST_ENV"} {
+	for _, key := range []string{"WORK_HOST_ENV", "QC_HOST_ENV"} {
 		assert.Equal(t, model.SecretScopeHarnessEnv, scopes[key], key)
 	}
 	for _, key := range []string{"UNUSED_HARNESS_ENV", "SANDBOX_NESTING_ENV", "MCP_ENV", "EXTERNAL_TOOL_ENV"} {

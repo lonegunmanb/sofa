@@ -108,7 +108,7 @@ type QCProtocolOptions struct {
 
 // QCListIssuesWorkExtraTools builds the WorkSessionConfig.ExtraTools callback that mounts
 // read-only sofa_qc_list_issues when ledger is non-nil.
-func QCListIssuesWorkExtraTools(ledger QCLedgerStore, stripRepairHints bool) func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+func QCListIssuesWorkExtraTools(ledger QCLedgerStore) func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	return func(gates *GateController) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 		if gates != nil {
 			if ledger != nil {
@@ -122,7 +122,7 @@ func QCListIssuesWorkExtraTools(ledger QCLedgerStore, stripRepairHints bool) fun
 		}
 		specs := []runtime.HostToolSpec{qcListIssuesToolSpec()}
 		handlers := map[string]runtime.ToolHandler{
-			ToolSofaQCListIssues: gates.WrapReadOnlyHostTool(ToolSofaQCListIssues, qcListIssuesHandler(ledger, stripRepairHints)),
+			ToolSofaQCListIssues: gates.WrapReadOnlyHostTool(ToolSofaQCListIssues, qcListIssuesHandler(ledger)),
 		}
 		return specs, handlers
 	}
@@ -177,7 +177,7 @@ func QCProtocolToolsWithOptions(gates *GateController, ledger QCLedgerStore, opt
 	handlers[ToolSofaQCHandoff] = gates.WrapHostTool(ToolSofaQCHandoff, HostToolCheckpoint, "", qcHandoffHandler(gates))
 	if ledger != nil {
 		specs = append(specs, qcListIssuesToolSpec())
-		handlers[ToolSofaQCListIssues] = gates.WrapReadOnlyHostTool(ToolSofaQCListIssues, qcListIssuesHandler(ledger, false))
+		handlers[ToolSofaQCListIssues] = gates.WrapReadOnlyHostTool(ToolSofaQCListIssues, qcListIssuesHandler(ledger))
 	}
 	if gates != nil {
 		gates.RegisterHostToolSpecs(specs)
@@ -428,7 +428,7 @@ func qcListIssuesToolSpec() runtime.HostToolSpec {
 	}
 }
 
-func qcListIssuesHandler(ledger QCLedgerStore, stripRepairHints bool) runtime.ToolHandler {
+func qcListIssuesHandler(ledger QCLedgerStore) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -441,7 +441,7 @@ func qcListIssuesHandler(ledger QCLedgerStore, stripRepairHints bool) runtime.To
 		source, openCount := qcListIssuesSource(ledger, statusFilter)
 		issues := make([]qcListIssuesEntry, 0, len(source))
 		for _, issue := range source {
-			issues = append(issues, projectQCListIssue(issue, stripRepairHints))
+			issues = append(issues, projectQCListIssue(issue))
 		}
 		return nibsession.ModelAcceptedJSON(qcListIssuesPayload{OpenCount: openCount, Issues: issues}), nil
 	}
@@ -513,7 +513,7 @@ func qcListIssuesSource(ledger QCLedgerStore, statusFilter string) ([]QCIssue, i
 	return all, openCount
 }
 
-func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry {
+func projectQCListIssue(issue QCIssue) qcListIssuesEntry {
 	status := "open"
 	if issue.Resolved {
 		status = "resolved"
@@ -531,10 +531,8 @@ func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry 
 		ReproFile:        issue.ReproFile,
 		OpenedRound:      issue.OpenedRound,
 	}
-	if !stripRepairHints && issue.ResolutionEvidence != QCSupersededByArbitrationReason {
-		hint := issue.RepairHint
-		entry.RepairHint = &hint
-	}
+	hint := issue.RepairHint
+	entry.RepairHint = &hint
 	return entry
 }
 

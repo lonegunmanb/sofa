@@ -129,10 +129,8 @@ func TestBuildQCPromptPerIssueRepairHintResidualAndRoundGate(t *testing.T) {
 	})
 	assert.Contains(t, workPrompt, residual)
 
-	fullRecovered := formatRecoveredQCPrompt(ledger, false)
+	fullRecovered := formatRecoveredQCPrompt(ledger)
 	assert.Contains(t, fullRecovered, residual)
-	stripped := formatRecoveredQCPrompt(ledger, true)
-	assert.NotContains(t, stripped, residual)
 }
 
 func TestBuildQCSystemPrompt_WritablePathsScopeAndToolRules(t *testing.T) {
@@ -214,80 +212,6 @@ func TestReviseTriagePhase_RedactsRepairHintAndWritablePaths(t *testing.T) {
 	assert.Contains(t, writableFence, redact.Placeholder)
 	issuesFence := extractUntrustedFence(t, prompt, "untrusted_qc_issues")
 	assert.Contains(t, issuesFence, redact.Placeholder)
-}
-
-func TestQCSupersededIssueUpdateHintHiddenFromWorkPromptsButKeptInLedger(t *testing.T) {
-	t.Parallel()
-	criteria := map[string]string{"quality": "Implementation quality"}
-	ledger, err := session.NewQCLedger(criteria)
-	require.NoError(t, err)
-	ledger.SetCurrentRound(2)
-	opened, err := ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion:        "quality",
-		Code:             "OLD",
-		Message:          "old blocker requires fix",
-		Severity:         session.QCSeverityBlocker,
-		RealisticTrigger: "old trigger",
-		ReproSnippet:     "oldRepro()",
-		RepairHint:       "Initial old hint.",
-	}})
-	require.NoError(t, err)
-	const oldHint = "OLD-SUPERSEDED-HINT: patch old.go line 10."
-	_, err = ledger.UpdateIssueHint(opened[0].ID, oldHint)
-	require.NoError(t, err)
-
-	ledger.SetCurrentRound(3)
-	require.Equal(t, 1, ledger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, 3))
-	fresh, err := ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion:        "quality",
-		Code:             "NEW",
-		Message:          "new live blocker",
-		Severity:         session.QCSeverityBlocker,
-		RealisticTrigger: "new trigger",
-		ReproSnippet:     "newRepro()",
-		RepairHint:       "Initial new hint.",
-	}})
-	require.NoError(t, err)
-	const liveHint = "LIVE-HINT: return explicit error in new.go and add a regression test."
-	_, err = ledger.UpdateIssueHint(fresh[0].ID, liveHint)
-	require.NoError(t, err)
-
-	snap, err := ledger.Snapshot()
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, strings.Count(string(snap), oldHint), 2, "stored audit entry must keep the superseded hint and update rationale")
-
-	prompts := map[string]string{
-		"history":            formatQCLedgerHistoryForPrompt(ledger, false),
-		"recovered":          formatRecoveredQCPrompt(ledger, false),
-		"negotiation system": buildWorkNegotiationSystemPrompt("base", ledger),
-		"negotiation prompt": buildWorkNegotiationPrompt(ledger.OpenBlockerIssuesSnapshot(), ledger, nil, 1, 3),
-		"work contract": buildWorkRuntimeContractPrompt(workRuntimeContractInput{
-			SandboxRuntime: "podman",
-			WorkingDir:     "/workspace",
-			WritablePaths:  []string{"internal/**"},
-			QCLedger:       ledger,
-		}),
-	}
-	for name, prompt := range prompts {
-		assert.NotContains(t, prompt, oldHint, "%s must withhold superseded update_hint text", name)
-		assert.Contains(t, prompt, liveHint, "%s must show the live residual hint", name)
-	}
-
-	stripped := formatQCLedgerHistoryForPrompt(ledger, true)
-	assert.NotContains(t, stripped, oldHint)
-	assert.NotContains(t, stripped, liveHint)
-
-	issues := ledger.AllIssues()
-	require.Len(t, issues, 2)
-	assert.Equal(t, oldHint, issues[0].RepairHint)
-	foundUpdate := false
-	for _, entry := range issues[0].NegotiationHistory {
-		if entry.Action == "update_hint" {
-			assert.Equal(t, oldHint, entry.Rationale)
-			foundUpdate = true
-		}
-	}
-	assert.True(t, foundUpdate, "stored update_hint audit entry must remain")
 }
 
 func TestPartitionReviseTriageIssueBatchesProjectedRedactionExpansionSplits(t *testing.T) {

@@ -181,12 +181,12 @@ func newQCListIssuesFakeLedger() *qcListIssuesFakeLedger {
 	}
 }
 
-func qcListIssuesWorkHandler(t *testing.T, ledger QCLedgerStore, stripRepairHints bool) runtime.ToolHandler {
+func qcListIssuesWorkHandler(t *testing.T, ledger QCLedgerStore) runtime.ToolHandler {
 	t.Helper()
 	gates := newTestGateController(GateControllerConfig{})
 	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate: true,
-		ExtraTools:         QCListIssuesWorkExtraTools(ledger, stripRepairHints),
+		ExtraTools:         QCListIssuesWorkExtraTools(ledger),
 	})
 	handler := handlers[ToolSofaQCListIssues]
 	require.NotNil(t, handler)
@@ -231,7 +231,7 @@ func toolSpecPresent(specs []runtime.HostToolSpec, name string) bool {
 
 func TestQCListIssuesDefaultOpenAndAllFiltering(t *testing.T) {
 	ledger := newQCListIssuesFakeLedger()
-	handler := qcListIssuesWorkHandler(t, ledger, false)
+	handler := qcListIssuesWorkHandler(t, ledger)
 
 	defaultOut := invokeQCListIssuesRaw(t, handler, []byte(`{}`))
 	defaultResp := decodeQCListIssues(t, defaultOut)
@@ -273,7 +273,7 @@ func TestQCListIssuesDefaultOpenAndAllFiltering(t *testing.T) {
 
 func TestQCListIssuesRejectsInvalidStatusAndArguments(t *testing.T) {
 	ledger := newQCListIssuesFakeLedger()
-	handler := qcListIssuesWorkHandler(t, ledger, false)
+	handler := qcListIssuesWorkHandler(t, ledger)
 
 	cases := []struct {
 		name string
@@ -309,7 +309,7 @@ func TestQCListIssuesRejectsInvalidStatusAndArguments(t *testing.T) {
 
 func TestQCListIssuesEmptyLedgerAndZeroOpenIssues(t *testing.T) {
 	empty := &qcListIssuesFakeLedger{criteria: map[string]string{"quality": "must be correct"}}
-	handler := qcListIssuesWorkHandler(t, empty, false)
+	handler := qcListIssuesWorkHandler(t, empty)
 	for _, raw := range [][]byte{[]byte(`{}`), []byte(`{"status":"all"}`)} {
 		out := invokeQCListIssuesRaw(t, handler, raw)
 		assert.Contains(t, out.TextResultForLLM, `"open_count":0`)
@@ -332,7 +332,7 @@ func TestQCListIssuesEmptyLedgerAndZeroOpenIssues(t *testing.T) {
 			OpenedRound: 1,
 		}},
 	}
-	resolvedHandler := qcListIssuesWorkHandler(t, resolvedOnly, false)
+	resolvedHandler := qcListIssuesWorkHandler(t, resolvedOnly)
 	openOut := invokeQCListIssuesRaw(t, resolvedHandler, []byte(`{}`))
 	assert.Contains(t, openOut.TextResultForLLM, `"open_count":0`)
 	assert.Contains(t, openOut.TextResultForLLM, `"issues":[]`)
@@ -343,87 +343,6 @@ func TestQCListIssuesEmptyLedgerAndZeroOpenIssues(t *testing.T) {
 	require.Len(t, allResp.Issues, 1)
 	assert.Equal(t, "resolved", allResp.Issues[0].Status)
 	assert.Empty(t, resolvedOnly.mutationNames())
-}
-
-func TestQCListIssuesStripRepairHintsOption(t *testing.T) {
-	ledger := newQCListIssuesFakeLedger()
-
-	strippedOut := invokeQCListIssuesRaw(t, qcListIssuesWorkHandler(t, ledger, true), []byte(`{}`))
-	assert.NotContains(t, strippedOut.TextResultForLLM, `"repair_hint"`)
-	assert.NotContains(t, strippedOut.TextResultForLLM, "add guard")
-	stripped := decodeQCListIssues(t, strippedOut)
-	require.Len(t, stripped.Issues, 2)
-	assert.Nil(t, stripped.Issues[0].RepairHint)
-	assert.Contains(t, strippedOut.TextResultForLLM, `"id":"QC-001"`)
-	assert.Contains(t, strippedOut.TextResultForLLM, `"evidence":"go test fails"`)
-	assert.Contains(t, strippedOut.TextResultForLLM, `"resolved_round":0`)
-
-	unstrippedOut := invokeQCListIssuesRaw(t, qcListIssuesWorkHandler(t, ledger, false), []byte(`{}`))
-	assert.Contains(t, unstrippedOut.TextResultForLLM, `"repair_hint":"add guard"`)
-
-	gates := newTestGateController(GateControllerConfig{})
-	_, qcHandlers := QCProtocolTools(gates, ledger)
-	qcOut := invokeQCListIssuesRaw(t, qcHandlers[ToolSofaQCListIssues], []byte(`{}`))
-	assert.Contains(t, qcOut.TextResultForLLM, `"repair_hint":"add guard"`)
-	assert.Empty(t, ledger.mutationNames())
-}
-
-func TestQCListIssuesSuppressesArbitrationSupersededRepairHints(t *testing.T) {
-	superseded := QCIssue{
-		ID:                 "QC-001",
-		Criterion:          "quality",
-		Code:               "STALE",
-		Severity:           QCSeverityBlocker,
-		Message:            "superseded arbitration issue",
-		RepairHint:         "SECRET_SUPERSEDED_HINT",
-		Resolved:           true,
-		ResolutionEvidence: QCSupersededByArbitrationReason,
-		OpenedRound:        2,
-	}
-	normalResolved := QCIssue{
-		ID:                 "QC-002",
-		Criterion:          "quality",
-		Code:               "FIXED",
-		Severity:           QCSeverityBlocker,
-		Message:            "normal resolved issue",
-		RepairHint:         "normal resolved hint",
-		Resolved:           true,
-		ResolutionEvidence: "verified fix",
-		OpenedRound:        2,
-	}
-	open := QCIssue{
-		ID:          "QC-003",
-		Criterion:   "quality",
-		Code:        "OPEN",
-		Severity:    QCSeveritySuggestion,
-		Message:     "normal open issue",
-		RepairHint:  "normal open hint",
-		OpenedRound: 3,
-	}
-	ledger := &qcListIssuesFakeLedger{
-		criteria: map[string]string{"quality": "must be correct"},
-		open:     []QCIssue{open},
-		all:      []QCIssue{superseded, normalResolved, open},
-	}
-
-	gates := newTestGateController(GateControllerConfig{})
-	_, qcHandlers := QCProtocolTools(gates, ledger)
-	handler := qcHandlers[ToolSofaQCListIssues]
-	require.NotNil(t, handler)
-
-	out := invokeQCListIssuesRaw(t, handler, []byte(`{"status":"all"}`))
-	envelope := decodeQCListIssues(t, out)
-	assert.Equal(t, 1, envelope.OpenCount)
-	require.Len(t, envelope.Issues, 3)
-	assert.Equal(t, "QC-001", envelope.Issues[0].ID)
-	assert.Equal(t, "resolved", envelope.Issues[0].Status)
-	assert.Nil(t, envelope.Issues[0].RepairHint)
-	assert.NotContains(t, out.TextResultForLLM, "SECRET_SUPERSEDED_HINT")
-	require.NotNil(t, envelope.Issues[1].RepairHint)
-	assert.Equal(t, "normal resolved hint", *envelope.Issues[1].RepairHint)
-	require.NotNil(t, envelope.Issues[2].RepairHint)
-	assert.Equal(t, "normal open hint", *envelope.Issues[2].RepairHint)
-	assert.Empty(t, ledger.mutationNames())
 }
 
 func TestQCProtocolToolsNitSeverityAndRealisticTriggerSchema(t *testing.T) {
@@ -482,7 +401,7 @@ func TestQCListIssuesRegistrationRequiresLedger(t *testing.T) {
 
 	workSpecs, workHandlers = WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate: true,
-		ExtraTools:         QCListIssuesWorkExtraTools(ledger, false),
+		ExtraTools:         QCListIssuesWorkExtraTools(ledger),
 	})
 	assert.True(t, toolSpecPresent(workSpecs, ToolSofaQCListIssues))
 	require.Contains(t, workHandlers, ToolSofaQCListIssues)
@@ -518,7 +437,7 @@ func TestRunWorkAndQCPhasesMountQCListIssues(t *testing.T) {
 	workRes, err := RunWorkPhase(context.Background(), WorkSessionConfig{
 		Opener:      &closeTestOpener{sess: workSess},
 		Prompt:      "fix qc issues",
-		ExtraTools:  QCListIssuesWorkExtraTools(ledger, false),
+		ExtraTools:  QCListIssuesWorkExtraTools(ledger),
 		SessionRole: "worker",
 	})
 	require.NoError(t, err)
@@ -558,7 +477,7 @@ func TestCheckpointWatchdogMentionsQCListIssuesOnlyWhenMounted(t *testing.T) {
 		hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
 		handler := newWatchdogCheckpointHandler(t,
 			GateControllerConfig{Hooks: hooks},
-			WorkProtocolOptions{HasCustomTerminate: true, ExtraTools: QCListIssuesWorkExtraTools(ledger, false)},
+			WorkProtocolOptions{HasCustomTerminate: true, ExtraTools: QCListIssuesWorkExtraTools(ledger)},
 		)
 		var payload map[string]any
 		for i := 1; i <= 4; i++ {
@@ -607,7 +526,7 @@ func TestQCListIssuesOmitsReproSnippetSecret(t *testing.T) {
 		open:     []QCIssue{issue},
 		all:      []QCIssue{issue},
 	}
-	workHandler := qcListIssuesWorkHandler(t, ledger, false)
+	workHandler := qcListIssuesWorkHandler(t, ledger)
 	for _, raw := range []string{`{}`, `{"status":"all"}`} {
 		out := invokeQCListIssuesRaw(t, workHandler, []byte(raw))
 		assert.NotContains(t, out.TextResultForLLM, secret)

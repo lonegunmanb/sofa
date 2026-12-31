@@ -677,12 +677,9 @@ func TestQCAndWorkerReworkPromptsRequireRegressionTests(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	reworkContract := criticalQCReworkContract(ledger, false)
+	reworkContract := criticalQCReworkContract(ledger)
 	assert.Contains(t, reworkContract, "MUST also implement the concrete regression test case(s)")
 	assert.Contains(t, reworkContract, "Regression test:")
-
-	strippedContract := criticalQCReworkContract(ledger, true)
-	assert.NotContains(t, strippedContract, "repair_hint")
 
 	revisePrompt := formatQCRevisePrompt(session.QCVerdict{
 		Decision: "revise",

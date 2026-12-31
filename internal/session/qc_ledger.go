@@ -24,9 +24,6 @@ type qcLedgerSnapshot struct {
 	LastAuditedSHA                string            `json:"last_audited_sha,omitempty"`
 	NextSeq                       int               `json:"next_seq"`
 	History                       []QCIssue         `json:"history"`
-	ArbitrationExecuted           bool              `json:"arbitration_executed,omitempty"`
-	ArbitrationsUsed              int               `json:"arbitrations_used,omitempty"`
-	PendingFreshQC                bool              `json:"pending_fresh_qc,omitempty"`
 	ConsecutivePedanticRounds     int               `json:"consecutive_pedantic_rounds,omitempty"`
 	QCCircuitBroken               bool              `json:"qc_circuit_broken,omitempty"`
 	QCReprosSnapshot              *blob.ObjectMeta  `json:"qc_repros_snapshot,omitempty"`
@@ -56,10 +53,6 @@ type QCLedger struct {
 	lastHintUpdateEffectiveRound  int
 	lastAuditedSHA                string
 	roundGate                     QCRoundGateConfig
-
-	arbitrationExecuted bool
-	arbitrationsUsed    int
-	pendingFreshQC      bool
 
 	consecutivePedanticQCRounds int
 	qcCircuitBroken             bool
@@ -164,18 +157,6 @@ func (l *QCLedger) relativeEffectiveRoundLocked(effectiveRound int) int {
 // AdvanceFreezeBaselineForScopeExpansion shifts FreezeBaselineRound to max(0, currentEffectiveRound-1)
 // so newly granted writable_paths receive an incremental review window starting at relRound = 2.
 func (l *QCLedger) AdvanceFreezeBaselineForScopeExpansion(currentEffectiveRound int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if currentEffectiveRound <= 1 {
-		l.freezeBaselineRound = 0
-		return
-	}
-	l.freezeBaselineRound = currentEffectiveRound - 1
-}
-
-// ResetFreezeBaselineForFreshQC sets FreezeBaselineRound to max(0, currentEffectiveRound-1)
-// so a post-arbitration stateless fresh QC round starts at relRound = 1.
-func (l *QCLedger) ResetFreezeBaselineForFreshQC(currentEffectiveRound int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if currentEffectiveRound <= 1 {
@@ -596,94 +577,6 @@ func (l *QCLedger) ResolveIssues(ids []string, resolutionEvidence string) ([]QCI
 	return resolved, nil
 }
 
-// MarkArbitrationExecuted records that duo-review arbitration already ran for this node and
-// whether the next QC session must be a stateless fresh one. It is the backward-compatible marker
-// for resuming an already-run arbitration and counts as one used arbitration when no counter has
-// been recorded yet.
-func (l *QCLedger) MarkArbitrationExecuted(pendingFreshQC bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-	l.arbitrationExecuted = true
-	if l.arbitrationsUsed == 0 {
-		l.arbitrationsUsed = 1
-	}
-	l.pendingFreshQC = pendingFreshQC
-}
-
-// RecordArbitrationRun records one completed duo-review arbitration and whether the next QC
-// session must be a stateless fresh one. It increments the persisted arbitration budget counter.
-func (l *QCLedger) RecordArbitrationRun(pendingFreshQC bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-	l.arbitrationExecuted = true
-	l.arbitrationsUsed++
-	l.pendingFreshQC = pendingFreshQC
-}
-
-// ArbitrationExecuted reports whether duo-review arbitration already ran.
-func (l *QCLedger) ArbitrationExecuted() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-	return l.arbitrationExecuted
-}
-
-// ArbitrationsUsed reports how many duo-review arbitrations have completed for this node.
-func (l *QCLedger) ArbitrationsUsed() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-	return l.arbitrationsUsed
-}
-
-// PendingFreshQC reports whether the next QC session must be a stateless fresh one.
-func (l *QCLedger) PendingFreshQC() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-	return l.pendingFreshQC
-}
-
-// SupersedeAllOpenIssues archives every open issue as resolved by arbitration, records the
-// resolution evidence, clears the pending-fresh-QC marker, and returns the archived count.
-func (l *QCLedger) SupersedeAllOpenIssues(reason string, round int) int {
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = QCSupersededByArbitrationReason
-	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.ensureInit()
-
-	superseded := 0
-	for _, id := range l.openIDs {
-		idx, ok := l.byID[id]
-		if !ok {
-			continue
-		}
-		l.history[idx].Resolved = true
-		if round > 0 {
-			l.history[idx].ResolvedRound = round
-		}
-		l.history[idx].ResolutionEvidence = reason
-		if round > 0 {
-			l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
-				Round:     round,
-				Actor:     "arbitrator",
-				Action:    "supersede",
-				Rationale: reason,
-			})
-		}
-		superseded++
-	}
-	l.openIDs = nil
-	l.pendingFreshQC = false
-	return superseded
-}
-
 // SubmitVerdict enforces cross-round pass/revise ledger invariants before accepting a verdict.
 func (l *QCLedger) SubmitVerdict(decision, summary string) (QCVerdict, error) {
 	trimmedSummary := strings.TrimSpace(summary)
@@ -941,9 +834,6 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 		LastAuditedSHA:                l.lastAuditedSHA,
 		NextSeq:                       l.nextSeq,
 		History:                       cloneQCIssues(l.history),
-		ArbitrationExecuted:           l.arbitrationExecuted,
-		ArbitrationsUsed:              l.arbitrationsUsed,
-		PendingFreshQC:                l.pendingFreshQC,
 		ConsecutivePedanticRounds:     l.consecutivePedanticQCRounds,
 		QCCircuitBroken:               l.qcCircuitBroken,
 		QCReprosSnapshot:              cloneBlobObjectMeta(l.qcReprosSnapshot),
@@ -968,9 +858,6 @@ func (l *QCLedger) Restore(data []byte) error {
 	if snap.NextSeq < 1 {
 		snap.NextSeq = len(snap.History) + 1
 	}
-	if snap.ArbitrationsUsed < 0 {
-		return fmt.Errorf("qc ledger snapshot has negative arbitrations_used %d", snap.ArbitrationsUsed)
-	}
 	if snap.ConsecutivePedanticRounds < 0 {
 		return fmt.Errorf("qc ledger snapshot has negative consecutive_pedantic_rounds %d", snap.ConsecutivePedanticRounds)
 	}
@@ -983,13 +870,6 @@ func (l *QCLedger) Restore(data []byte) error {
 	if snap.LastGrantedWritablePathsCount < 0 {
 		return fmt.Errorf("qc ledger snapshot has negative last_granted_writable_paths_count %d", snap.LastGrantedWritablePathsCount)
 	}
-	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
-		snap.ArbitrationsUsed = 1
-	}
-	if snap.ArbitrationsUsed > 0 {
-		snap.ArbitrationExecuted = true
-	}
-
 	normalizedHistory := make([]QCIssue, len(snap.History))
 	byID := make(map[string]int, len(snap.History))
 	openIDs := make([]string, 0, len(snap.History))
@@ -1018,9 +898,6 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.history = normalizedHistory
 	l.byID = byID
 	l.openIDs = openIDs
-	l.arbitrationExecuted = snap.ArbitrationExecuted
-	l.arbitrationsUsed = snap.ArbitrationsUsed
-	l.pendingFreshQC = snap.PendingFreshQC
 	l.consecutivePedanticQCRounds = snap.ConsecutivePedanticRounds
 	l.qcCircuitBroken = snap.QCCircuitBroken
 	l.qcReprosSnapshot = cloneBlobObjectMeta(snap.QCReprosSnapshot)
@@ -1126,32 +1003,6 @@ func PedanticCircuitStateFromSnapshot(data []byte) (int, bool, error) {
 		return 0, false, fmt.Errorf("qc ledger snapshot has negative consecutive_pedantic_rounds %d", snap.ConsecutivePedanticRounds)
 	}
 	return snap.ConsecutivePedanticRounds, snap.QCCircuitBroken, nil
-}
-
-// ClearQCLedgerArbitrationState validates a persisted snapshot with Restore and returns the same
-// ledger with only the arbitration flags and budget counter reset. Issue history and next_seq are
-// preserved, so a same-base rework keeps prior blockers and the monotonic QC-### sequence intact.
-// The raw bytes are never mutated; callers keep the original snapshot when validation fails.
-func ClearQCLedgerArbitrationState(raw []byte) ([]byte, error) {
-	if len(raw) == 0 {
-		return raw, nil
-	}
-	var ledger QCLedger
-	if err := ledger.Restore(raw); err != nil {
-		return nil, err
-	}
-	var snap qcLedgerSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return nil, fmt.Errorf("unmarshal qc ledger snapshot: %w", err)
-	}
-	snap.ArbitrationExecuted = false
-	snap.ArbitrationsUsed = 0
-	snap.PendingFreshQC = false
-	cleared, err := json.Marshal(snap)
-	if err != nil {
-		return nil, fmt.Errorf("marshal qc ledger snapshot: %w", err)
-	}
-	return cleared, nil
 }
 
 // QCLedgerSnapshotCurrentRound extracts the persisted current QC round from a checkpoint's

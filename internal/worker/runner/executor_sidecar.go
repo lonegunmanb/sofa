@@ -13,9 +13,7 @@ import (
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
-// Sidecar roles are the only harness session roles a read-only sidecar ask may fork from. The
-// duo_review arbitration experts are deliberately excluded: their sessions are short-lived,
-// single-shot audits that must never be exposed to an operator question.
+// Sidecar roles are the only harness session roles a read-only sidecar ask may fork from.
 const (
 	// SidecarRoleWork is the worker (Work) harness session role.
 	SidecarRoleWork = "work"
@@ -208,8 +206,8 @@ func NewLiveSessionRegistry() *LiveSessionRegistry {
 }
 
 // Register stores rec under its normalized role and makes it the active role. It reports false
-// without touching any state when rec has no forkable role, so duo_review expert sessions (and a
-// session without a role) can never overwrite the active Work or QC record.
+// without touching any state when rec has no forkable role, so a session without a role can never
+// overwrite the active Work or QC record.
 func (r *LiveSessionRegistry) Register(rec LiveSessionRecord) bool {
 	if r == nil || !IsSidecarRole(rec.Role) {
 		return false

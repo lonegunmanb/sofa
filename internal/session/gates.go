@@ -67,8 +67,8 @@ func SofaQCHandoffPolicy() nibsession.HandoffPolicy {
 	}
 }
 
-// SofaQCExemptProtocolTools returns the sofa QC and arbitrator protocol tool names exempt from
-// the read-only exploration budget.
+// SofaQCExemptProtocolTools returns the sofa QC protocol tool names exempt from the read-only
+// exploration budget.
 func SofaQCExemptProtocolTools() []string {
 	return []string{
 		ToolSofaQCOpenIssues,
@@ -80,7 +80,6 @@ func SofaQCExemptProtocolTools() []string {
 		ToolSofaQCRespondReview,
 		ToolSofaQCResolveDisputes,
 		ToolSofaQCReportIssue,
-		ArbitratorOpinionToolName,
 	}
 }
 

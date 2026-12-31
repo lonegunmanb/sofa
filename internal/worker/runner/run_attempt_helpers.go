@@ -52,12 +52,9 @@ func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
 func (s *runState) workTurnPrompts() (string, string) {
 	effectiveSysPrompt := s.cfg.systemPrompt
 	var turnPrompt string
-	resumeArbitrationPrompt := s.currentArbitrationResumeWorkPrompt()
 	switch {
 	case s.lastWorkSessionID != "":
 		turnPrompt = s.reworkPrompt
-	case resumeArbitrationPrompt != "":
-		turnPrompt = appendPromptSection(resumeArbitrationPrompt, s.diaryContext)
 	default:
 		turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(s.cfg.initialPrompt, s.currentRecoveredQCPrompt()), s.diaryContext), s.migrationContext)
 	}
@@ -71,7 +68,6 @@ func (s *runState) workTurnPrompts() (string, string) {
 		Fallbacks:        s.req.Worker.Fallbacks,
 		ContainerNesting: s.cfg.workSandbox.ContainerNesting,
 		QCLedger:         s.qcLedger,
-		StripRepairHints: s.stripRepairHints,
 		QCReprosDir:      s.roots.qcReprosDir,
 		DualRoot:         s.usesDualRootNodeContainer(),
 	}))
@@ -161,7 +157,6 @@ func (s *runState) workAttemptParams(turnPrompt string, layout sandboxruntime.Se
 		DiarySummary:               "",
 		InitialRecentDiaries:       s.copyRecentDiaries(),
 		Ledger:                     s.qcLedger,
-		StripRepairHints:           s.stripRepairHints,
 		InitialUnrepliedHumanCount: s.boardUnreplied,
 		ControlPlane:               s.runner.deps.ControlPlane,
 		ToolBindings:               s.workBindings,
@@ -335,7 +330,7 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 		},
 	}
 	if p.Ledger != nil {
-		cfg.ExtraTools = session.QCListIssuesWorkExtraTools(p.Ledger, p.StripRepairHints)
+		cfg.ExtraTools = session.QCListIssuesWorkExtraTools(p.Ledger)
 	}
 	return cfg
 }

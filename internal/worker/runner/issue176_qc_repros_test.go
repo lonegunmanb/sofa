@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
@@ -104,11 +103,11 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 		assert.Contains(t, workPrompt, "/.sofa/qc-repros")
 		assert.Contains(t, workPrompt, "- Repro file: r1_bug_test.go")
 
-		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, false, "/.sofa/qc-repros")
+		recovered := formatRecoveredQCPromptWithReprosRoot(ledger, "/.sofa/qc-repros")
 		assert.Contains(t, recovered, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")
 	})
 
-	t.Run("revise triage and arbitration prompts include repro_file and scrub secrets", func(t *testing.T) {
+	t.Run("revise triage prompt includes repro_file and scrubs secrets", func(t *testing.T) {
 		secret := "ghp_superSecretReproToken1234567890"
 		redactor := redact.New([]string{secret})
 		issue := session.QCIssue{
@@ -134,20 +133,6 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 		assert.Contains(t, triagePrompt, `"repro_file":`)
 		assert.NotContains(t, triagePrompt, secret)
 
-		issue.ReproFile = "r1_clean_test.go"
-		expertPrompt := session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
-			ExpertRole: "expert1",
-			Round:      2,
-			Criteria:   map[string]string{"correctness": "must work"},
-			QCIssues:   []session.QCIssue{issue},
-		})
-		assert.Contains(t, expertPrompt, "- Repro file: r1_clean_test.go")
-
-		arbRework := session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
-			Criteria:    map[string]string{"correctness": "must work"},
-			UnmetIssues: []session.QCIssue{issue},
-		})
-		assert.Contains(t, arbRework, "- Repro test file (read-only): /.sofa/rw/qc-repros/r1_clean_test.go")
 	})
 
 	t.Run("role mount layouts and HarnessEnv enforce ro/rw isolation and immutability", func(t *testing.T) {
@@ -191,20 +176,6 @@ func TestIssue176_DefaultOnPromptsAndRoleMounts(t *testing.T) {
 		})
 		assert.Contains(t, negLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: true})
 
-		arbParams := duoReviewArbitrationParams{
-			QCSandbox:   sandboxspec.SandboxConfig{Runtime: "docker", Image: "alpine", Network: "bridge"},
-			QCReprosDir: reproDir,
-		}
-		expert := resolvedDuoReviewExpert{
-			Role:    NodeExpert1Role,
-			Harness: harnessspec.HarnessConfig{Name: "codex"},
-			Config:  arbitratorspec.ExpertConfig{},
-		}
-		expLayout := duoExpertMountLayout(arbParams, expert, "/ws")
-		assert.Contains(t, expLayout.ExtraMounts, sandboxruntime.BindMount{Source: reproDir, Target: ContainerQCReprosDir, ReadOnly: true})
-
-		expSess := duoExpertBaseSession(arbParams, expert, "/ws", false, "/workspace", "/store", nil, origEnv, nil)
-		assert.Equal(t, ContainerQCReprosDir, expSess.HarnessEnv[QCReprosEnvVar])
 	})
 }
 
@@ -398,7 +369,7 @@ func TestIssue176_QC002_TamperGuardDetectsNonQCMutations(t *testing.T) {
 		assert.Contains(t, err.Error(), "qc-repros tampered during work")
 	})
 
-	t.Run("containerQCWorkspace guard detects duo_review expert mutation in qc-repros", func(t *testing.T) {
+	t.Run("containerQCWorkspace guard detects qc-repros mutation", func(t *testing.T) {
 		require.NoError(t, os.WriteFile(reproFile, []byte("original"), 0o644))
 		containerGuard, err := captureContainerQCGuard(&NodeContainerTarget{ContainerName: "c1"}, wsDir, hostQCStateDirs{
 			ArtifactsDir: artDir,
@@ -415,7 +386,7 @@ func TestIssue176_QC002_TamperGuardDetectsNonQCMutations(t *testing.T) {
 	})
 }
 
-func TestIssue176_QC003_HostModeArbitrationAndNegotiationReworkPrompts(t *testing.T) {
+func TestIssue176_QC003_HostModeNegotiationReworkPrompts(t *testing.T) {
 	issues := []session.QCIssue{{
 		ID:        "QC-001",
 		Criterion: "correctness",
@@ -425,19 +396,6 @@ func TestIssue176_QC003_HostModeArbitrationAndNegotiationReworkPrompts(t *testin
 		ReproFile: "r1_bug_test.go",
 	}}
 	hostRoot := "/tmp/exec-host/qc-repros"
-
-	arbDefault := session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
-		Criteria:    map[string]string{"correctness": "must work"},
-		UnmetIssues: issues,
-	})
-	assert.Contains(t, arbDefault, "- Repro test file (read-only): /.sofa/rw/qc-repros/r1_bug_test.go")
-
-	arbHost := session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
-		Criteria:     map[string]string{"correctness": "must work"},
-		UnmetIssues:  issues,
-		QCReprosRoot: hostRoot,
-	})
-	assert.Contains(t, arbHost, "- Repro test file (read-only): /tmp/exec-host/qc-repros/r1_bug_test.go")
 
 	negDefault := formatQCNegotiationReworkPrompt(issues)
 	assert.Contains(t, negDefault, "Repro test file (read-only): /.sofa/qc-repros/r1_bug_test.go")

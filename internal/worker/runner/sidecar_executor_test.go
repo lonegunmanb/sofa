@@ -79,21 +79,21 @@ func TestLiveSessionRegistryRegisterResolveSnapshot(t *testing.T) {
 	require.ErrorIs(t, err, ErrSidecarSessionNotFound)
 }
 
-func TestLiveSessionRegistryRejectsArbitrationExperts(t *testing.T) {
+func TestLiveSessionRegistryRejectsNonSidecarRoles(t *testing.T) {
 	reg := NewLiveSessionRegistry()
 	qc := sidecarTestRecord(t, "podman")
 	qc.Role = SidecarRoleQC
 	qc.SessionID = "sess-qc-1"
 	require.True(t, reg.Register(qc))
 
-	for _, role := range []string{"expert1", "expert2", "arbitrator", ""} {
-		expert := sidecarTestRecord(t, "podman")
-		expert.Role = role
-		expert.SessionID = "sess-" + role
-		assert.False(t, reg.Register(expert), "role %q must never be registered", role)
+	for _, role := range []string{"gatekeeper", "unknown", ""} {
+		other := sidecarTestRecord(t, "podman")
+		other.Role = role
+		other.SessionID = "sess-" + role
+		assert.False(t, reg.Register(other), "role %q must never be registered", role)
 	}
 	assert.Equal(t, SidecarRoleQC, reg.ActiveRole(),
-		"duo_review experts must never overwrite ActiveRole = qc")
+		"non-sidecar roles must never overwrite ActiveRole = qc")
 	assert.Len(t, reg.Snapshot(), 1)
 }
 
@@ -589,17 +589,17 @@ func TestLiveSessionRegistrationFromWorkAndQCMountLayouts(t *testing.T) {
 	assert.Equal(t, []byte(`{"a":1}`), rec.HarnessOptionsJSON)
 	assert.Equal(t, "podman", rec.Sandbox.Runtime)
 
-	// A duo_review expert (or a nil registry) must never register.
+	// A non-sidecar role (or a nil registry) must never register.
 	reg2 := NewLiveSessionRegistry()
-	expertHook := liveSessionRegistration{
+	otherHook := liveSessionRegistration{
 		Registry: reg2,
-		Role:     "expert1",
+		Role:     "unknown",
 		Layout:   workLayout,
 		Base:     base,
 		Harness:  harnessspecHarness("claude"),
 	}.callback()
-	expertHook("sess-expert-1", V2TestCapabilitiesForTest(harnessruntime.Capabilities{SupportsSessionFork: true}))
-	assert.Empty(t, reg2.Snapshot(), "expert sessions must never enter the live session registry")
+	otherHook("sess-other-1", V2TestCapabilitiesForTest(harnessruntime.Capabilities{SupportsSessionFork: true}))
+	assert.Empty(t, reg2.Snapshot(), "non-sidecar sessions must never enter the live session registry")
 
 	nilHook := liveSessionRegistration{Role: SidecarRoleWork}.callback()
 	assert.Nil(t, nilHook, "a run without a registry must not allocate a callback")

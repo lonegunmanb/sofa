@@ -152,15 +152,6 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	if err != nil {
 		return failedOutcome(err)
 	}
-	if st.approveE2 {
-		return r.publishApprovedE2Outcome(ctx, st)
-	}
-	if st.directive != nil && st.directive.Action == ArbitrationDirectiveFail {
-		return NodeOutcome{
-			Status:        StatusFailed,
-			FailureReason: "duo_review arbitration budget exhausted: human operator chose fail",
-		}, nil
-	}
 	if err := r.prepareRunWorkspace(ctx, req, st, &cleanup); err != nil {
 		return failedOutcome(err)
 	}
@@ -248,8 +239,6 @@ type workAttemptParams struct {
 	InitialRecentDiaries []session.TimelineCheckpoint
 	// Ledger mounts the read-only sofa_qc_list_issues host tool in this Work session.
 	Ledger *session.QCLedger
-	// StripRepairHints omits repair_hint from sofa_qc_list_issues during post-arbitration rework.
-	StripRepairHints bool
 	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate from the bootstrap.
 	InitialUnrepliedHumanCount int
 	// ControlPlane persists sofa_post_message replies as agent conversation entries.
@@ -790,8 +779,7 @@ type qcRoundParams struct {
 	OnSessionConfig func(harnessruntime.SessionConfig)
 	// OnPrepared exposes the resolved QC harness and retry policy for later negotiation turns.
 	OnPrepared func(harnessspec.HarnessConfig, provider.RetryPolicy)
-	// PromptOverride replaces the regular round prompt. The fresh post-arbitration auditor uses it to
-	// receive the frozen BaseSHA..HEAD diff and the two expert opinions in one self-contained turn.
+	// PromptOverride replaces the regular round prompt.
 	PromptOverride string
 	// PrevRoundSHA is the commit SHA audited in the previous QC round, used in Round 2+ prompts
 	// to scope incremental regression review to git diff <prev_round_sha>..HEAD.
@@ -1593,11 +1581,11 @@ func appendQCListIssuesRecoveryHint(prompt string) string {
 	return prompt + "\n\n" + hint
 }
 
-func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
-	return formatRecoveredQCPromptWithReprosRoot(ledger, stripRepairHints, ContainerQCReprosDir)
+func formatRecoveredQCPrompt(ledger *session.QCLedger) string {
+	return formatRecoveredQCPromptWithReprosRoot(ledger, ContainerQCReprosDir)
 }
 
-func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepairHints bool, qcReprosRoot string) string {
+func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, qcReprosRoot string) string {
 	if ledger == nil {
 		return ""
 	}
@@ -1605,16 +1593,11 @@ func formatRecoveredQCPromptWithReprosRoot(ledger *session.QCLedger, stripRepair
 	if len(open) == 0 {
 		return ""
 	}
-	if stripRepairHints {
-		for i := range open {
-			open[i].RepairHint = ""
-		}
-	}
 	base := formatQCRevisePromptWithReprosRoot(session.QCVerdict{
 		Decision: "revise",
 		Summary:  "Unresolved blocker issues were recovered from a previous epoch.",
 	}, open, qcReprosRoot)
-	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger, stripRepairHints))
+	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger))
 }
 
 func qcDeltaLineSet(spans *session.UnifiedDiffDeltaSpans) session.DeltaLineSet {

@@ -124,13 +124,13 @@ func TestWorkAndNegotiationPromptsOmitReproSnippetSecret(t *testing.T) {
 
 	prompts := []string{
 		ledger.FormatHistoryForPrompt(),
-		formatQCLedgerHistoryForPrompt(ledger, false),
+		formatQCLedgerHistoryForPrompt(ledger),
 		buildWorkNegotiationSystemPrompt("base", ledger),
 		buildWorkNegotiationPrompt(opened, ledger, nil, 1, 3),
 		buildQCNegotiationSystemPrompt("base", ledger),
 		buildQCNegotiationPrompt(opened, ledger, nil, 1),
-		criticalQCReworkContract(ledger, false),
-		formatRecoveredQCPrompt(ledger, false),
+		criticalQCReworkContract(ledger),
+		formatRecoveredQCPrompt(ledger),
 	}
 	for i, prompt := range prompts {
 		assert.NotContains(t, prompt, secret, "prompt %d leaked repro_snippet secret", i)

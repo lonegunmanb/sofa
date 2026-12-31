@@ -91,7 +91,7 @@ func qc283aStageNearLimitFixture(t *testing.T, runtimeName, base string) *qc283a
 		workPlatform:     harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
 	}
 	require.NoError(t, stageRunBundle(st))
-	f.params = st.nodeContainerStartParams(nil, nil, nil)
+	f.params = st.nodeContainerStartParams(nil)
 	f.params.Sandbox = cfg.workSandbox
 	f.params.WritablePaths = writable
 	f.params.NibRORootDir = roots.sofaRORoot
@@ -269,8 +269,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 	workerRunner := &WorkerRunner{deps: WorkerRunnerDeps{ToolExecFactory: qc283aToolRecorder(&calls)}}
 	workIPC := filepath.Join(sofaRW, "tool-ipc", NodeWorkRole)
 	qcIPC := filepath.Join(sofaRW, "tool-ipc", NodeQCRole)
-	expertPaths := expertRolePathsForDualRoot(sofaRO, sofaRW, NodeExpert1Role)
-	for _, dir := range []string{workIPC, qcIPC, expertPaths.ToolIPCDir} {
+	for _, dir := range []string{workIPC, qcIPC} {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
 	}
 	workExec, err := workerRunner.workAttemptToolExecutor(context.Background(), workAttemptParams{
@@ -292,22 +291,7 @@ func TestQC283ASharedGatekeeperAndToolBundleResolution(t *testing.T) {
 		Req:               qcReq,
 	}, "qc283a-shared-node", []toolruntime.ToolBinding{qc283aExternalBinding([]string{"sh", "config/check.sh"})}, preparedSessionSkills{})
 	require.NoError(t, err)
-	expertExec, err := workerRunner.buildDuoExpertToolExecutor(context.Background(), duoReviewArbitrationParams{
-		Req:          NodeExecutionRequest{BundleDir: bundle},
-		ImportsDir:   imports,
-		WorkspaceDir: ws,
-		QCSandbox:    sandboxspec.SandboxConfig{Runtime: "docker", Image: qc283aNonRootImage, Network: "bridge"},
-		DualRoot:     true,
-		SofaRORoot:   sofaRO,
-		SofaRWRoot:   sofaRW,
-	}, resolvedDuoReviewExpert{
-		Role:     NodeExpert1Role,
-		Bindings: []toolruntime.ToolBinding{qc283aExternalBinding([]string{"sh", "config/check.sh"})},
-		Paths:    expertPaths,
-	}, qc283aSessionHandle{containerID: "qc283a-shared-node"}, ws, false)
-	require.NoError(t, err)
-
-	executors := map[string]*toolruntime.Executor{"work": workExec, "qc": qcExec, "expert": expertExec}
+	executors := map[string]*toolruntime.Executor{"work": workExec, "qc": qcExec}
 	for name, exec := range executors {
 		call := qc283aInvokeExternal(t, exec, &calls, []string{"sh", "config/check.sh"})
 		assert.Equal(t, []string{"sh", sandboxruntime.ContainerROBundleDir + "/config/check.sh"}, call.command, name)

@@ -4,7 +4,6 @@ import (
 	"strings"
 	"testing"
 
-	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
@@ -88,7 +87,10 @@ func TestRehydrateVerifiedProviderCredentialsActiveOnlyAndRefPrecedence(t *testi
 			QC: &workerspec.QCConfig{
 				ModelProviderSet: true,
 				ModelProvider:    planProviderRefForTest("anthropic"),
-				ArbitratorConfig: duoReviewArbitratorForTest(planProviderRefForTest("refonly")),
+				ReviseTriage: &workerspec.QCReviseTriageSpec{
+					ModelProvider:    planProviderRefForTest("refonly"),
+					ModelProviderSet: true,
+				},
 			},
 		},
 	}
@@ -706,18 +708,6 @@ func planProviderRefForTest(name string) cty.Value {
 		"kind":    cty.StringVal("model_provider"),
 		"name":    cty.StringVal(name),
 	})
-}
-
-func duoReviewArbitratorForTest(ref cty.Value) *arbitratorspec.ArbitratorConfig {
-	return &arbitratorspec.ArbitratorConfig{
-		Type: "duo_review",
-		DuoReview: &arbitratorspec.DuoReviewConfig{
-			Expert1: arbitratorspec.ExpertConfig{
-				ModelProvider:    ref,
-				ModelProviderSet: true,
-			},
-		},
-	}
 }
 
 func planProviderTestConfig(apiKey, bearer, apiKeyRef, bearerRef string, headers cty.Value) cty.Value {

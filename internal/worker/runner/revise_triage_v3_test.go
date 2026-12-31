@@ -406,7 +406,7 @@ func TestQCScopeDeadlockGuidancePresent(t *testing.T) {
 	require.Contains(t, prompt, "operator scope approval")
 
 	ledger, _ := newTriageLedger(t)
-	contract := criticalQCReworkContract(ledger, false)
+	contract := criticalQCReworkContract(ledger)
 	require.Contains(t, contract, "scope-boundary blocker alongside a functional blocker")
 	require.Contains(t, contract, session.ToolSofaRequestDecision)
 	require.Contains(t, contract, "operator scope approval")

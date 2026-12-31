@@ -229,7 +229,7 @@ func (r *WorkerRunner) prepareQCWorkspaceForRound(ctx context.Context, st *runSt
 	st.hostQC = nil
 	qc := st.req.Worker.QC
 	if st.cfg.qcIsHost && qc != nil && (len(qc.Gatekeepers) > 0 || len(st.qcCriteria) > 0) {
-		hostQC, err := r.prepareHostQCWorkspace(ctx, st.roots.execRoot, NodeQCRole, st.roots.workspaceDir,
+		hostQC, err := r.prepareHostQCWorkspace(ctx, st.roots.execRoot, st.roots.workspaceDir,
 			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir}, st.qcRound+1)
 		if err != nil {
 			return err
@@ -387,11 +387,6 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	st.lastQCSessionID = ""
 	st.resetQCVerdictTriageProjection()
 	roundHeadSHA := r.captureQCRoundHeadSHA(ctx, st)
-	promptOverride, err := r.buildFreshQCOverride(ctx, st)
-	if err != nil {
-		outcome, failErr := failedOutcome(err)
-		return outcome, loopReturn, failErr
-	}
 	convergence := st.prepareQCRoundConvergence(ctx)
 	defer st.qcLedger.ClearRoundGate()
 	containerQC, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
@@ -401,7 +396,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		outcome, failErr := failedOutcome(guardErr)
 		return outcome, loopReturn, failErr
 	}
-	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, promptOverride, convergence))
+	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, "", convergence))
 	containerQC.restoreWorkspace(ctx, st.qcRound, qcWorkspaceWarnFunc(st.req))
 	if tamperErr := containerQC.verify(); tamperErr != nil {
 		_ = r.snapshotQCReprosToLedger(ctx, st)
@@ -465,42 +460,6 @@ func (r *WorkerRunner) skipQCRoundForCircuitBreaker(st *runState) NodeOutcome {
 	}
 	st.emitQCVerdictSummary(verdict, st.qcLedger.OpenIssuesSnapshot())
 	return NodeOutcome{}
-}
-
-func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (string, error) {
-	if !st.forceFreshNextQC {
-		return "", nil
-	}
-	st.forceFreshNextQC = false
-	st.lastQCSessionID = ""
-	st.qcLedger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, st.qcRound)
-	st.qcLedger.ResetFreezeBaselineForFreshQC(st.effectiveQCAuditRound())
-	if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
-		return "", persistErr
-	}
-	freshBase := strings.TrimSpace(st.baseSHA)
-	diff, headSHA, _, diffErr := r.captureWorkspaceDiff(ctx, st.qcWorkspaceDir, freshBase, arbitrationDiffLimitBytes)
-	if diffErr != nil {
-		return "", diffErr
-	}
-	override := strings.TrimSpace(session.FormatFreshQCArbitrationNotice(session.FreshQCArbitrationInput{
-		SpecPrompt:        st.req.QCPrompt,
-		Criteria:          st.qcCriteria,
-		GatekeeperSummary: formatGatekeeperPassSummary(st.gatekeeperResults),
-		BaseSHA:           freshBase,
-		HeadSHA:           headSHA,
-		Diff:              diff,
-		MaxDiffBytes:      arbitrationDiffLimitBytes,
-		HumanDecision:     st.freshQCHumanDecision,
-		HumanPlan:         st.freshQCHumanPlan,
-	}))
-	if notice := formatTriageAntiResurrectionNotice(triageDowngradedIssuesFromLedger(st.qcLedger, st.qcRound, SecretRedactorFromContext(ctx))); notice != "" {
-		if override != "" {
-			override += "\n\n"
-		}
-		override += notice
-	}
-	return override, nil
 }
 
 type qcRoundConvergence struct {
@@ -682,141 +641,14 @@ func (r *WorkerRunner) captureQCRoundHeadSHA(ctx context.Context, st *runState) 
 }
 
 func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, error) {
-	if outcome, action, handled, err := r.maybeRunArbitration(ctx, st, qcRes); handled {
-		return outcome, action, err
-	}
 	if st.qcRound >= st.req.Worker.QC.MaxQCRounds {
 		return r.exhaustQC(ctx, st, qcRes)
 	}
-	st.stripRepairHints = false
-	if st.cfg.duo == nil && st.req.Worker.QC.MaxQCNegotiationRounds > 0 {
+	if st.req.Worker.QC.MaxQCNegotiationRounds > 0 {
 		return r.runNegotiationRework(ctx, st)
 	}
 	st.reworkPrompt = formatQCRevisePromptWithReprosRoot(qcRes.Verdict, qcRes.OpenIssues, st.qcReprosPromptRoot())
 	return NodeOutcome{}, loopContinue, nil
-}
-
-func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, bool, error) {
-	duo := st.cfg.duo
-	if duo == nil {
-		return NodeOutcome{}, loopNext, false, nil
-	}
-	maxArbitrations := effectiveMaxArbitrations(duo)
-	used := qcLedgerArbitrationsUsed(st.qcLedger)
-	if used >= maxArbitrations {
-		outcome, err := r.pauseForArbitrationExhaustion(ctx, st, qcRes, used, maxArbitrations)
-		return outcome, loopReturn, true, err
-	}
-	if st.qcRound < duo.TriggerAfterRound {
-		return NodeOutcome{}, loopNext, false, nil
-	}
-	outcome, action, err := r.runArbitrationRound(ctx, st, qcRes, duo.FreshQCAfterArbitration)
-	return outcome, action, true, err
-}
-
-func (r *WorkerRunner) runArbitrationRound(ctx context.Context, st *runState, qcRes session.QCResult, freshQC bool) (NodeOutcome, loopAction, error) {
-	arbRes, arbErr := r.runDuoReviewArbitration(ctx, st.duoReviewParams(qcRes))
-	if arbErr != nil {
-		outcome, failErr := failedOutcome(arbErr)
-		return outcome, loopReturn, failErr
-	}
-	st.qcLedger.RecordArbitrationRun(arbRes.Outcome.Action == session.ArbitrationActionProceedE3 && freshQC)
-	st.arbitrationExecuted = true
-	if arbRes.Payload != nil {
-		arbRes.Payload.ArbitrationsUsed = st.qcLedger.ArbitrationsUsed()
-		arbRes.Payload.MaxArbitrations = effectiveMaxArbitrations(st.cfg.duo)
-	}
-	if persistErr := r.persistQCLedgerForState(ctx, st); persistErr != nil {
-		outcome, failErr := failedOutcome(persistErr)
-		return outcome, loopReturn, failErr
-	}
-	return r.routeArbitrationOutcome(ctx, st, qcRes, arbRes, freshQC)
-}
-
-func (s *runState) duoReviewParams(qcRes session.QCResult) duoReviewArbitrationParams {
-	return duoReviewArbitrationParams{
-		Req:               s.req,
-		Round:             s.qcRound,
-		Criteria:          s.qcCriteria,
-		Ledger:            s.qcLedger,
-		QCSummary:         qcRes.Verdict.Summary,
-		ResultJSON:        s.resultJSON,
-		GatekeeperResults: s.gatekeeperResults,
-		QCSandbox:         s.cfg.qcSandbox,
-		Platform:          s.qcPlatform,
-		HostOS:            s.cfg.hostOS,
-		LookupEnv:         s.cfg.lookupEnv,
-		HasWorkProvider:   s.cfg.hasWorkProvider,
-		WorkProvider:      s.cfg.workProvider,
-		ExecRoot:          s.roots.execRoot,
-		Expert1Paths:      s.roots.expert1Paths,
-		Expert2Paths:      s.roots.expert2Paths,
-		SofaRORoot:        s.roots.sofaRORoot,
-		SofaRWRoot:        s.roots.sofaRWRoot,
-		BaseSHA:           s.baseSHA,
-		WorkspaceDir:      s.qcWorkspaceDir,
-		ArtifactsDir:      s.qcArtifactsDir,
-		ImportsDir:        s.qcImportsDir,
-		QCReprosDir:       s.roots.qcReprosDir,
-		DualRoot:          s.usesDualRootNodeContainer(),
-		NodeContainer:     s.nodeContainer,
-	}
-}
-
-func (r *WorkerRunner) routeArbitrationOutcome(ctx context.Context, st *runState, qcRes session.QCResult, arbRes *duoReviewArbitrationResult, freshQC bool) (NodeOutcome, loopAction, error) {
-	switch arbRes.Outcome.Action {
-	case session.ArbitrationActionPassOverride:
-		st.lastQCSessionID = ""
-		st.stripRepairHints = false
-		return NodeOutcome{}, loopNext, nil
-	case session.ArbitrationActionProceedE3:
-		st.forceFreshNextQC = freshQC
-		st.lastQCSessionID = ""
-		st.stripRepairHints = true
-		st.reworkPrompt = appendQCListIssuesRecoveryHint(session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
-			SpecPrompt:   st.req.QCPrompt,
-			Criteria:     st.qcCriteria,
-			UnmetIssues:  qcRes.OpenIssues,
-			Expert1:      &arbRes.Expert1,
-			Expert2:      &arbRes.Expert2,
-			QCReprosRoot: st.qcReprosPromptRoot(),
-		}))
-		return NodeOutcome{}, loopContinue, nil
-	default:
-		outcome, err := r.pauseForArbitration(ctx, st, arbRes)
-		return outcome, loopReturn, err
-	}
-}
-
-func (r *WorkerRunner) pauseForArbitration(ctx context.Context, st *runState, arbRes *duoReviewArbitrationResult) (NodeOutcome, error) {
-	return r.pauseForArbitrationDecision(ctx, st, arbRes.Outcome.Reason, arbRes.Payload)
-}
-
-func (r *WorkerRunner) pauseForArbitrationExhaustion(ctx context.Context, st *runState, qcRes session.QCResult, used, maxArbitrations int) (NodeOutcome, error) {
-	payload := buildExhaustionArbitrationPayload(st.qcRound, qcRes, st.resultJSON, used, maxArbitrations)
-	return r.pauseForArbitrationDecision(ctx, st, payload.RouteReason, payload)
-}
-
-func (r *WorkerRunner) pauseForArbitrationDecision(ctx context.Context, st *runState, reason string, payload *ArbitrationDecisionPayload) (NodeOutcome, error) {
-	st.stripRepairHints = false
-	pauseRec, ckptErr := st.saveCheckpoint(ctx, pauseCheckpointDiary(st.lastDiary, nil, reason))
-	if ckptErr != nil {
-		outcome, failErr := failedOutcome(ckptErr)
-		return outcome, failErr
-	}
-	if payload != nil {
-		payload.CheckpointSeq = pauseRec.Seq
-		payload.FinalSHA = pauseRec.FinalSHA
-		payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
-		if pauseRec.ArtifactsSnapshot != nil {
-			payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
-		}
-	}
-	return NodeOutcome{
-		Status:              StatusWaitingHuman,
-		PauseReason:         reason,
-		ArbitrationDecision: payload,
-	}, nil
 }
 
 func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
@@ -878,7 +710,6 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 	if directPass {
 		return NodeOutcome{}, loopNext, nil
 	}
-	st.stripRepairHints = false
 	st.reworkPrompt = negotiatedRework
 	return NodeOutcome{}, loopContinue, nil
 }

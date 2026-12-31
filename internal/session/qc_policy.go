@@ -24,7 +24,7 @@ func SofaSessionPolicy() nibsession.SessionPolicy {
 
 func sofaBaseSessionPolicy() nibsession.SessionPolicy {
 	return nibsession.SessionPolicy{
-		ReadOnlyRoles:         []string{"qc", "expert1", "expert2"},
+		ReadOnlyRoles:         []string{"qc"},
 		ReadBudgetExemptRoles: []string{"qc-negotiation"},
 		ExemptProtocolTools:   sofaExemptProtocolTools(),
 		HandoffForRole:        sofaHandoffPolicyForRole,
@@ -51,10 +51,6 @@ func sofaQCSessionPolicy() nibsession.SessionPolicy {
 }
 
 func sofaQCNegotiationPolicy() nibsession.SessionPolicy {
-	return sofaBaseSessionPolicy()
-}
-
-func sofaArbitratorSessionPolicy() nibsession.SessionPolicy {
 	return sofaBaseSessionPolicy()
 }
 

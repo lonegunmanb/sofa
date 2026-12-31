@@ -13,67 +13,50 @@ import (
 const (
 	SofaContainerRoot = "/.sofa"
 
-	NodeWorkRole    = "work"
-	NodeQCRole      = "qc"
-	NodeExpert1Role = "expert1"
-	NodeExpert2Role = "expert2"
+	NodeWorkRole = "work"
+	NodeQCRole   = "qc"
 
-	ContainerExpert1PluginPort = 19501
-	ContainerExpert2PluginPort = 19502
-
-	NodeWorkToolIPCDir    = sandboxruntime.ContainerToolIPCDir + "/" + NodeWorkRole
-	NodeQCToolIPCDir      = sandboxruntime.ContainerToolIPCDir + "/" + NodeQCRole
-	NodeExpert1ToolIPCDir = sandboxruntime.ContainerToolIPCDir + "/" + NodeExpert1Role
-	NodeExpert2ToolIPCDir = sandboxruntime.ContainerToolIPCDir + "/" + NodeExpert2Role
+	NodeWorkToolIPCDir = sandboxruntime.ContainerToolIPCDir + "/" + NodeWorkRole
+	NodeQCToolIPCDir   = sandboxruntime.ContainerToolIPCDir + "/" + NodeQCRole
 )
 
 // SofaNodeContainerSpec describes the sofa-specific role trees of a single long-lived node
 // container. It is translated into the domain-neutral ManagedContainerSpec by
 // BuildManagedContainerSpec.
 type SofaNodeContainerSpec struct {
-	Sandbox                nibsandboxspec.SandboxConfig
-	HostOS                 string
-	ContainerName          string
-	HostWorkspaceDir       string
-	WorkingDir             string
-	WritablePaths          []string
-	BundleDir              string
-	ImportsDir             string
-	ArtifactsDir           string
-	WorkToolsDir           string
-	QCToolsDir             string
-	WorkSkillsDir          string
-	QCSkillsDir            string
-	WorkSessionStoreDir    string
-	QCSessionStoreDir      string
-	WorkHarnessDir         string
-	QCHarnessDir           string
-	PluginSocketDir        string
-	PreviousEpochDir       string
-	WorkToolIPCDir         string
-	QCToolIPCDir           string
-	QCReprosDir            string
-	PublishPluginPort      bool
-	Entrypoint             string
-	NestingStorageVolume   string
-	NestingEnv             map[string]string
-	AllocatedDevices       []model.AllocatedDevice
-	LLMProxySocketPath     string
-	LLMProxyToken          string
-	LLMProxyUpstreamHost   string
-	Expert1HarnessDir      string
-	Expert1SkillsDir       string
-	Expert1ToolsDir        string
-	Expert1SessionStoreDir string
-	Expert1ToolIPCDir      string
-	Expert2HarnessDir      string
-	Expert2SkillsDir       string
-	Expert2ToolsDir        string
-	Expert2SessionStoreDir string
-	Expert2ToolIPCDir      string
-	ExtraPluginPorts       []int
-	SofaRORootDir          string
-	SofaRWRootDir          string
+	Sandbox              nibsandboxspec.SandboxConfig
+	HostOS               string
+	ContainerName        string
+	HostWorkspaceDir     string
+	WorkingDir           string
+	WritablePaths        []string
+	BundleDir            string
+	ImportsDir           string
+	ArtifactsDir         string
+	WorkToolsDir         string
+	QCToolsDir           string
+	WorkSkillsDir        string
+	QCSkillsDir          string
+	WorkSessionStoreDir  string
+	QCSessionStoreDir    string
+	WorkHarnessDir       string
+	QCHarnessDir         string
+	PluginSocketDir      string
+	PreviousEpochDir     string
+	WorkToolIPCDir       string
+	QCToolIPCDir         string
+	QCReprosDir          string
+	PublishPluginPort    bool
+	Entrypoint           string
+	NestingStorageVolume string
+	NestingEnv           map[string]string
+	AllocatedDevices     []model.AllocatedDevice
+	LLMProxySocketPath   string
+	LLMProxyToken        string
+	LLMProxyUpstreamHost string
+	ExtraPluginPorts     []int
+	SofaRORootDir        string
+	SofaRWRootDir        string
 }
 
 type roleMountEntry struct {
@@ -116,20 +99,14 @@ func BuildSofaNodeContainerMounts(spec SofaNodeContainerSpec) []sandboxruntime.B
 	skillsParent, consolidateSkills := canConsolidateRoleGroup([]roleMountEntry{
 		{NodeWorkRole, spec.WorkSkillsDir},
 		{NodeQCRole, spec.QCSkillsDir},
-		{NodeExpert1Role, spec.Expert1SkillsDir},
-		{NodeExpert2Role, spec.Expert2SkillsDir},
 	})
 	toolsParent, consolidateTools := canConsolidateRoleGroup([]roleMountEntry{
 		{NodeWorkRole, spec.WorkToolsDir},
 		{NodeQCRole, spec.QCToolsDir},
-		{NodeExpert1Role, spec.Expert1ToolsDir},
-		{NodeExpert2Role, spec.Expert2ToolsDir},
 	})
 	ipcParent, consolidateIPC := canConsolidateRoleGroup([]roleMountEntry{
 		{NodeWorkRole, spec.WorkToolIPCDir},
 		{NodeQCRole, spec.QCToolIPCDir},
-		{NodeExpert1Role, spec.Expert1ToolIPCDir},
-		{NodeExpert2Role, spec.Expert2ToolIPCDir},
 	})
 
 	mounts := make([]sandboxruntime.BindMount, 0, 20)
@@ -161,28 +138,6 @@ func BuildSofaNodeContainerMounts(spec SofaNodeContainerSpec) []sandboxruntime.B
 	} else {
 		add(spec.WorkToolIPCDir, NodeWorkToolIPCDir, false)
 		add(spec.QCToolIPCDir, NodeQCToolIPCDir, false)
-	}
-	add(spec.Expert1HarnessDir, sandboxruntime.ContainerHarnessDir+"/"+NodeExpert1Role, true)
-	if !consolidateSkills {
-		add(spec.Expert1SkillsDir, sandboxruntime.ContainerSkillsDir+"/"+NodeExpert1Role, true)
-	}
-	if !consolidateTools {
-		add(spec.Expert1ToolsDir, sandboxruntime.ContainerToolsDir+"/"+NodeExpert1Role, true)
-	}
-	add(spec.Expert1SessionStoreDir, sandboxruntime.ContainerSessionStoreDir+"/"+NodeExpert1Role, false)
-	if !consolidateIPC {
-		add(spec.Expert1ToolIPCDir, NodeExpert1ToolIPCDir, false)
-	}
-	add(spec.Expert2HarnessDir, sandboxruntime.ContainerHarnessDir+"/"+NodeExpert2Role, true)
-	if !consolidateSkills {
-		add(spec.Expert2SkillsDir, sandboxruntime.ContainerSkillsDir+"/"+NodeExpert2Role, true)
-	}
-	if !consolidateTools {
-		add(spec.Expert2ToolsDir, sandboxruntime.ContainerToolsDir+"/"+NodeExpert2Role, true)
-	}
-	add(spec.Expert2SessionStoreDir, sandboxruntime.ContainerSessionStoreDir+"/"+NodeExpert2Role, false)
-	if !consolidateIPC {
-		add(spec.Expert2ToolIPCDir, NodeExpert2ToolIPCDir, false)
 	}
 	return mounts
 }
@@ -297,8 +252,6 @@ func dualRootHarnessMounts(s SofaNodeContainerSpec) []sandboxruntime.BindMount {
 	mounts, _, err := sandboxruntime.DeduplicateHarnessMounts([]sandboxruntime.RoleHarnessInput{
 		{Role: NodeWorkRole, HostDir: s.WorkHarnessDir},
 		{Role: NodeQCRole, HostDir: s.QCHarnessDir},
-		{Role: NodeExpert1Role, HostDir: s.Expert1HarnessDir},
-		{Role: NodeExpert2Role, HostDir: s.Expert2HarnessDir},
 	})
 	if err != nil {
 		return nil

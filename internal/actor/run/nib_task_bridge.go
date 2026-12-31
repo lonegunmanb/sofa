@@ -494,9 +494,8 @@ func jsonEscapeString(value string) string {
 }
 
 // collectNibProviderRefs returns the credential references of only the providers the effective
-// worker, QC round and applicable arbitration experts actually select. Requesting unrelated plan
-// providers makes nib resolve every one of them and reject the task when an unused source is
-// unauthorized.
+// worker and QC round actually select. Requesting unrelated plan providers makes nib resolve every
+// one of them and reject the task when an unused source is unauthorized.
 func collectNibProviderRefs(providers map[string]provider.Config, worker workerspec.Config) []string {
 	effective := effectiveNibProviderAddresses(worker)
 	seen := make(map[string]struct{})
@@ -522,9 +521,8 @@ func collectNibProviderRefs(providers map[string]provider.Config, worker workers
 	return refs
 }
 
-// effectiveNibProviderAddresses resolves the work provider, effective QC provider and any
-// arbitrator expert provider overrides. An omitted expert provider inherits the worker provider;
-// an explicit null adds none.
+// effectiveNibProviderAddresses resolves the work provider, effective QC provider, and any
+// revise-triage provider override.
 func effectiveNibProviderAddresses(worker workerspec.Config) []string {
 	seen := make(map[string]struct{})
 	add := func(addr string) {
@@ -539,23 +537,6 @@ func effectiveNibProviderAddresses(worker workerspec.Config) []string {
 	add(workerspec.EffectiveQCSettings(worker).ModelProvider)
 	if worker.QC != nil && worker.QC.ReviseTriage != nil && worker.QC.ReviseTriage.ModelProviderSet {
 		add(workerspec.BlockAddress(worker.QC.ReviseTriage.ModelProvider))
-	}
-	if worker.QC != nil && worker.QC.ArbitratorConfig != nil && worker.QC.ArbitratorConfig.DuoReview != nil {
-		duo := worker.QC.ArbitratorConfig.DuoReview
-		for _, expert := range []struct {
-			provider cty.Value
-			set      bool
-		}{
-			{provider: duo.Expert1.ModelProvider, set: duo.Expert1.ModelProviderSet},
-			{provider: duo.Expert2.ModelProvider, set: duo.Expert2.ModelProviderSet},
-		} {
-			addr := workerspec.BlockAddress(expert.provider)
-			if addr != "" {
-				add(addr)
-			} else if !expert.set {
-				add(workAddr)
-			}
-		}
 	}
 	out := make([]string, 0, len(seen))
 	for addr := range seen {
@@ -577,9 +558,9 @@ func lookupNibProviderConfig(providers map[string]provider.Config, addr string) 
 	return provider.Config{}, false
 }
 
-// selectedNibHarnessEnvKeys returns the host env var names declared by the work,
-// effective QC and duo-review expert harnesses that are actually selected by
-// this dispatch. Only these keys may be exposed through harness_env.
+// selectedNibHarnessEnvKeys returns the host env var names declared by the work and effective QC
+// harnesses that are actually selected by this dispatch. Only these keys may be exposed through
+// harness_env.
 func selectedNibHarnessEnvKeys(worker workerspec.Config, harnesses map[string]harnessspec.HarnessConfig) []string {
 	seen := make(map[string]struct{})
 	add := func(ref cty.Value) {
@@ -597,24 +578,6 @@ func selectedNibHarnessEnvKeys(worker workerspec.Config, harnesses map[string]ha
 	if worker.QC != nil {
 		if workerspec.EffectiveQCSettings(worker).HarnessOverridden {
 			add(worker.QC.Harness)
-		}
-		if worker.QC.ArbitratorConfig != nil && worker.QC.ArbitratorConfig.DuoReview != nil {
-			duo := worker.QC.ArbitratorConfig.DuoReview
-			for _, expert := range []struct {
-				harness cty.Value
-				name    string
-			}{
-				{harness: duo.Expert1.Harness, name: duo.Expert1.HarnessName},
-				{harness: duo.Expert2.Harness, name: duo.Expert2.HarnessName},
-			} {
-				if workerspec.BlockAddress(expert.harness) != "" {
-					add(expert.harness)
-					continue
-				}
-				if name := strings.TrimSpace(expert.name); name != "" {
-					add(cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal(name)}))
-				}
-			}
 		}
 	}
 	out := make([]string, 0, len(seen))

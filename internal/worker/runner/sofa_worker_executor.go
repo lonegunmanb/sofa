@@ -393,8 +393,6 @@ type SofaWorkerTaskPayload struct {
 	WatchdogCheckInterval time.Duration                 `json:"watchdog_check_interval,omitempty"`
 	AllocatedDevices      []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 
-	ArbitrationDirective        *ArbitrationResumeDirective   `json:"arbitration_directive,omitempty"`
-	ArbitrationCompleted        bool                          `json:"arbitration_completed,omitempty"`
 	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 }
 
@@ -443,8 +441,6 @@ func NewSofaWorkerTaskPayload(task nibworker.AssignedTask, req NodeExecutionRequ
 		StallTimeout:                req.StallTimeout,
 		WatchdogCheckInterval:       req.WatchdogCheckInterval,
 		AllocatedDevices:            req.AllocatedDevices,
-		ArbitrationDirective:        req.ArbitrationDirective,
-		ArbitrationCompleted:        req.ArbitrationCompleted,
 		PreviousBaselineCheckpoints: req.PreviousBaselineCheckpoints,
 	}
 }
@@ -2226,10 +2222,6 @@ func payloadWorkerMountBudgetOptions(worker workerspec.Config, sandbox sandboxsp
 	addHarness(worker.Harness)
 	if worker.QC != nil {
 		addHarness(worker.QC.Harness)
-		if arbitrator := worker.QC.ArbitratorConfig; arbitrator != nil && arbitrator.DuoReview != nil {
-			addHarness(arbitrator.DuoReview.Expert1.Harness)
-			addHarness(arbitrator.DuoReview.Expert2.Harness)
-		}
 	}
 	distinct := len(harnesses)
 	if distinct < 1 {
@@ -2277,10 +2269,6 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		override:     e.LookupEnv,
 	}
 	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
-	if directive := extractArbitrationDirective(task.DecisionAnswer); directive != nil {
-		payload.ArbitrationDirective = directive
-		payload.ArbitrationCompleted = true
-	}
 	assignedCheckpointSeq := task.CheckpointSeq
 	inheritedResumeCheckpoint := task.CheckpointSeq == 0 && payload.ResumeCheckpointSeq != 0
 	task = applyResumeCheckpointFallback(task, payload)
@@ -2894,11 +2882,9 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 	if err := seedResumeGuidance(base, payload); err != nil {
 		return nil, 0, err
 	}
-	if extractArbitrationDirective(task.DecisionAnswer) == nil {
-		decision := nibworker.Decision{Answer: task.DecisionAnswer}
-		if err := enqueueDecisionAnswer(base, decision, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
-			return nil, 0, err
-		}
+	decision := nibworker.Decision{Answer: task.DecisionAnswer}
+	if err := enqueueDecisionAnswer(base, decision, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
+		return nil, 0, err
 	}
 	if err := drainRuntimeDecisions(ctx, rt.Decisions(), base, task.TaskID, session.InterjectionTargetWorker); err != nil {
 		return nil, 0, err
@@ -3077,8 +3063,6 @@ func buildNodeExecutionRequest(
 		PauseRequested:              pauseFlag(rt.PauseRequested()),
 		LiveSessions:                NewLiveSessionRegistry(),
 		AllocatedDevices:            payload.AllocatedDevices,
-		ArbitrationDirective:        payload.ArbitrationDirective,
-		ArbitrationCompleted:        payload.ArbitrationCompleted,
 		PreviousBaselineCheckpoints: payload.PreviousBaselineCheckpoints,
 	}
 }
@@ -3252,72 +3236,24 @@ func scopeBranchIfOwned(scope attemptScope, runID, nodeAddr, branch string) stri
 }
 
 type workerOutcomeEvent struct {
-	Kind                string                      `json:"kind"`
-	Status              model.TaskStatus            `json:"status"`
-	OutcomeStatus       string                      `json:"outcome_status"`
-	TaskID              string                      `json:"task_id"`
-	Generation          uint64                      `json:"generation"`
-	Attempt             uint64                      `json:"attempt"`
-	WorkBranch          string                      `json:"work_branch,omitempty"`
-	CommitSHA           string                      `json:"commit_sha,omitempty"`
-	ResultJSON          json.RawMessage             `json:"result_json,omitempty"`
-	Artifacts           []model.ArtifactRef         `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
-	FallbackName        string                      `json:"fallback_name,omitempty"`
-	FallbackTarget      string                      `json:"fallback_target,omitempty"`
-	FallbackReason      string                      `json:"fallback_reason,omitempty"`
-	PauseReason         string                      `json:"pause_reason,omitempty"`
-	FailureReason       string                      `json:"failure_reason,omitempty"`
-	DecisionRequest     *session.DecisionRequest    `json:"decision_request,omitempty"`
-	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
-	OutcomeDigest       string                      `json:"outcome_digest"`
-	FinishedAt          time.Time                   `json:"finished_at"`
-}
-
-func extractArbitrationDirective(raw json.RawMessage) *ArbitrationResumeDirective {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed[0] != '{' {
-		return nil
-	}
-	var env struct {
-		ArbitrationDirective *ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &env); err != nil || env.ArbitrationDirective == nil {
-		return nil
-	}
-	if strings.TrimSpace(string(env.ArbitrationDirective.Action)) == "" {
-		return nil
-	}
-	return env.ArbitrationDirective
-}
-
-func scrubArbitrationDecisionStrict(secrets nibworker.SecretAccess, in *ArbitrationDecisionPayload) *ArbitrationDecisionPayload {
-	if in == nil {
-		return nil
-	}
-	out := *in
-	out.RouteReason = scrubStrictSecretMessage(secrets, in.RouteReason)
-	out.SplitReason = scrubStrictSecretMessage(secrets, in.SplitReason)
-	out.QCSummary = scrubStrictSecretMessage(secrets, in.QCSummary)
-	if len(in.FailedCriteria) > 0 {
-		out.FailedCriteria = make([]string, len(in.FailedCriteria))
-		for i, c := range in.FailedCriteria {
-			out.FailedCriteria[i] = scrubStrictSecretMessage(secrets, c)
-		}
-	}
-	if in.Expert1 != nil {
-		cp := *in.Expert1
-		cp.Summary = scrubStrictSecretMessage(secrets, cp.Summary)
-		cp.RemediationPlan = scrubStrictSecretMessage(secrets, cp.RemediationPlan)
-		out.Expert1 = &cp
-	}
-	if in.Expert2 != nil {
-		cp := *in.Expert2
-		cp.Summary = scrubStrictSecretMessage(secrets, cp.Summary)
-		cp.RemediationPlan = scrubStrictSecretMessage(secrets, cp.RemediationPlan)
-		out.Expert2 = &cp
-	}
-	out.ResultJSON = scrubStrictRawMessage(secrets, in.ResultJSON, false)
-	return &out
+	Kind            string                   `json:"kind"`
+	Status          model.TaskStatus         `json:"status"`
+	OutcomeStatus   string                   `json:"outcome_status"`
+	TaskID          string                   `json:"task_id"`
+	Generation      uint64                   `json:"generation"`
+	Attempt         uint64                   `json:"attempt"`
+	WorkBranch      string                   `json:"work_branch,omitempty"`
+	CommitSHA       string                   `json:"commit_sha,omitempty"`
+	ResultJSON      json.RawMessage          `json:"result_json,omitempty"`
+	Artifacts       []model.ArtifactRef      `json:"artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
+	FallbackName    string                   `json:"fallback_name,omitempty"`
+	FallbackTarget  string                   `json:"fallback_target,omitempty"`
+	FallbackReason  string                   `json:"fallback_reason,omitempty"`
+	PauseReason     string                   `json:"pause_reason,omitempty"`
+	FailureReason   string                   `json:"failure_reason,omitempty"`
+	DecisionRequest *session.DecisionRequest `json:"decision_request,omitempty"`
+	OutcomeDigest   string                   `json:"outcome_digest"`
+	FinishedAt      time.Time                `json:"finished_at"`
 }
 
 func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *workerRunBundle, outcome NodeOutcome, status model.TaskStatus, digest string, refs []model.ArtifactRef) {
@@ -3325,25 +3261,24 @@ func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *wo
 		return
 	}
 	event := workerOutcomeEvent{
-		Kind:                "sofa.worker.outcome",
-		Status:              status,
-		OutcomeStatus:       string(outcome.Status),
-		TaskID:              bundle.payload.Fence.TaskID,
-		Generation:          bundle.scope.generation,
-		Attempt:             bundle.scope.attempt,
-		WorkBranch:          scrubSecretValue(bundle.secrets, scopeBranchIfOwned(bundle.scope, bundle.payload.RunID, bundle.payload.NodeAddr, outcome.WorkBranch)),
-		CommitSHA:           scrubSecretValue(bundle.secrets, outcome.CommitSHA),
-		ResultJSON:          scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
-		Artifacts:           scrubArtifactRefValues(bundle.secrets, refs),
-		FallbackName:        scrubSecretValue(bundle.secrets, outcome.FallbackName),
-		FallbackTarget:      scrubSecretValue(bundle.secrets, outcome.FallbackTarget),
-		FallbackReason:      scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
-		PauseReason:         scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
-		FailureReason:       scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
-		DecisionRequest:     scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
-		ArbitrationDecision: scrubArbitrationDecisionStrict(bundle.secrets, outcome.ArbitrationDecision),
-		OutcomeDigest:       digest,
-		FinishedAt:          time.Now().UTC(),
+		Kind:            "sofa.worker.outcome",
+		Status:          status,
+		OutcomeStatus:   string(outcome.Status),
+		TaskID:          bundle.payload.Fence.TaskID,
+		Generation:      bundle.scope.generation,
+		Attempt:         bundle.scope.attempt,
+		WorkBranch:      scrubSecretValue(bundle.secrets, scopeBranchIfOwned(bundle.scope, bundle.payload.RunID, bundle.payload.NodeAddr, outcome.WorkBranch)),
+		CommitSHA:       scrubSecretValue(bundle.secrets, outcome.CommitSHA),
+		ResultJSON:      scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
+		Artifacts:       scrubArtifactRefValues(bundle.secrets, refs),
+		FallbackName:    scrubSecretValue(bundle.secrets, outcome.FallbackName),
+		FallbackTarget:  scrubSecretValue(bundle.secrets, outcome.FallbackTarget),
+		FallbackReason:  scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
+		PauseReason:     scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
+		FailureReason:   scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
+		DecisionRequest: scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
+		OutcomeDigest:   digest,
+		FinishedAt:      time.Now().UTC(),
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
