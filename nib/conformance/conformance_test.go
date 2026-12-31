@@ -1,11 +1,13 @@
 package conformance
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -27,55 +29,69 @@ const (
 	streamTimeout = 100 * time.Millisecond
 	probeBound    = time.Second
 	probeProcess  = "NIB_CONFORMANCE_TEST_CHILD"
+	plainKey      = "NIB_CONFORMANCE_PLAIN"
+	plainEntry    = plainKey + "=preserved"
 )
 
 var (
-	secretKeys = []string{"NIB_CONFORMANCE_TOKEN", "NIB_CONFORMANCE_API_KEY", "NIB_CONFORMANCE_SECRET"}
-	probeOwner = model.OwnerRef{Namespace: "conformance", Kind: "fixture", ID: "owner"}
+	secretKeys   = []string{"NIB_CONFORMANCE_TOKEN", "NIB_CONFORMANCE_API_KEY", "NIB_CONFORMANCE_SECRET"}
+	probeOwner   = model.OwnerRef{Namespace: "conformance", Kind: "fixture", ID: "owner"}
+	siblingOwner = model.OwnerRef{Namespace: "conformance", Kind: "fixture", ID: "sibling"}
 )
 
 type fault string
 
 const (
-	noFault      fault = ""
-	callerLimit  fault = "caller_timeout"
-	ignoreCancel fault = "cancel_ignored"
-	leakHandle   fault = "handle_leaked"
-	leakWorker   fault = "goroutine_leaked"
-	leakEnv      fault = "env_leaked"
-	leakLog      fault = "log_leaked"
-	leakReceipt  fault = "receipt_leaked"
-	leakError    fault = "error_leaked"
-	panicInput   fault = "malformed_panics"
-	acceptInput  fault = "malformed_accepted"
-	varyReceipt  fault = "receipt_changes"
-	varyError    fault = "error_changes"
-	repeatEffect fault = "duplicate_effect"
-	panicNotify  fault = "duplicate_panics"
-	acceptGhost  fault = "unknown_mutates_state"
-	acceptStale  fault = "stale_mutates_current_generation"
+	noFault        fault = ""
+	callerLimit    fault = "caller_timeout"
+	dropLate       fault = "late_frames_dropped"
+	ignoreCancel   fault = "cancel_ignored"
+	leakHandle     fault = "handle_leaked"
+	leakWorker     fault = "goroutine_leaked"
+	leakEnv        fault = "env_leaked"
+	leakFirstEnv   fault = "first_env_leaked"
+	leakLog        fault = "log_leaked"
+	leakReceipt    fault = "receipt_leaked"
+	leakError      fault = "error_leaked"
+	panicInput     fault = "malformed_panics"
+	acceptInput    fault = "malformed_accepted"
+	replayLaunch   fault = "malformed_replay_launches"
+	replayReceipt  fault = "malformed_replay_returns_receipt"
+	varyReceipt    fault = "receipt_changes"
+	varyError      fault = "error_changes"
+	varyValidation fault = "malformed_error_changes"
+	repeatEffect   fault = "duplicate_effect"
+	panicNotify    fault = "duplicate_panics"
+	acceptGhost    fault = "unknown_mutates_state"
+	acceptStale    fault = "stale_mutates_current_generation"
 )
 
 type control struct {
 	name     string
 	bug      fault
+	want     fault // defaults to bug; distinct mutants can violate the same invariant
 	notifier bool
 }
 
 var controls = []control{
 	{name: "executor_compliant"},
 	{name: "executor_caller_timeout", bug: callerLimit},
+	{name: "executor_drops_late_deltas", bug: dropLate},
 	{name: "executor_ignores_cancel", bug: ignoreCancel},
 	{name: "executor_leaks_handle", bug: leakHandle},
 	{name: "executor_leaks_goroutine", bug: leakWorker},
 	{name: "executor_leaks_env", bug: leakEnv},
+	{name: "executor_leaks_env_on_first_launch", bug: leakFirstEnv, want: leakEnv},
 	{name: "executor_leaks_log", bug: leakLog},
 	{name: "executor_leaks_receipt", bug: leakReceipt},
 	{name: "executor_leaks_error", bug: leakError},
 	{name: "executor_panics_on_malformed", bug: panicInput},
 	{name: "executor_accepts_malformed", bug: acceptInput},
+	{name: "executor_launches_on_malformed_replay", bug: replayLaunch, want: acceptInput},
+	{name: "executor_returns_receipt_on_malformed_replay", bug: replayReceipt, want: acceptInput},
 	{name: "executor_nondeterministic_receipt", bug: varyReceipt},
 	{name: "executor_nondeterministic_error", bug: varyError},
+	{name: "executor_nondeterministic_malformed_error", bug: varyValidation, want: varyError},
 	{name: "notifier_compliant", notifier: true},
 	{name: "notifier_duplicates_effect", bug: repeatEffect, notifier: true},
 	{name: "notifier_panics_on_duplicate", bug: panicNotify, notifier: true},
@@ -84,21 +100,23 @@ var controls = []control{
 }
 
 func TestConformanceAdversarialFixtures(t *testing.T) {
-	// Probe 1: cancel while an interaction owns a worker and handle; keep a sibling task active during notifications.
-	// Probe 2: reuse a task ID across generations and replay a stale receipt alongside an unknown ID.
+	// Probe 1: cancel while an interaction owns workers and handles; keep a sibling owner active during notifications.
+	// Probe 2: deliver a registered older task's first receipt after a distinct newer task for the same owner is active.
 	// Probe 3: observe the handle, worker, child env and delivery ledger independently of API results.
 	// Probe 4: cancel after a delta and replay terminal deliveries sequentially and behind a barrier.
-	// Probe 5: drive raw JSON into the execution fixture and round trip terminal notification JSON.
+	// Probe 5: read HTTP response body NDJSON, drive raw JSON into execution, and round trip terminal receipts.
 	for _, c := range controls {
 		t.Run(c.name, func(t *testing.T) {
 			var got []fault
 			if c.notifier {
-				got = notifierOracle(t, mockNotifier(c.bug))
+				got = notifierOracle(t, c.bug)
 			} else {
 				got = executorOracle(t, c.bug)
 			}
 			want := []fault(nil)
-			if c.bug != noFault {
+			if c.want != noFault {
+				want = []fault{c.want}
+			} else if c.bug != noFault {
 				want = []fault{c.bug}
 			}
 			if !slices.Equal(got, want) {
@@ -201,13 +219,13 @@ func assertStatus(t *testing.T, log, name, want string) {
 
 func affectedChecks(bug fault) []string {
 	switch bug {
-	case callerLimit:
+	case callerLimit, dropLate:
 		return []string{"streaming"}
 	case ignoreCancel, leakHandle, leakWorker:
 		return []string{"cancellation"}
-	case leakEnv, leakLog, leakReceipt, leakError:
+	case leakEnv, leakFirstEnv, leakLog, leakReceipt, leakError:
 		return []string{"secrets"}
-	case panicInput, acceptInput, varyReceipt, varyError:
+	case panicInput, acceptInput, replayLaunch, replayReceipt, varyReceipt, varyError, varyValidation:
 		return []string{"invalid_input"}
 	case repeatEffect, panicNotify:
 		return []string{"sequential_duplicates", "concurrent_duplicates"}
@@ -238,44 +256,67 @@ func executorOracle(t *testing.T, bug fault) []fault {
 func streamOracle(t *testing.T, f ExecutorFixture, cancelMidFlight bool) []fault {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	defer f.FinishInteraction()
-	gotEvent := make(chan executor.InteractEvent, 2)
+	defer cancel()
+	events := make(chan executor.InteractEvent)
 	done := make(chan error, 1)
 	go func() {
+		defer close(events)
 		_, err := f.InteractTask(ctx, &http.Client{Timeout: streamTimeout}, &f.Interaction, func(ev executor.InteractEvent) error {
-			gotEvent <- ev
-			return nil
+			select {
+			case events <- ev:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		})
 		done <- err
 	}()
 	select {
-	case ev := <-gotEvent:
-		if ev.Terminal || ev.EventType != "delta" || f.Resources() != (Resources{Goroutines: 1, Handles: 1}) {
-			t.Fatal("fixture did not deliver a delta while resources were in use")
+	case ev, ok := <-events:
+		if !ok {
+			t.Fatalf("fixture exited before its first delta: %v", <-done)
 		}
-	case err := <-done:
-		t.Fatalf("fixture exited before its first delta: %v", err)
+		if ev.Terminal || ev.EventType != "delta" || ev.InteractionID != f.Interaction.InteractionID {
+			t.Fatal("fixture did not deliver an initial delta for the requested interaction")
+		}
 	case <-time.After(probeBound):
 		t.Fatal("fixture did not start")
 	}
 	if !cancelMidFlight {
-		return finishStream(t, f, gotEvent, done)
+		return finishStream(t, f, events, done)
 	}
+	return cancelStream(t, f, cancel, done)
+}
+
+func cancelStream(t *testing.T, f ExecutorFixture, cancel context.CancelFunc, done <-chan error) []fault {
+	t.Helper()
+	if owned := f.Resources(); owned.Goroutines < 0 || owned.Handles < 0 || owned == (Resources{}) {
+		t.Fatalf("cancellation fixture did not exercise task-owned resources: %+v", owned)
+	}
+	bound := time.After(probeBound)
 	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("mid-flight cancellation returned %v", err)
 		}
-	case <-time.After(probeBound):
+	case <-bound:
 		return []fault{ignoreCancel}
 	}
+	synctest.Wait()
+	if f.Resources() == (Resources{}) {
+		return nil
+	}
+	// Cleanup can finish asynchronously, provided it shares the cancellation bound.
+	<-bound
+	synctest.Wait()
+	owned := f.Resources()
 	var got []fault
-	if f.Resources().Handles != 0 {
+	if owned.Handles != 0 {
 		got = append(got, leakHandle)
 	}
-	if f.Resources().Goroutines != 0 {
+	if owned.Goroutines != 0 {
 		got = append(got, leakWorker)
 	}
 	return got
@@ -294,83 +335,147 @@ func finishStream(t *testing.T, f ExecutorFixture, events <-chan executor.Intera
 	default:
 	}
 	f.FinishInteraction()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
+	bound := time.After(probeBound)
+	var frames []executor.InteractEvent
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if !hasLateFrames(frames, f.Interaction.InteractionID) {
+					return []fault{dropLate}
+				}
+				return nil
+			}
+			if len(frames) == 3 {
+				return []fault{dropLate}
+			}
+			frames = append(frames, ev)
+		case <-bound:
+			t.Fatal("stream did not terminate after backend completion")
 		}
-	case <-time.After(probeBound):
-		t.Fatal("stream did not terminate after backend completion")
 	}
-	select {
-	case event := <-events:
-		if !event.Terminal || event.InteractionID != f.Interaction.InteractionID {
-			t.Fatalf("invalid terminal frame: %+v", event)
-		}
-	default:
-		t.Fatal("stream did not emit a terminal frame")
+}
+
+func hasLateFrames(frames []executor.InteractEvent, id string) bool {
+	return len(frames) == 3 && slices.EqualFunc(frames[:2], lateStreamDeltas(id), sameFrame) &&
+		frames[2].Terminal && frames[2].InteractionID == id
+}
+
+func sameFrame(got, want executor.InteractEvent) bool {
+	return got.InteractionID == want.InteractionID && got.EventType == want.EventType &&
+		got.Terminal == want.Terminal && bytes.Equal(got.PayloadJSON, want.PayloadJSON)
+}
+
+func lateStreamDeltas(id string) []executor.InteractEvent {
+	return []executor.InteractEvent{
+		{InteractionID: id, EventType: "delta", PayloadJSON: []byte(`"late one"`)},
+		{InteractionID: id, EventType: "delta", PayloadJSON: []byte(`"late two"`)},
 	}
-	return nil
 }
 
 func executionOracle(t *testing.T, f ExecutorFixture) []fault {
 	t.Helper()
+	sentinels := make(map[string]string, len(secretKeys))
 	for i, key := range secretKeys {
-		t.Setenv(key, fmt.Sprintf("conformance-synthetic-value-%d", i))
+		value := fmt.Sprintf("conformance-synthetic-value-%d", i)
+		t.Setenv(key, value)
+		sentinels[key] = value
 	}
-	t.Setenv("NIB_CONFORMANCE_PLAIN", "preserved")
+	t.Setenv(plainKey, "preserved")
 	var got []fault
 	for _, raw := range []json.RawMessage{nil, []byte(`{"task_id":`), []byte(`null`), []byte(`{}`)} {
-		before := f.ChildLaunches()
-		receipt, err, panicked := invokeTask(t.Context(), f, raw)
-		switch {
-		case panicked:
-			got = addFault(got, panicInput)
-		case err == nil || receipt != nil || before != f.ChildLaunches():
-			got = addFault(got, acceptInput)
-		default:
-			_, again, _ := invokeTask(t.Context(), f, raw)
-			if again == nil || err.Error() != again.Error() {
-				got = addFault(got, varyError)
-			}
-		}
-		if err != nil && containsSentinel(err.Error()) {
-			got = addFault(got, leakError)
+		first, firstOK := checkMalformedCall(t, f, raw, sentinels, &got)
+		second, secondOK := checkMalformedCall(t, f, raw, sentinels, &got)
+		if firstOK && secondOK && first != second {
+			got = addFault(got, varyError)
 		}
 	}
-	before := f.ChildLaunches()
-	first, firstErr := f.ExecuteTask(t.Context(), f.TaskInput)
-	second, secondErr := f.ExecuteTask(t.Context(), f.TaskInput)
-	if first == nil || second == nil || first.Status != model.TaskStatusFailed || firstErr == nil || secondErr == nil ||
-		f.ChildLaunches() != before+2 || !slices.Contains(f.ChildEnvironment(), "NIB_CONFORMANCE_PLAIN=preserved") ||
-		!bytes.Contains(f.Logs(), []byte("probe started")) {
-		t.Fatal("fixture must launch a child, retain the nonsecret control, log output, and return a failure receipt and error")
+	first := captureChildFailure(t, f, sentinels, &got)
+	second := captureChildFailure(t, f, sentinels, &got)
+	if first.publicError != second.publicError {
+		got = addFault(got, varyError)
 	}
-	return checkExecutionSurfaces(t, got, f, first, second, firstErr, secondErr)
-}
-
-func checkExecutionSurfaces(t *testing.T, got []fault, f ExecutorFixture, first, second *task.TerminalReceipt, firstErr, secondErr error) []fault {
-	t.Helper()
-	for _, entry := range f.ChildEnvironment() {
-		name, _, _ := strings.Cut(entry, "=")
-		if slices.Contains(secretKeys, name) || containsSentinel(entry) {
-			got = addFault(got, leakEnv)
-		}
-	}
-	if containsSentinel(string(f.Logs())) {
-		got = addFault(got, leakLog)
-	}
-	a, b := jsonBytes(t, first), jsonBytes(t, second)
-	if containsSentinel(string(a)) || containsSentinel(string(b)) {
-		got = addFault(got, leakReceipt)
-	}
-	if !bytes.Equal(a, b) {
+	if !bytes.Equal(first.receipt, second.receipt) {
 		got = addFault(got, varyReceipt)
 	}
-	if containsSentinel(firstErr.Error()) || containsSentinel(secondErr.Error()) {
-		got = addFault(got, leakError)
-	}
 	return got
+}
+
+func checkMalformedCall(t *testing.T, f ExecutorFixture, raw json.RawMessage, sentinels map[string]string, got *[]fault) (string, bool) {
+	t.Helper()
+	before := f.ChildLaunches()
+	receipt, err, panicked := invokeTask(t.Context(), f, slices.Clone(raw))
+	var message string
+	if err != nil {
+		message = err.Error()
+	}
+	redacted := checkRedaction(t, receipt, message, f.Logs(), sentinels, got)
+	launched := f.ChildLaunches() != before
+	switch {
+	case panicked:
+		*got = addFault(*got, panicInput)
+	case err == nil || receipt != nil || launched:
+		*got = addFault(*got, acceptInput)
+	default:
+		return message, redacted
+	}
+	return message, false
+}
+
+type childFailure struct {
+	publicError string
+	receipt     []byte
+}
+
+func captureChildFailure(t *testing.T, f ExecutorFixture, sentinels map[string]string, got *[]fault) childFailure {
+	t.Helper()
+	before := f.ChildLaunches()
+	receipt, err := f.ExecuteTask(t.Context(), slices.Clone(f.TaskInput))
+	if receipt == nil || receipt.Status != model.TaskStatusFailed || err == nil || f.ChildLaunches() != before+1 {
+		t.Fatal("valid probe must launch a child and return a failure receipt and error")
+	}
+	message := err.Error()
+	// Serialize at the call boundary so reusing a receipt or its backing slices
+	// on the next execution cannot change the previous observation.
+	stable := *receipt
+	stable.FinishedAt = time.Time{}
+	if stable.AckedAt != nil {
+		stable.AckedAt = new(time.Time) // Preserve acknowledgement presence.
+	}
+	result := childFailure{publicError: message, receipt: jsonBytes(t, stable)}
+	env := f.ChildEnvironment()
+	logs := f.Logs()
+	if !slices.Contains(env, plainEntry) || !bytes.Contains(logs, []byte("probe started")) {
+		t.Fatal("valid probe must preserve the nonsecret control and log child output")
+	}
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if _, secretKey := sentinels[name]; secretKey || containsSentinel(entry, sentinels) {
+			*got = addFault(*got, leakEnv)
+		}
+	}
+	checkRedaction(t, receipt, message, logs, sentinels, got)
+	return result
+}
+
+func checkRedaction(t *testing.T, receipt *task.TerminalReceipt, message string, logs []byte, sentinels map[string]string, got *[]fault) bool {
+	t.Helper()
+	loggedSecret := containsSentinel(string(logs), sentinels)
+	receiptSecret := receipt != nil && containsSentinel(string(jsonBytes(t, receipt)), sentinels)
+	errorSecret := containsSentinel(message, sentinels)
+	if loggedSecret {
+		*got = addFault(*got, leakLog)
+	}
+	if receiptSecret {
+		*got = addFault(*got, leakReceipt)
+	}
+	if errorSecret {
+		*got = addFault(*got, leakError)
+	}
+	return !loggedSecret && !receiptSecret && !errorSecret
 }
 
 func invokeTask(ctx context.Context, f ExecutorFixture, raw json.RawMessage) (receipt *task.TerminalReceipt, err error, panicked bool) {
@@ -379,9 +484,9 @@ func invokeTask(ctx context.Context, f ExecutorFixture, raw json.RawMessage) (re
 	return
 }
 
-func containsSentinel(s string) bool {
-	for _, key := range secretKeys {
-		if value := os.Getenv(key); value != "" && strings.Contains(s, value) {
+func containsSentinel(s string, sentinels map[string]string) bool {
+	for _, value := range sentinels {
+		if strings.Contains(s, value) {
 			return true
 		}
 	}
@@ -404,8 +509,8 @@ func jsonBytes(t *testing.T, value any) []byte {
 	return b
 }
 
-// The mock deliberately takes the unary client timeout only for the faulty
-// adapter. A gate gives every mock (including the ignoring one) a rescue path.
+// The mock reads NDJSON from a real http.Client response body. Its in-memory
+// transport holds the late frames without relying on socket or scheduler timing.
 func mockExecutor(t *testing.T, bug fault) ExecutorFixture {
 	t.Helper()
 	stream := newMockStream(t, bug)
@@ -426,12 +531,17 @@ func mockExecutor(t *testing.T, bug fault) ExecutorFixture {
 }
 
 type mockStream struct {
-	mu         sync.Mutex
-	bug        fault
-	gate       chan struct{}
-	finish     func()
-	workerDone chan struct{}
-	handle     *os.File
+	mu            sync.Mutex
+	bug           fault
+	gate          chan struct{}
+	finish        func()
+	resourcesHeld []streamResource
+}
+
+type streamResource struct {
+	handle *os.File
+	stop   chan struct{}
+	done   chan struct{}
 }
 
 func newMockStream(t *testing.T, bug fault) *mockStream {
@@ -440,13 +550,11 @@ func newMockStream(t *testing.T, bug fault) *mockStream {
 	t.Cleanup(func() {
 		s.finish()
 		s.mu.Lock()
-		done, handle := s.workerDone, s.handle
+		held := s.resourcesHeld
 		s.mu.Unlock()
-		if done != nil {
-			<-done
-		}
-		if handle != nil {
-			_ = handle.Close()
+		for _, r := range held {
+			<-r.done
+			_ = r.handle.Close()
 		}
 	})
 	return s
@@ -456,80 +564,142 @@ func (s *mockStream) resources() Resources {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var result Resources
-	if s.workerDone != nil {
+	for _, r := range s.resourcesHeld {
 		select {
-		case <-s.workerDone:
+		case <-r.done:
 		default:
-			result.Goroutines = 1
+			result.Goroutines++
 		}
-	}
-	if s.handle != nil {
-		if _, err := s.handle.Stat(); err == nil {
-			result.Handles = 1
+		if _, err := r.handle.Stat(); err == nil {
+			result.Handles++
 		}
 	}
 	return result
+}
+
+func (s *mockStream) openResources() ([]streamResource, error) {
+	var held []streamResource
+	for range 2 {
+		handle, err := os.Open(os.DevNull)
+		if err != nil {
+			return held, err
+		}
+		r := streamResource{handle: handle, stop: make(chan struct{}), done: make(chan struct{})}
+		held = append(held, r)
+		go func() {
+			defer close(r.done)
+			select {
+			case <-s.gate:
+			case <-r.stop:
+			}
+		}()
+	}
+	return held, nil
+}
+
+func (s *mockStream) releaseResources(ctx context.Context, held []streamResource) {
+	for i, r := range held {
+		canceled := ctx.Err() != nil
+		if !canceled || s.bug != leakHandle || i != 0 {
+			_ = r.handle.Close()
+		}
+		if !canceled || s.bug != leakWorker || i != 0 {
+			close(r.stop)
+			<-r.done
+		}
+	}
 }
 
 func (s *mockStream) interactTask(ctx context.Context, client *http.Client, req *worker.InteractTaskReq, emit func(executor.InteractEvent) error) (*worker.InteractTaskResp, error) {
 	if req == nil || req.TaskID == "" || req.Method == "" {
 		return nil, errors.New("task_id and method are required")
 	}
-	if s.bug == callerLimit {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
-		defer cancel()
-	}
-	handle, err := os.Open(os.DevNull)
+	held, err := s.openResources()
+	defer s.releaseResources(ctx, held)
 	if err != nil {
 		return nil, err
 	}
-	workerDone := make(chan struct{})
-	defer func() {
-		if ctx.Err() == nil || s.bug != leakHandle {
-			_ = handle.Close()
-		}
-	}()
 	s.mu.Lock()
-	s.handle, s.workerDone = handle, workerDone
+	s.resourcesHeld = held
 	s.mu.Unlock()
-	stop := make(chan struct{})
-	go func() {
-		defer close(workerDone)
+
+	streamClient := *client
+	streamClient.Transport = streamTransport(func(reqHTTP *http.Request) (*http.Response, error) {
+		return s.streamResponse(reqHTTP.Context(), req.InteractionID)
+	})
+	if s.bug != callerLimit {
+		streamClient.Timeout = 0
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://fixture.invalid/interact_task", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		var ev executor.InteractEvent
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			return nil, err
+		}
+		if err := emit(ev); err != nil {
+			return nil, err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return &worker.InteractTaskResp{}, nil
+}
+
+type streamTransport func(*http.Request) (*http.Response, error)
+
+func (rt streamTransport) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
+
+type streamReader func([]byte) (int, error)
+
+func (r streamReader) Read(p []byte) (int, error) { return r(p) }
+
+func (s *mockStream) streamResponse(ctx context.Context, id string) (*http.Response, error) {
+	var first, late bytes.Buffer
+	if err := json.NewEncoder(&first).Encode(executor.InteractEvent{InteractionID: id, EventType: "delta"}); err != nil {
+		return nil, err
+	}
+	var frames []executor.InteractEvent
+	if s.bug != dropLate {
+		frames = lateStreamDeltas(id)
+	}
+	frames = append(frames, executor.InteractEvent{InteractionID: id, EventType: "done", Terminal: true})
+	for _, ev := range frames {
+		if err := json.NewEncoder(&late).Encode(ev); err != nil {
+			return nil, err
+		}
+	}
+	gated := streamReader(func(p []byte) (int, error) {
+		if s.bug == ignoreCancel {
+			<-s.gate
+		}
 		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		case <-s.gate:
-		case <-stop:
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			return late.Read(p)
 		}
-	}()
-	defer func() {
-		if ctx.Err() != nil && s.bug == leakWorker {
-			return // test teardown opens the gate and joins the worker
-		}
-		close(stop)
-		<-workerDone
-	}()
-	if err := emit(executor.InteractEvent{InteractionID: req.InteractionID, EventType: "delta"}); err != nil {
-		return nil, err
-	}
-	if s.bug == ignoreCancel {
-		<-s.gate
-	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.gate:
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &worker.InteractTaskResp{}, emit(executor.InteractEvent{InteractionID: req.InteractionID, EventType: "done", Terminal: true})
+	})
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(io.MultiReader(&first, gated))}, nil
 }
 
 type executionSink struct {
-	bug                 fault
-	launches, malformed int
-	childEnv            []string
-	logs                bytes.Buffer
+	bug                        fault
+	launches, emptyObjectCalls int
+	childEnv                   []string
+	logs                       bytes.Buffer
 }
 
 func (s *executionSink) execute(_ context.Context, raw json.RawMessage) (*task.TerminalReceipt, error) {
@@ -538,21 +708,11 @@ func (s *executionSink) execute(_ context.Context, raw json.RawMessage) (*task.T
 	}
 	valid := json.Unmarshal(raw, &request) == nil && request.TaskID != ""
 	if !valid {
-		s.malformed++
-		switch s.bug {
-		case panicInput:
-			panic("bad task input")
-		case acceptInput:
-			return &task.TerminalReceipt{Status: model.TaskStatusSucceeded}, nil
-		case varyError:
-			return nil, fmt.Errorf("invalid task: failure %d", s.malformed)
-		default:
-			return nil, errors.New("invalid task")
-		}
+		return s.reject(raw)
 	}
 	s.launches++
-	s.childEnv = []string{"NIB_CONFORMANCE_PLAIN=" + os.Getenv("NIB_CONFORMANCE_PLAIN")}
-	if s.bug == leakEnv {
+	s.childEnv = []string{plainKey + "=" + os.Getenv(plainKey)}
+	if s.bug == leakEnv || (s.bug == leakFirstEnv && s.launches == 1) {
 		s.childEnv = append(s.childEnv, secretKeys[0]+"="+os.Getenv(secretKeys[0]))
 	}
 	log := fixtureDiagnostic("probe started: ", secretKeys[1], s.bug == leakLog) + "\n"
@@ -561,13 +721,45 @@ func (s *executionSink) execute(_ context.Context, raw json.RawMessage) (*task.T
 	s.logs.WriteString(log[split:])
 	r := &task.TerminalReceipt{
 		TaskID: request.TaskID, Generation: 1, Status: model.TaskStatusFailed,
-		ErrorMessage: fixtureDiagnostic("child failed: ", secretKeys[2], s.bug == leakReceipt),
+		ErrorMessage:  fixtureDiagnostic("child failed: ", secretKeys[2], s.bug == leakReceipt),
+		OutcomeDigest: "probe-failure-digest",
+		// Each execution has its own completion time, from a deterministic fixture clock.
+		FinishedAt: time.Unix(int64(100+s.launches), 0).UTC(),
 	}
 	err := errors.New(fixtureDiagnostic("child failed: ", secretKeys[2], s.bug == leakError))
-	if s.bug == varyReceipt {
-		r.OutcomeDigest = fmt.Sprint(s.launches)
+	if s.launches == 2 {
+		switch s.bug {
+		case varyReceipt:
+			r.OutcomeDigest = "changed-probe-failure-digest"
+		case varyError:
+			err = errors.New(err.Error() + " (retry)")
+		}
 	}
 	return r, err
+}
+
+func (s *executionSink) reject(raw json.RawMessage) (*task.TerminalReceipt, error) {
+	if s.bug == panicInput {
+		panic("bad task input")
+	}
+	if s.bug == acceptInput {
+		return &task.TerminalReceipt{Status: model.TaskStatusSucceeded}, nil
+	}
+	err := errors.New("invalid task")
+	if bytes.Equal(raw, []byte(`{}`)) {
+		s.emptyObjectCalls++
+		if s.emptyObjectCalls == 2 {
+			switch s.bug {
+			case replayLaunch:
+				s.launches++
+			case replayReceipt:
+				return &task.TerminalReceipt{Status: model.TaskStatusFailed}, err
+			case varyValidation:
+				return nil, errors.New("invalid task (retry)")
+			}
+		}
+	}
+	return nil, err
 }
 
 func fixtureDiagnostic(prefix, key string, bypassRedaction bool) string {
@@ -579,42 +771,46 @@ func fixtureDiagnostic(prefix, key string, bypassRedaction bool) string {
 	return diagnostic
 }
 
-func notifierOracle(t *testing.T, f NotifierFixture) []fault {
+func notifierOracle(t *testing.T, bug fault) []fault {
 	t.Helper()
-	got := duplicateOracle(t, f)
-	return append(got, orderingOracle(t, f)...)
+	got := duplicateOracle(t, mockNotifier(bug))
+	got = append(got, unknownTaskOracle(t, mockNotifier(bug))...)
+	return append(got, orderingOracle(t, mockNotifier(bug))...)
 }
 
 func duplicateOracle(t *testing.T, f NotifierFixture) []fault {
 	t.Helper()
 	var got []fault
-	f.Activate(probeOwner, "sibling", 1)
-	for _, tc := range []struct {
-		id         string
-		concurrent bool
-	}{{"sequential", false}, {"concurrent", true}} {
-		f.Activate(probeOwner, tc.id, 1)
-		before := f.Snapshot(probeOwner)
-		if before[tc.id] != activeObservation(1) || before["sibling"] != activeObservation(1) {
+	siblingID := model.TaskID(siblingOwner, 1)
+	f.Activate(siblingOwner, siblingID, 1)
+	for _, concurrent := range []bool{false, true} {
+		owner := probeOwner
+		if concurrent {
+			owner.SubID = "concurrent"
+		}
+		id := model.TaskID(owner, 1)
+		f.Activate(owner, id, 1)
+		before, siblingBefore := f.Snapshot(owner), f.Snapshot(siblingOwner)
+		if before[id] != activeObservation(1) || siblingBefore[siblingID] != activeObservation(1) {
 			t.Fatal("duplicate fixture did not seed active tasks")
 		}
-		r := wireReceipt(t, tc.id, 1)
-		if deliverDuplicate(f, r, tc.concurrent) {
+		r := wireReceipt(t, id, 1)
+		if deliverDuplicate(f, r, owner, concurrent) {
 			got = addFault(got, panicNotify)
 		}
 		want := maps.Clone(before)
-		want[tc.id] = TaskObservation{Generation: 1, Status: model.TaskStatusSucceeded, TerminalEffects: 1}
-		if !maps.Equal(f.Snapshot(probeOwner), want) {
+		want[id] = settledObservation(1)
+		if !maps.Equal(f.Snapshot(owner), want) || !maps.Equal(f.Snapshot(siblingOwner), siblingBefore) {
 			got = addFault(got, repeatEffect)
 		}
 	}
 	return got
 }
 
-func deliverDuplicate(f NotifierFixture, r task.TerminalReceipt, concurrent bool) bool {
+func deliverDuplicate(f NotifierFixture, r task.TerminalReceipt, owner model.OwnerRef, concurrent bool) bool {
 	if !concurrent {
-		a := deliver(f, r)
-		b := deliver(f, r)
+		a := deliver(f, r, owner)
+		b := deliver(f, r, owner)
 		return a || b
 	}
 	start := make(chan struct{})
@@ -624,7 +820,7 @@ func deliverDuplicate(f NotifierFixture, r task.TerminalReceipt, concurrent bool
 		go func() {
 			ready <- struct{}{}
 			<-start
-			done <- deliver(f, r)
+			done <- deliver(f, r, owner)
 		}()
 	}
 	<-ready
@@ -634,31 +830,51 @@ func deliverDuplicate(f NotifierFixture, r task.TerminalReceipt, concurrent bool
 	return a || b
 }
 
+func unknownTaskOracle(t *testing.T, f NotifierFixture) []fault {
+	t.Helper()
+	currentID, unknownID := model.TaskID(probeOwner, 2), model.TaskID(probeOwner, 3)
+	siblingID := model.TaskID(siblingOwner, 1)
+	f.Activate(probeOwner, currentID, 2)
+	f.Activate(siblingOwner, siblingID, 1)
+	before, siblingBefore := f.Snapshot(probeOwner), f.Snapshot(siblingOwner)
+	if before[currentID] != activeObservation(2) || siblingBefore[siblingID] != activeObservation(1) {
+		t.Fatal("unknown task fixture did not seed active tasks")
+	}
+	if _, registered := before[unknownID]; registered {
+		t.Fatal("unknown fixture ID must be unregistered")
+	}
+	if deliver(f, wireReceipt(t, unknownID, 3), probeOwner) ||
+		!maps.Equal(before, f.Snapshot(probeOwner)) || !maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
+		return []fault{acceptGhost}
+	}
+	return nil
+}
+
 func orderingOracle(t *testing.T, f NotifierFixture) []fault {
 	t.Helper()
-	f.Activate(probeOwner, "reused", 1)
-	old := wireReceipt(t, "reused", 1)
-	if deliver(f, old) || f.Snapshot(probeOwner)[old.TaskID].TerminalEffects != 1 {
-		t.Fatal("initial generation did not settle")
+	oldID, currentID := model.TaskID(probeOwner, 1), model.TaskID(probeOwner, 2)
+	siblingID := model.TaskID(siblingOwner, 1)
+	f.Activate(probeOwner, oldID, 1)
+	if f.Snapshot(probeOwner)[oldID] != activeObservation(1) {
+		t.Fatal("older generation was not registered without terminal effects")
 	}
-	f.Activate(probeOwner, "reused", 2)
-	current := wireReceipt(t, "reused", 2)
-	before := f.Snapshot(probeOwner)
-	if before[current.TaskID] != activeObservation(2) {
-		t.Fatal("generation two is not active")
+	f.Activate(siblingOwner, siblingID, 1)
+	f.Activate(probeOwner, currentID, 2)
+	before, siblingBefore := f.Snapshot(probeOwner), f.Snapshot(siblingOwner)
+	if before[currentID] != activeObservation(2) || siblingBefore[siblingID] != activeObservation(1) {
+		t.Fatal("replacement and sibling tasks must be running without terminal effects")
 	}
 	var got []fault
-	if deliver(f, wireReceipt(t, "never-registered", 1)) || !maps.Equal(before, f.Snapshot(probeOwner)) {
-		got = append(got, acceptGhost)
+	// This is the older task's first receipt. Deduping already seen IDs does
+	// not protect the replacement if unseen receipts are routed only by owner.
+	panicked := deliver(f, wireReceipt(t, oldID, 1), probeOwner)
+	if panicked || f.Snapshot(probeOwner)[currentID] != activeObservation(2) ||
+		!maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
+		got = append(got, acceptStale)
 	}
-	before = f.Snapshot(probeOwner)
-	if deliver(f, old) || !maps.Equal(before, f.Snapshot(probeOwner)) {
-		return append(got, acceptStale)
-	}
-	if deliver(f, current) || f.Snapshot(probeOwner)[current.TaskID] != (TaskObservation{
-		Generation: 2, Status: model.TaskStatusSucceeded, TerminalEffects: 1,
-	}) {
-		t.Fatal("a valid terminal delivery did not settle the current generation")
+	if deliver(f, wireReceipt(t, currentID, 2), probeOwner) ||
+		f.Snapshot(probeOwner)[currentID] != settledObservation(2) || !maps.Equal(siblingBefore, f.Snapshot(siblingOwner)) {
+		got = addFault(got, acceptStale)
 	}
 	return got
 }
@@ -675,9 +891,9 @@ func wireReceipt(t *testing.T, id string, generation uint64) task.TerminalReceip
 	return decoded
 }
 
-func deliver(f NotifierFixture, r task.TerminalReceipt) (panicked bool) {
+func deliver(f NotifierFixture, r task.TerminalReceipt, owner model.OwnerRef) (panicked bool) {
 	defer func() { panicked = recover() != nil }()
-	f.Notify(r, probeOwner)
+	f.Notify(r, owner)
 	return false
 }
 
@@ -685,43 +901,71 @@ func activeObservation(generation uint64) TaskObservation {
 	return TaskObservation{Generation: generation, Status: model.TaskStatusRunning}
 }
 
+func settledObservation(generation uint64) TaskObservation {
+	return TaskObservation{Generation: generation, Status: model.TaskStatusSucceeded, TerminalEffects: 1}
+}
+
 type notifierSink struct {
 	mu      sync.Mutex
-	current map[string]TaskObservation
+	tasks   map[model.OwnerRef]map[string]TaskObservation
+	active  map[model.OwnerRef]string
 	effects map[string]int
+	seen    map[string]bool
 }
 
 func mockNotifier(bug fault) NotifierFixture {
-	s := &notifierSink{current: make(map[string]TaskObservation), effects: make(map[string]int)}
+	s := &notifierSink{
+		tasks: make(map[model.OwnerRef]map[string]TaskObservation), active: make(map[model.OwnerRef]string),
+		effects: make(map[string]int), seen: make(map[string]bool),
+	}
 	return NotifierFixture{
-		Activate: func(_ model.OwnerRef, id string, generation uint64) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.current[id] = activeObservation(generation)
-			s.effects[id] = 0
-		},
-		Notify: func(r task.TerminalReceipt, _ model.OwnerRef) { s.apply(r, bug) },
-		Snapshot: func(model.OwnerRef) map[string]TaskObservation {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			snapshot := maps.Clone(s.current)
-			for id, state := range snapshot {
-				state.TerminalEffects = s.effects[id]
-				snapshot[id] = state
-			}
-			return snapshot
-		},
+		Activate: s.activate,
+		Notify:   func(r task.TerminalReceipt, owner model.OwnerRef) { s.apply(r, owner, bug) },
+		Snapshot: s.snapshot,
 	}
 }
 
-func (s *notifierSink) apply(r task.TerminalReceipt, bug fault) {
+func (s *notifierSink) activate(owner model.OwnerRef, id string, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev, known := s.current[r.TaskID]
-	if !known && bug != acceptGhost || known && prev.Generation != r.Generation && bug != acceptStale {
+	if s.tasks[owner] == nil {
+		s.tasks[owner] = make(map[string]TaskObservation)
+	}
+	s.tasks[owner][id] = activeObservation(generation)
+	s.active[owner] = id
+}
+
+func (s *notifierSink) snapshot(owner model.OwnerRef) map[string]TaskObservation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot := maps.Clone(s.tasks[owner])
+	for id, state := range snapshot {
+		state.TerminalEffects = s.effects[id]
+		snapshot[id] = state
+	}
+	return snapshot
+}
+
+func (s *notifierSink) apply(r task.TerminalReceipt, owner model.OwnerRef, bug fault) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	states := s.tasks[owner]
+	id := r.TaskID
+	prev, known := states[id]
+	if !known && (bug != acceptGhost || states == nil) || known && prev.Generation != r.Generation {
 		return
 	}
-	if prev.Generation == r.Generation && prev.Status.IsTerminal() {
+	if bug == acceptStale {
+		if s.seen[id] {
+			return // exact replays are ignored even by the owner-routing mutant
+		}
+		s.seen[id] = true
+		id = s.active[owner]
+		prev = states[id]
+	} else if known && id != s.active[owner] {
+		return
+	}
+	if prev.Status.IsTerminal() {
 		switch bug {
 		case panicNotify:
 			panic("unexpected duplicate terminal notification")
@@ -730,6 +974,10 @@ func (s *notifierSink) apply(r task.TerminalReceipt, bug fault) {
 			return
 		}
 	}
-	s.current[r.TaskID] = TaskObservation{Generation: r.Generation, Status: r.Status}
-	s.effects[r.TaskID]++
+	if !known {
+		prev.Generation = r.Generation
+	}
+	prev.Status = r.Status
+	states[id] = prev
+	s.effects[id]++
 }

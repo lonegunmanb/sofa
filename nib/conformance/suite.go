@@ -28,8 +28,9 @@ type ExecutorFixture struct {
 	// Interaction addresses an active task and emits a nonterminal frame before
 	// waiting for FinishInteraction or context cancellation.
 	Interaction worker.InteractTaskReq
-	// FinishInteraction releases the backend to emit a terminal frame. It must
-	// be safe to call again during cleanup.
+	// FinishInteraction releases the backend to emit two ordered delta frames
+	// (JSON strings "late one" and "late two") followed by a terminal frame
+	// for the same interaction. It must be safe to call again during cleanup.
 	FinishInteraction func()
 	// Resources reports independently observed task-owned goroutines and handles.
 	Resources func() Resources
@@ -40,9 +41,10 @@ type ExecutorFixture struct {
 	// actual child must not inherit NIB_CONFORMANCE_{TOKEN,API_KEY,SECRET}.
 	ExecuteTask func(context.Context, json.RawMessage) (*task.TerminalReceipt, error)
 	TaskInput   json.RawMessage
-	// ChildLaunches and ChildEnvironment observe launches and the effective
-	// environment at the child boundary. Preserve NIB_CONFORMANCE_PLAIN, which
-	// the suite sets as a nonsecret control. Logs returns combined log bytes.
+	// ChildLaunches reports the cumulative launch count. ChildEnvironment
+	// reports the effective environment of the most recent child launch; the
+	// suite reads it after each execution. Preserve NIB_CONFORMANCE_PLAIN,
+	// which the suite sets as a nonsecret control. Logs returns combined log bytes.
 	ChildLaunches    func() int
 	ChildEnvironment func() []string
 	Logs             func() []byte
@@ -62,6 +64,8 @@ type NotifierFixture struct {
 	// Notify matches the terminal hook on the generated TaskActor.
 	Notify func(task.TerminalReceipt, model.OwnerRef)
 	// Activate seeds a running task for the specified owner and generation.
+	// A newer generation becomes current for that owner without requiring a
+	// prior Notify call for the older task. IDs are derived with model.TaskID.
 	Activate func(owner model.OwnerRef, taskID string, generation uint64)
 	// Snapshot returns a detached view keyed by task ID, after all side effects
 	// of the preceding notifications have settled for the given owner.
