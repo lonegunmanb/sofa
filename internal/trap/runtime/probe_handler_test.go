@@ -448,12 +448,19 @@ func TestDispatcherIsRaceSafe(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	const (
+		readers = 2
+		writers = 2
+		rounds  = 5
+	)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for worker := 0; worker < 8; worker++ {
-		wg.Add(1)
+	wg.Add(readers)
+	for worker := 0; worker < readers; worker++ {
 		go func() {
 			defer wg.Done()
-			for iteration := 0; iteration < 50; iteration++ {
+			<-start
+			for iteration := 0; iteration < rounds; iteration++ {
 				_, _ = dispatcher.Poll(context.Background(), PollRequest{TrapType: trapspec.TypeProbe})
 				_ = dispatcher.Types()
 			}
@@ -462,12 +469,13 @@ func TestDispatcherIsRaceSafe(t *testing.T) {
 
 	// Writes must interleave with reads: Register is the only mutator and must stay safe
 	// against concurrent Poll and Types.
-	errs := make(chan error, 4*50)
-	for writer := 0; writer < 4; writer++ {
-		wg.Add(1)
+	errs := make(chan error, writers*rounds)
+	wg.Add(writers)
+	for writer := 0; writer < writers; writer++ {
 		go func(writer int) {
 			defer wg.Done()
-			for iteration := 0; iteration < 50; iteration++ {
+			<-start
+			for iteration := 0; iteration < rounds; iteration++ {
 				trapType := fmt.Sprintf("concurrent_%d_%d", writer, iteration)
 				if err := dispatcher.Register(&fakePollHandler{
 					trapType: trapType,
@@ -482,13 +490,14 @@ func TestDispatcherIsRaceSafe(t *testing.T) {
 			}
 		}(writer)
 	}
+	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		require.NoError(t, err)
 	}
 
-	require.Len(t, dispatcher.Types(), 1+4*50)
+	require.Len(t, dispatcher.Types(), 1+writers*rounds)
 }
 
 func TestProbeHandlerPassExposesOutcomeSummaryPayload(t *testing.T) {

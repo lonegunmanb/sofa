@@ -34,14 +34,15 @@ func TestWSHubClientBufferIsGenerous(t *testing.T) {
 // TestWSHubTopicFilterDropsUnsubscribedTopics proves a topic-filtered subscriber never receives
 // frames from topics it did not subscribe to, even when the publisher is flooding.
 func TestWSHubTopicFilterDropsUnsubscribedTopics(t *testing.T) {
-	hub := NewWSHub(defaultWSClientBuffer)
+	const testBuffer = 4
+	hub := NewWSHub(testBuffer)
 	defer hub.Close()
 
 	var cancelled atomic.Bool
 	_, ch, ok := hub.subscribe("", map[string]struct{}{run.DefaultRunEventsTopic: {}}, func() { cancelled.Store(true) })
 	require.True(t, ok)
 
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < testBuffer+4; i++ {
 		hub.Publish(WSEvent{Topic: runner.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
 	}
 	hub.Publish(WSEvent{Topic: run.DefaultRunEventsTopic, Type: "run_status:RUNNING", Payload: json.RawMessage(`{}`)})
@@ -67,14 +68,15 @@ func TestWSHubTopicFilterDropsUnsubscribedTopics(t *testing.T) {
 // TestWSHubOverflowDropsStreamingDeltasWithoutKicking proves a delta flood beyond the buffer is
 // silently dropped instead of disconnecting the dashboard.
 func TestWSHubOverflowDropsStreamingDeltasWithoutKicking(t *testing.T) {
-	hub := NewWSHub(defaultWSClientBuffer)
+	const testBuffer = 4
+	hub := NewWSHub(testBuffer)
 	defer hub.Close()
 
 	var cancelled atomic.Bool
 	_, ch, ok := hub.subscribe("", nil, func() { cancelled.Store(true) })
 	require.True(t, ok)
 
-	total := defaultWSClientBuffer + 200
+	total := testBuffer + 4
 	for i := 0; i < total; i++ {
 		typ := "assistant_message_delta"
 		if i%2 == 1 {
@@ -96,26 +98,27 @@ func TestWSHubOverflowDropsStreamingDeltasWithoutKicking(t *testing.T) {
 		}
 		break
 	}
-	assert.Equal(t, defaultWSClientBuffer, drained, "buffer must hold exactly the preserved frames")
+	assert.Equal(t, testBuffer, drained, "buffer must hold exactly the preserved frames")
 }
 
 // TestWSHubOverflowKicksOnCriticalFrame proves a flood of non-delta frames still disconnects a
 // genuinely stuck subscriber.
 func TestWSHubOverflowKicksOnCriticalFrame(t *testing.T) {
-	hub := NewWSHub(defaultWSClientBuffer)
+	const testBuffer = 4
+	hub := NewWSHub(testBuffer)
 	defer hub.Close()
 
 	var cancelled atomic.Bool
 	_, ch, ok := hub.subscribe("", nil, func() { cancelled.Store(true) })
 	require.True(t, ok)
 
-	total := defaultWSClientBuffer + 10
+	total := testBuffer + 1
 	for i := 0; i < total; i++ {
 		hub.Publish(WSEvent{Topic: run.DefaultRunEventsTopic, Type: "run_status:RUNNING", Payload: json.RawMessage(`{}`)})
 	}
 
 	assert.True(t, cancelled.Load(), "a stuck subscriber must be kicked on critical frames")
-	assert.Len(t, ch, defaultWSClientBuffer)
+	assert.Len(t, ch, testBuffer)
 }
 
 // TestWSHubSubscribeParsesTopicList covers the ?topics= grammar: empty means "all topics".
@@ -140,11 +143,12 @@ func TestWSHubSubscribeParsesTopicList(t *testing.T) {
 	}
 }
 
-// TestWebSocketTopicsQueryFilter is the end-to-end guard: 1000 streamed deltas must not
-// disconnect a dashboard that only subscribed to run events.
+// TestWebSocketTopicsQueryFilter is the end-to-end guard: an overflowing stream of filtered deltas
+// must not disconnect a dashboard that only subscribed to run events.
 func TestWebSocketTopicsQueryFilter(t *testing.T) {
 	const token = "test-secret-token-123"
-	srv := &Server{cfg: Config{APIToken: token}, hub: NewWSHub(defaultWSClientBuffer)}
+	const testBuffer = 4
+	srv := &Server{cfg: Config{APIToken: token}, hub: NewWSHub(testBuffer)}
 	defer srv.hub.Close()
 
 	mux := http.NewServeMux()
@@ -194,14 +198,14 @@ func TestWebSocketTopicsQueryFilter(t *testing.T) {
 	// cannot be silently lost into a not-yet-subscribed hub.
 	require.NoError(t, conn.Ping(ctx), "the WebSocket must be subscribed before publishing")
 
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < testBuffer+4; i++ {
 		srv.hub.Publish(WSEvent{Topic: runner.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
 	}
 	srv.hub.Publish(WSEvent{Topic: run.DefaultRunEventsTopic, Type: "run_status:RUNNING", Payload: json.RawMessage(`{}`)})
 
 	select {
 	case err := <-readErr:
-		require.FailNow(t, "1000 filtered deltas must not disconnect the subscriber", err.Error())
+		require.FailNow(t, "an overflowing filtered delta flood must not disconnect the subscriber", err.Error())
 	case ev := <-received:
 		assert.Equal(t, run.DefaultRunEventsTopic, ev.Topic)
 	case <-time.After(10 * time.Second):
