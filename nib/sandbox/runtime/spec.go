@@ -1056,7 +1056,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	}
 	args = appendSandboxResourceArgs(args, layout.Sandbox.Resources)
 	args = appendContainerLaunchArgs(args, layout, sidecarName, iso)
-	args, err = appendSandboxMountArgs(args, layout.Sandbox.Mounts)
+	args, err = appendSandboxMountArgs(args, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -1312,17 +1312,39 @@ func appendContainerLaunchArgs(
 	return args
 }
 
-func appendSandboxMountArgs(args []string, mounts []sandboxspec.MountSpec) ([]string, error) {
-	for _, m := range mounts {
+// validateSandboxOverlayMount enforces the Podman-only overlay contract before any container
+// argv is rendered. Podman parses overlay mode exclusively in the colon-delimited -v grammar,
+// so a colon in either path would make the overlay unrepresentable and must fail explicitly
+// instead of falling back to a structured --mount flag Podman rejects.
+func validateSandboxOverlayMount(runtimeName, source, target string) error {
+	if strings.ToLower(strings.TrimSpace(runtimeName)) != sandboxspec.PodmanRuntime {
+		return fmt.Errorf("sandbox mount %q: overlay = true is only supported with runtime = %q", target, sandboxspec.PodmanRuntime)
+	}
+	if strings.Contains(source, ":") || strings.Contains(target, ":") {
+		return fmt.Errorf(
+			"sandbox overlay mount %q: source %q and target %q must not contain ':' because Podman renders overlay mounts as -v <source>:<target>:O",
+			target, source, target,
+		)
+	}
+	return nil
+}
+
+func appendSandboxMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
+	for _, m := range layout.Sandbox.Mounts {
 		absSource, err := filepath.Abs(m.Source)
 		if err != nil {
 			return nil, fmt.Errorf("resolve sandbox mount source %q: %w", m.Source, err)
 		}
-		args = appendBindMountArg(args, BindMount{
-			Source:   filepath.Clean(absSource),
-			Target:   path.Clean(m.Target),
-			ReadOnly: true,
-		})
+		source := filepath.Clean(absSource)
+		target := path.Clean(m.Target)
+		if m.Overlay {
+			if err := validateSandboxOverlayMount(layout.Sandbox.Runtime, source, target); err != nil {
+				return nil, err
+			}
+			args = append(args, "-v", source+":"+target+":O")
+			continue
+		}
+		args = appendBindMountArg(args, BindMount{Source: source, Target: target, ReadOnly: m.ReadOnly})
 	}
 	return args, nil
 }

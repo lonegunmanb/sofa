@@ -86,7 +86,7 @@ preserve "reviewed" {
 ```hcl
 sandbox "go_env" {
   runtime = "podman" # "podman" | "docker" | "nerdctl" | "katacontainer" | "kirk" | "host"
-  driver  = "nerdctl" # 仅 runtime = "katacontainer" 可配置："nerdctl"（默认） | "docker"
+  # driver 仅 runtime = "katacontainer" 可配置："nerdctl"（默认） | "docker"
   image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
   network = "bridge" # 默认 "bridge"；可配置 "bridge" | "none" | "host"
 
@@ -94,6 +94,14 @@ sandbox "go_env" {
     source    = "/var/cache/sofa/gomod"
     target    = "/go/pkg/mod"
     read_only = true
+  }
+
+  # 可选：仅 Podman 支持的 overlay 挂载；等价于 `podman run -v <source>:<target>:O`。
+  # 源目录作为只读 lower layer，容器内写入进入临时 overlay upper layer，容器销毁后丢弃。
+  mount {
+    source  = "/var/cache/sofa/toolchain"
+    target  = "/opt/toolchain"
+    overlay = true
   }
 
   resources {
@@ -175,6 +183,21 @@ harness "claude" {
 | Windows 入口 | Windows 宿主插件按 `sofa-harness-<name>.exe` → `.cmd` → 裸名 顺序探测（必须为常规文件，拒绝符号链接）；安装布局为 `<plugin-dir>/sofa-harness-<name>/<os>_<arch>/`，共享节点容器内插件入口按宿主机 `HostDir` 去重为 `/.sofa/harness/h<i>/<file>`（`i ∈ [0, K-1]`，`1 <= K <= 4`，全部 `:ro`；保留 `/.sofa/harness` 前缀以维持 `sofa-harness-codex` / `sofa-harness-claude` 在无 `/.dockerenv` 的 containerd 运行时下的容器检测守卫），宿主路径为解析出的绝对路径 |
 
 `runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `katacontainer` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
+
+##### `sandbox { mount { overlay = true } }`（Issue #206）
+
+`mount` 块支持可选布尔属性 `overlay`（默认 `false`）。该能力仅用于 `runtime = "podman"`：Plan 期保留 `mounts[].overlay` 到 `.sofaplan`，执行期由 `nib/sandbox/runtime` 渲染为精确的 `-v <source>:<target>:O`（不会影响同一 sandbox 中普通挂载的 `:ro`/`:rw` 模式）；`sofa diverge` 导出 HCL 时原样保留 `overlay = true`。由于 Podman 只在 `-v` 冒号分隔语法中解析 `:O`，overlay 挂载的 `source` 与 `target` 均不得包含 `:`；不满足该约束时在 Plan/启动前显式报错，绝不会回退为 Podman 拒绝的 `--mount ...,O` 参数。普通只读挂载的 `--mount type=bind,...,readonly` 冒号路径兼容性保持不变。
+
+| 配置 | 结果 |
+| --- | --- |
+| `overlay = true`（省略 `read_only`） | 合法；`read_only` 有效值为 `false`，Podman 参数为 `-v <source>:<target>:O` |
+| `overlay = true` + `read_only = false` | 合法；同上 |
+| `overlay = true` + `read_only = true` | Plan 期拒绝：`sandbox mount "<target>" cannot combine overlay = true with read_only = true` |
+| `overlay = true` + `runtime != "podman"` | Plan 期拒绝：`sandbox mount "<target>": overlay = true is only supported with runtime = "podman"`（`host` 本就禁止任何 `mount` 块） |
+| `overlay = true` + `source` 或 `target` 含 `:` | Plan/启动前拒绝：`sandbox mount "<target>": overlay = true requires colon-free source and target paths because Podman renders overlay mounts as -v <source>:<target>:O` |
+| `overlay = false`（默认） | 保持既有契约：`read_only` 默认 `true`，且显式 `read_only = false` 仍被拒绝 |
+
+`overlay = true` 的挂载在容器停止后不会把写入回写宿主机源目录，适合 Go module cache、工具链等“容器内可写、宿主机只读共享”的缓存目录。普通只读挂载仍应使用 `read_only = true`。
 
 隔离内核 runtime（`katacontainer`）额外强制 `network = "bridge"`：主沙箱运行在独立内核（Kata L1 MicroVM）中，只有 `bridge` 才能承载 harness 插件所需的 `-p 127.0.0.1::19500` 回环端口转发，任何其它取值在 Plan 期报错：
 

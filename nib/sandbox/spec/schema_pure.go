@@ -74,6 +74,7 @@ type MountSpec struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	Overlay  bool `json:",omitempty"`
 }
 
 // ConstraintSpec is one hard scheduling predicate over a node or device attribute.
@@ -195,6 +196,13 @@ func (c SandboxConfig) Validate() error {
 			c.Runtime, "bridge", c.Network,
 		)
 	}
+	if err := c.validateMounts(); err != nil {
+		return err
+	}
+	return c.validateScheduling()
+}
+
+func (c SandboxConfig) validateMounts() error {
 	targets := map[string]struct{}{}
 	for _, mount := range c.Mounts {
 		if strings.TrimSpace(mount.Source) == "" {
@@ -215,11 +223,25 @@ func (c SandboxConfig) Validate() error {
 			return fmt.Errorf("sandbox mount target %q is duplicated", target)
 		}
 		targets[target] = struct{}{}
-		if !mount.ReadOnly {
+		if mount.Overlay {
+			if c.Runtime != PodmanRuntime {
+				return fmt.Errorf("sandbox mount %q: overlay = true is only supported with runtime = %q", target, PodmanRuntime)
+			}
+			if mount.ReadOnly {
+				return fmt.Errorf("sandbox mount %q cannot combine overlay = true with read_only = true", target)
+			}
+			if strings.Contains(mount.Source, ":") || strings.Contains(mount.Target, ":") || strings.Contains(target, ":") {
+				return fmt.Errorf(
+					"sandbox mount %q: overlay = true requires colon-free source and target paths because Podman renders overlay mounts as -v <source>:<target>:O",
+					target,
+				)
+			}
+		}
+		if !mount.ReadOnly && !mount.Overlay {
 			return fmt.Errorf("sandbox mount %q must set read_only = true", target)
 		}
 	}
-	return c.validateScheduling()
+	return nil
 }
 
 // isKnownSandboxRuntime reports whether runtimeName is part of the frozen runtime set. An unknown
