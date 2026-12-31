@@ -3,6 +3,9 @@ package run_test
 import (
 	"context"
 	"errors"
+	"log"
+	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -14,6 +17,173 @@ import (
 	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
 )
+
+// signalingDeleteAdapter closes started when deletion first reaches the Git adapter, so tests can
+// observe an in-flight detached cleanup without polling.
+type signalingDeleteAdapter struct {
+	*fakeGitAdapter
+	started chan struct{}
+	once    sync.Once
+}
+
+func newSignalingDeleteAdapter(base *fakeGitAdapter) *signalingDeleteAdapter {
+	return &signalingDeleteAdapter{fakeGitAdapter: base, started: make(chan struct{})}
+}
+
+func (a *signalingDeleteAdapter) DeleteRemoteBranch(
+	ctx context.Context, repoURL, remoteBranch string, auth git.AuthConfig,
+) error {
+	a.once.Do(func() { close(a.started) })
+	return a.fakeGitAdapter.DeleteRemoteBranch(ctx, repoURL, remoteBranch, auth)
+}
+
+// gatedFirstDeleteAdapter holds the first remote branch deletion until firstGate is closed, then
+// fails it, so the async delete retry reminder has a deterministic failed attempt to recover from.
+type gatedFirstDeleteAdapter struct {
+	*fakeGitAdapter
+	mu           sync.Mutex
+	calls        int
+	firstStarted chan struct{}
+	firstGate    chan struct{}
+}
+
+func newGatedFirstDeleteAdapter(base *fakeGitAdapter) *gatedFirstDeleteAdapter {
+	return &gatedFirstDeleteAdapter{
+		fakeGitAdapter: base,
+		firstStarted:   make(chan struct{}),
+		firstGate:      make(chan struct{}),
+	}
+}
+
+func (a *gatedFirstDeleteAdapter) DeleteRemoteBranch(
+	ctx context.Context, repoURL, remoteBranch string, auth git.AuthConfig,
+) error {
+	a.mu.Lock()
+	a.calls++
+	call := a.calls
+	a.mu.Unlock()
+	if call == 1 {
+		close(a.firstStarted)
+		select {
+		case <-a.firstGate:
+			return errors.New("first delete attempt failed")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return a.fakeGitAdapter.DeleteRemoteBranch(ctx, repoURL, remoteBranch, auth)
+}
+
+func (a *gatedFirstDeleteAdapter) attemptCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.calls
+}
+
+// deleteCleanupLogWatcher observes the detached cleanup's terminal slog record. launchDeleteCleanup
+// emits it only after finishDelete has returned and released deleteInFlight, making it a
+// deterministic rendezvous for launching the retry reminder.
+type deleteCleanupLogWatcher struct {
+	runID string
+	next  slog.Handler
+	done  chan struct{}
+}
+
+func (w *deleteCleanupLogWatcher) Enabled(ctx context.Context, level slog.Level) bool {
+	return w.next.Enabled(ctx, level)
+}
+
+func (w *deleteCleanupLogWatcher) Handle(ctx context.Context, rec slog.Record) error {
+	if rec.Message == "run: async delete incomplete" || rec.Message == "run: async delete failed" {
+		matched := false
+		rec.Attrs(func(attr slog.Attr) bool {
+			if attr.Key == "run_id" && attr.Value.String() == w.runID {
+				matched = true
+				return false
+			}
+			return true
+		})
+		if matched {
+			select {
+			case w.done <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return w.next.Handle(ctx, rec)
+}
+
+func (w *deleteCleanupLogWatcher) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &deleteCleanupLogWatcher{runID: w.runID, next: w.next.WithAttrs(attrs), done: w.done}
+}
+
+func (w *deleteCleanupLogWatcher) WithGroup(name string) slog.Handler {
+	return &deleteCleanupLogWatcher{runID: w.runID, next: w.next.WithGroup(name), done: w.done}
+}
+
+var deleteCleanupLogMu sync.Mutex
+
+// watchDeleteCleanupLog installs a forwarding slog handler that signals done once the detached
+// cleanup for runID reports its terminal result. The mutex keeps overlapping parallel tests from
+// stacking global handlers. The watcher writes to a direct TextHandler instead of wrapping the
+// previous default handler: the default slog handler writes through the standard log package, whose
+// writer is itself redirected back into slog by SetDefault, so forwarding to it would deadlock on
+// log's mutex as soon as another test logged concurrently.
+func watchDeleteCleanupLog(t *testing.T, runID string) <-chan struct{} {
+	t.Helper()
+	deleteCleanupLogMu.Lock()
+	prevLogger := slog.Default()
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	done := make(chan struct{}, 1)
+	slog.SetDefault(slog.New(&deleteCleanupLogWatcher{
+		runID: runID,
+		next:  slog.NewTextHandler(os.Stderr, nil),
+		done:  done,
+	}))
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		deleteCleanupLogMu.Unlock()
+	})
+	return done
+}
+
+// awaitStateReads installs a one-shot state-read hook, runs action, and waits until the manager has
+// served want reads. The detached delete cleanup reads state once when it observes the in-flight
+// fence, giving a deterministic rendezvous without polling.
+func awaitStateReads(t *testing.T, sm *memoryStateManager, want int, budget time.Duration, action func()) {
+	t.Helper()
+	seen := make(chan struct{}, 1)
+	reads := 0
+	sm.mu.Lock()
+	prev := sm.getHook
+	sm.getHook = func(stateName string, reply any) {
+		reads++
+		if reads == want {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+		}
+		if prev != nil {
+			prev(stateName, reply)
+		}
+	}
+	sm.mu.Unlock()
+	defer func() {
+		sm.mu.Lock()
+		sm.getHook = prev
+		sm.mu.Unlock()
+	}()
+	action()
+	select {
+	case <-seen:
+	case <-time.After(budget):
+		t.Fatalf("timed out waiting for %d state read(s)", want)
+	}
+}
 
 type blockingRetryDeleteAdapter struct {
 	*fakeGitAdapter
@@ -132,6 +302,8 @@ func TestRunActor_DeleteRunNoWaitReturnsDeletingThenCompletes(t *testing.T) {
 		registerDeletableBranch(t, h)
 		gate := make(chan struct{})
 		h.gitAdapter.setDeleteGate(gate)
+		adapter := newSignalingDeleteAdapter(h.gitAdapter)
+		h.rebindGitAdapter(t, adapter)
 
 		resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{NoWait: true})
 		require.NoError(t, err)
@@ -142,9 +314,11 @@ func TestRunActor_DeleteRunNoWaitReturnsDeletingThenCompletes(t *testing.T) {
 			"the async delete must arm the deterministic delete reminder")
 		assert.Contains(t, runProjectionStatuses(h), string(run.RunStatusDeleting))
 
-		awaitCondition(t, 10*time.Second, "the detached cleanup to reach the branch deletion", func() bool {
-			return h.gitAdapter.deleteAttemptCount() == 1
-		})
+		select {
+		case <-adapter.started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the detached cleanup never reached the branch deletion")
+		}
 		assert.Equal(t, run.RunStatusDeleting, runStatus(t, h),
 			"the run must stay DELETING while the detached cleanup is in flight")
 
@@ -195,31 +369,46 @@ func TestRunActor_DeleteReminderRetriesFailedCleanup(t *testing.T) {
 	runWithTimeout(t, 30*time.Second, func() {
 		h := startSingleWorkerRun(t, "run-delete-retry")
 		registerDeletableBranch(t, h)
-		gate := make(chan struct{})
-		h.gitAdapter.setDeleteGate(gate)
-		h.gitAdapter.setDeleteFailures(1)
+		adapter := newGatedFirstDeleteAdapter(h.gitAdapter)
+		h.rebindGitAdapter(t, adapter)
 
 		resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{NoWait: true})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, run.RunStatusDeleting, resp.Status)
-		awaitCondition(t, 10*time.Second, "the first cleanup attempt", func() bool {
-			return h.gitAdapter.deleteAttemptCount() == 1
-		})
-
-		// A reminder that fires while cleanup is still in flight must be a cheap no-op.
-		h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
-		close(gate)
-		awaitCondition(t, 10*time.Second, "the failed attempt to settle", func() bool {
-			return runStatus(t, h) == run.RunStatusDeleting
-		})
-
-		for i := 0; i < 200 && runStatus(t, h) != run.RunStatusDeleted; i++ {
-			h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
-			time.Sleep(5 * time.Millisecond)
+		select {
+		case <-adapter.firstStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the first cleanup attempt never started")
 		}
-		assert.Equal(t, run.RunStatusDeleted, runStatus(t, h),
-			"the delete reminder must retry cleanup until the run is DELETED")
+
+		// A reminder that fires while cleanup is still in flight must be a cheap no-op. ReminderCall
+		// reads state synchronously, then spawns a detached cleanup that reads it again when
+		// finishDelete observes the in-flight fence; waiting for both reads proves that detached
+		// attempt ran and returned without starting a second sweep.
+		awaitStateReads(t, h.runSM, 2, 5*time.Second, func() {
+			h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
+		})
+		assert.Equal(t, 1, adapter.attemptCount(), "the in-flight reminder must not start a second sweep")
+
+		cleanupSettled := watchDeleteCleanupLog(t, h.runID)
+		close(adapter.firstGate)
+		select {
+		case <-cleanupSettled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the failed cleanup attempt did not settle")
+		}
+		assert.Equal(t, run.RunStatusDeleting, runStatus(t, h),
+			"a failed cleanup must leave the run DELETING for the reminder retry")
+		assert.True(t, h.remSched.isRegistered(run.DefaultDeleteReminderName),
+			"a failed cleanup must keep the delete reminder armed")
+
+		h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
+		awaitRunStatus(t, h, run.RunStatusDeleted)
+		deleted := h.gitAdapter.deleted()
+		require.NotEmpty(t, deleted)
+		assert.Equal(t, 1+len(deleted), adapter.attemptCount(),
+			"the reminder must retry cleanup exactly once")
 		assert.False(t, h.remSched.isRegistered(run.DefaultDeleteReminderName))
 	})
 }
@@ -240,44 +429,34 @@ func TestRunActor_DeleteReminderDoesNotHoldActorTurnDuringRetry(t *testing.T) {
 		}
 		defer closeGate()
 
+		cleanupSettled := watchDeleteCleanupLog(t, h.runID)
 		resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{NoWait: true})
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, run.RunStatusDeleting, resp.Status)
-		awaitCondition(t, 10*time.Second, "the initial delete attempt to fail", func() bool {
-			select {
-			case <-adapter.firstDone:
-				return true
-			default:
-				return false
-			}
-		})
+		select {
+		case <-adapter.firstDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the initial delete attempt never ran")
+		}
+		select {
+		case <-cleanupSettled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the failed cleanup did not release its in-flight fence")
+		}
 
-		reminderDone := make(chan struct{})
-		go func() {
-			for {
-				h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
-				select {
-				case <-adapter.retryStarted:
-					close(reminderDone)
-					return
-				default:
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
-		}()
+		// With the in-flight fence released, one reminder launches the retry deterministically.
+		start := time.Now()
+		h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
+		assert.Less(t, time.Since(start), 200*time.Millisecond,
+			"the delete reminder must return without waiting for Git cleanup")
 		select {
 		case <-adapter.retryStarted:
 		case <-time.After(5 * time.Second):
 			t.Fatal("the delete reminder never launched a cleanup retry")
 		}
-		select {
-		case <-reminderDone:
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("the delete reminder blocked its actor turn while cleanup waited on Git")
-		}
 		assert.Equal(t, run.RunStatusDeleting, runStatus(t, h))
-		start := time.Now()
+		start = time.Now()
 		h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
 		assert.Less(t, time.Since(start), 200*time.Millisecond,
 			"a reminder firing while the retry is in flight must return immediately")

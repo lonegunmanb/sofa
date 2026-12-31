@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -2144,47 +2145,73 @@ func TestVersionedExecutorCanAdmitBoundedAndInvalidPinRollsBack(t *testing.T) {
 }
 
 func TestVersionedHostHelperSharesCacheFlightPerSource(t *testing.T) {
-	body := versionedFixtureBytes(t)
-	ref := versionedRef(t, "1.0.0", body)
-	started, finish := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(finish) })
-	defer unblock()
-	var startOnce sync.Once
-	var calls atomic.Int32
-	cache := versionedCache(t, func(ctx context.Context, p model.PluginRef, a model.PluginAsset) (io.ReadCloser, error) {
-		calls.Add(1)
-		startOnce.Do(func() { close(started) })
-		<-finish
-		return versionedBinaryFetcher(body)(ctx, p, a)
-	})
-	resolver := NewVersionedHostHelperResolver(VersionedHostHelperOptions{
-		Cache: cache, AllowedSources: map[string][]string{helperTestName: {ref.Source}},
-	})
-	task := executor.AssignedTask{TaskID: "shared-helper", Spec: model.TaskSpec{
-		HostHelperRefs: map[string]model.PluginRef{helperTestName: ref},
-	}}
-	type result struct {
-		reg HostHelperRegistration
-		ok  bool
-		err error
-	}
-	results := make(chan result, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			reg, ok, err := resolver.Resolve(context.Background(), task, helperTestName)
-			results <- result{reg, ok, err}
+	synctest.Test(t, func(t *testing.T) {
+		body := versionedFixtureBytes(t)
+		ref := versionedRef(t, "1.0.0", body)
+		started, finish := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(finish) })
+		var startOnce sync.Once
+		var calls atomic.Int32
+		cache := versionedCache(t, func(ctx context.Context, p model.PluginRef, a model.PluginAsset) (io.ReadCloser, error) {
+			calls.Add(1)
+			startOnce.Do(func() { close(started) })
+			<-finish
+			return versionedBinaryFetcher(body)(ctx, p, a)
+		})
+		resolver := NewVersionedHostHelperResolver(VersionedHostHelperOptions{
+			Cache: cache, AllowedSources: map[string][]string{helperTestName: {ref.Source}},
+		})
+		task := executor.AssignedTask{TaskID: "shared-helper", Spec: model.TaskSpec{
+			HostHelperRefs: map[string]model.PluginRef{helperTestName: ref},
+		}}
+		type result struct {
+			reg HostHelperRegistration
+			ok  bool
+			err error
+		}
+		results := make(chan result, 2)
+		start := make(chan struct{})
+		ready := make(chan struct{}, 2)
+		var wg sync.WaitGroup
+		defer func() {
+			unblock()
+			wg.Wait()
 		}()
-	}
-	awaitClosed(t, started, "shared helper fetch")
-	time.Sleep(50 * time.Millisecond)
-	unblock()
-	for i := 0; i < 2; i++ {
-		got := awaitVersioned(t, results, "shared helper resolve")
-		require.NoError(t, got.err)
-		require.True(t, got.ok)
-		require.NotEmpty(t, got.reg.ExternalBinary)
-	}
-	require.EqualValues(t, 1, calls.Load(), "concurrent cold helper resolves must share one download flight")
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ready <- struct{}{}
+				<-start
+				reg, ok, err := resolver.Resolve(context.Background(), task, helperTestName)
+				results <- result{reg, ok, err}
+			}()
+		}
+		<-ready
+		<-ready
+		close(start)
+
+		// synctest.Wait returns only when both goroutines are durably blocked:
+		// the shared resolver waits on the single in-flight download, and a
+		// regression that starts a second download would also be blocked here and
+		// caught immediately by the fetch count instead of a timing sleep.
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load(), "concurrent cold helper resolves must share one download flight")
+		select {
+		case <-started:
+		default:
+			t.Fatal("shared helper fetch was not entered")
+		}
+		unblock()
+		wg.Wait()
+		for i := 0; i < 2; i++ {
+			got := <-results
+			require.NoError(t, got.err)
+			require.True(t, got.ok)
+			require.NotEmpty(t, got.reg.ExternalBinary)
+		}
+		require.EqualValues(t, 1, calls.Load(), "concurrent cold helper resolves must share one download flight")
+	})
 }
 
 // --- QC round 2 regression tests ---

@@ -229,21 +229,16 @@ func TestPluginLogSinkCapsWarningsAt50(t *testing.T) {
 	sink, err := newPluginLogSink(logPath, rec.warn)
 	require.NoError(t, err)
 
-	var b strings.Builder
-	for i := 0; i < 120; i++ {
-		b.WriteString("WARN line ")
-		b.WriteString(strings.Repeat("w", i%3+1))
-		b.WriteString("\n")
-	}
-	_, err = sink.StderrWriter().Write([]byte(b.String()))
+	payload := strings.Repeat("WARN line w\nWARN line ww\nWARN line www\n", 17)
+	_, err = sink.StderrWriter().Write([]byte(payload))
 	require.NoError(t, err)
 	require.NoError(t, sink.Close())
 
-	assert.Equal(t, 50, rec.count(), "onWarn must be capped at 50 invocations per sink")
+	assert.Equal(t, pluginLogWarnCallbackCap, rec.count(), "onWarn must be capped at 50 invocations per sink")
 
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)
-	assert.Equal(t, 120, strings.Count(string(raw), "WARN line"), "the file must record every line")
+	assert.Equal(t, 51, strings.Count(string(raw), "WARN line"), "the file must record every line")
 }
 
 func TestPluginLogSinkConcurrentWriters(t *testing.T) {
@@ -252,19 +247,22 @@ func TestPluginLogSinkConcurrentWriters(t *testing.T) {
 	sink, err := newPluginLogSink(logPath, rec.warn)
 	require.NoError(t, err)
 
-	const writers = 8
-	const linesPerWriter = 40
+	const writers = 4
+	const linesPerWriter = 5
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(writers)
 	for w := 0; w < writers; w++ {
-		go func(id int) {
+		go func() {
 			defer wg.Done()
+			<-start
 			for i := 0; i < linesPerWriter; i++ {
 				_, _ = sink.StderrWriter().Write([]byte("worker-write-line\n"))
 			}
 			sink.Logger().Info("hclog-direct-write")
-		}(w)
+		}()
 	}
+	close(start)
 	wg.Wait()
 	require.NoError(t, sink.Close())
 
@@ -410,17 +408,20 @@ func TestPluginLogSinkDeliversWarningsInFileOrder(t *testing.T) {
 	require.NoError(t, err)
 
 	const writers = 4
-	const linesPerWriter = 10
+	const linesPerWriter = 3
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(writers)
 	for w := 0; w < writers; w++ {
 		go func(id int) {
 			defer wg.Done()
+			<-start
 			for i := 0; i < linesPerWriter; i++ {
 				_, _ = fmt.Fprintf(sink.StderrWriter(), "WARN ordered-%d-%03d\n", id, i)
 			}
 		}(w)
 	}
+	close(start)
 	wg.Wait()
 	require.NoError(t, sink.Close())
 

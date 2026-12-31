@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -252,9 +253,15 @@ func TestIssue167QC001_DaprGrantErrorWire(t *testing.T) {
 	t.Run("cumulative cap rejection surfaces as 400 across real Dapr transport", func(t *testing.T) {
 		runID := "run-167-cap"
 		h, runActor, _ := newIssue167QC001Fixture(t, runID, issue167RefreshPlan)
-		for i := 0; i < 32; i++ {
+		const grantBatches = 4
+		const grantsPerBatch = nibsession.MaxWritablePathGrants / grantBatches
+		for batch := 0; batch < grantBatches; batch++ {
+			paths := make([]string, grantsPerBatch)
+			for i := range paths {
+				paths[i] = fmt.Sprintf("gen%d/", batch*grantsPerBatch+i)
+			}
 			_, err := runActor.GrantNodeWritablePaths(t.Context(), &run.GrantNodeWritablePathsReq{
-				RunID: runID, NodeAddr: issue167RefreshNode, Paths: []string{fmt.Sprintf("gen%d/", i)},
+				RunID: runID, NodeAddr: issue167RefreshNode, Paths: paths,
 			})
 			require.NoError(t, err)
 		}

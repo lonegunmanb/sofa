@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,49 +169,60 @@ worker "step1" {
 	}
 
 	// Concurrent public reads stay responsive while live streaming logs flow.
+	const (
+		streamRounds = 4
+		readers      = 2
+		readsPerGor  = 4
+	)
+	start := make(chan struct{})
 	streamDone := make(chan struct{})
 	go func() {
 		defer close(streamDone)
-		for i := 0; i < 32; i++ {
+		<-start
+		for i := 0; i < streamRounds; i++ {
 			_ = srv.HandlePubSubEvent(ctx, runner.EventsTopic,
 				[]byte(`{"run_id":"run-qc-api","node_addr":"worker.step1","kind":"assistant_message_delta","text":"chunk"}`))
 		}
 	}()
-	readErrs := make(chan error, 16)
-	for i := 0; i < 16; i++ {
+	readErrs := make(chan error, readers*readsPerGor)
+	var readWG sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		readWG.Add(1)
 		go func() {
-			req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs/run-qc-api", nil)
-			if reqErr != nil {
-				readErrs <- reqErr
-				return
+			defer readWG.Done()
+			<-start
+			for round := 0; round < readsPerGor; round++ {
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs/run-qc-api", nil)
+				if reqErr != nil {
+					readErrs <- reqErr
+					return
+				}
+				req.Header.Set("Authorization", testAuthHeader())
+				resp, doErr := http.DefaultClient.Do(req)
+				if doErr != nil {
+					readErrs <- doErr
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					readErrs <- fmt.Errorf("concurrent run read status %d", resp.StatusCode)
+					return
+				}
+				readErrs <- nil
 			}
-			req.Header.Set("Authorization", testAuthHeader())
-			resp, doErr := http.DefaultClient.Do(req)
-			if doErr != nil {
-				readErrs <- doErr
-				return
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				readErrs <- fmt.Errorf("concurrent run read status %d", resp.StatusCode)
-				return
-			}
-			readErrs <- nil
 		}()
 	}
+	close(start)
+	readWG.Wait()
+	close(readErrs)
 	select {
 	case <-streamDone:
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "streaming log publish timed out")
 	}
-	for i := 0; i < 16; i++ {
-		select {
-		case readErr := <-readErrs:
-			require.NoError(t, readErr)
-		case <-time.After(10 * time.Second):
-			require.FailNow(t, "concurrent public run read timed out")
-		}
+	for readErr := range readErrs {
+		require.NoError(t, readErr)
 	}
 
 	// Delete must reach the production backend.

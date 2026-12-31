@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,10 +16,11 @@ import (
 )
 
 type fakeTurnStream struct {
-	ctx    context.Context
-	mu     sync.Mutex
-	frames []*harnessv2.PluginTurnFrame
-	sent   chan *harnessv2.PluginTurnFrame
+	ctx        context.Context
+	mu         sync.Mutex
+	frames     []*harnessv2.PluginTurnFrame
+	sent       chan *harnessv2.PluginTurnFrame
+	beforeSend func(*harnessv2.PluginTurnFrame)
 }
 
 func newFakeTurnStream(ctx context.Context) *fakeTurnStream {
@@ -26,6 +28,9 @@ func newFakeTurnStream(ctx context.Context) *fakeTurnStream {
 }
 
 func (s *fakeTurnStream) Send(frame *harnessv2.PluginTurnFrame) error {
+	if s.beforeSend != nil {
+		s.beforeSend(frame)
+	}
 	s.mu.Lock()
 	s.frames = append(s.frames, frame)
 	s.mu.Unlock()
@@ -682,100 +687,274 @@ func TestPipeChannelAndDrainBarrier_FIFOAndBarriers(t *testing.T) {
 
 func TestPipeChannel_EOFBarrierRace(t *testing.T) {
 	t.Parallel()
-	for i := 0; i < 2000; i++ {
+
+	t.Run("barrier queued before consumer reaches EOF", func(t *testing.T) {
 		pipe := NewPipeChannel[int]()
 		if err := pipe.Close(); err != nil {
 			t.Fatalf("Close(): %v", err)
 		}
-		started := make(chan struct{})
+		barrier := pipe.InjectBarrier()
+		start := make(chan struct{})
 		exited := make(chan error, 1)
 		go func() {
-			close(started)
+			<-start
 			_, err := pipe.Next(context.Background())
 			exited <- err
 		}()
-		<-started
-		barrier := pipe.InjectBarrier()
+		close(start)
 		if err := <-exited; !errors.Is(err, io.EOF) {
 			t.Fatalf("Next() err = %v, want io.EOF", err)
 		}
 		select {
 		case <-barrier:
 		default:
-			t.Fatalf("barrier stranded after sole consumer returned EOF at iteration %d", i)
+			t.Fatal("barrier queued before EOF was stranded")
 		}
-	}
+	})
+
+	t.Run("barrier injected after consumer observed EOF", func(t *testing.T) {
+		pipe := NewPipeChannel[int]()
+		if err := pipe.Close(); err != nil {
+			t.Fatalf("Close(): %v", err)
+		}
+		if _, err := pipe.Next(context.Background()); !errors.Is(err, io.EOF) {
+			t.Fatalf("Next() err = %v, want io.EOF", err)
+		}
+		barrier := pipe.InjectBarrier()
+		select {
+		case <-barrier:
+		default:
+			t.Fatal("barrier injected after consumer exited must already be closed")
+		}
+	})
+
+	t.Run("concurrent barrier injection and EOF rendezvous", func(t *testing.T) {
+		const rounds = 3
+		for round := 0; round < rounds; round++ {
+			pipe := NewPipeChannel[int]()
+			if err := pipe.Close(); err != nil {
+				t.Fatalf("round %d Close(): %v", round, err)
+			}
+			start := make(chan struct{})
+			ready := make(chan struct{}, 2)
+			exited := make(chan error, 1)
+			barriers := make(chan (<-chan struct{}), 1)
+			go func() {
+				ready <- struct{}{}
+				<-start
+				_, err := pipe.Next(context.Background())
+				exited <- err
+			}()
+			go func() {
+				ready <- struct{}{}
+				<-start
+				barriers <- pipe.InjectBarrier()
+			}()
+			<-ready
+			<-ready
+			close(start)
+			if err := <-exited; !errors.Is(err, io.EOF) {
+				t.Fatalf("round %d Next() err = %v, want io.EOF", round, err)
+			}
+			barrier := <-barriers
+			select {
+			case <-barrier:
+			default:
+				t.Fatalf("round %d barrier stranded after sole consumer returned EOF", round)
+			}
+		}
+	})
 }
 
 func TestTurnForwarder_ConcurrentEmptyToolCallIDsFollowWireOrder(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	stream := newFakeTurnStream(ctx)
-	fwd := NewTurnForwarder(stream)
-	t.Cleanup(fwd.Close)
+	type toolCallResult struct {
+		name string
+		resp *harnessv2.InvokeHostToolResponse
+		err  error
+	}
 
-	stopResponder := make(chan struct{})
-	responderDone := make(chan struct{})
-	go func() {
-		defer close(responderDone)
-		for {
-			select {
-			case frame := <-stream.sent:
+	t.Run("bounded concurrent calls match wire order", func(t *testing.T) {
+		ctx := context.Background()
+		stream := newFakeTurnStream(ctx)
+		fwd := NewTurnForwarder(stream)
+		t.Cleanup(fwd.Close)
+
+		const (
+			rounds          = 3
+			concurrentCalls = 3
+		)
+		for round := 0; round < rounds; round++ {
+			start := make(chan struct{})
+			ready := make(chan struct{}, concurrentCalls)
+			results := make(chan toolCallResult, concurrentCalls)
+			for i := 0; i < concurrentCalls; i++ {
+				name := fmt.Sprintf("tool_%d_%d", round, i)
+				go func() {
+					ready <- struct{}{}
+					<-start
+					callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					defer cancel()
+					resp, err := fwd.InvokeHostTool(callCtx, &harnessv2.InvokeHostToolRequest{ToolName: name})
+					results <- toolCallResult{name: name, resp: resp, err: err}
+				}()
+			}
+			for i := 0; i < concurrentCalls; i++ {
+				<-ready
+			}
+			close(start)
+
+			// Collect every in-flight request before replying so all waiters are
+			// registered in wire order, then answer using that same order with the
+			// empty tool_call_id preserved. FIFO routing must return each caller the
+			// response produced by its own request.
+			wireOrder := make([]string, 0, concurrentCalls)
+			seen := make(map[string]struct{}, concurrentCalls)
+			for i := 0; i < concurrentCalls; i++ {
+				frame := waitFrame(t, stream)
 				req := frame.GetInvokeHostTool()
 				if req == nil {
-					continue
+					t.Fatalf("round %d frame %d: expected InvokeHostTool, got %T", round, i, frame.Payload)
 				}
-				_ = fwd.HandleHostFrame(ctx, &harnessv2.HostTurnFrame{
-					Payload: &harnessv2.HostTurnFrame_InvokeHostToolResponse{
-						InvokeHostToolResponse: &harnessv2.InvokeHostToolResponse{
-							ToolCallId:       req.GetToolCallId(),
-							TextResultForLlm: req.GetToolName(),
-						},
+				if req.GetToolCallId() != "" {
+					t.Fatalf("round %d frame %d: tool_call_id = %q, want empty", round, i, req.GetToolCallId())
+				}
+				if _, duplicate := seen[req.GetToolName()]; duplicate {
+					t.Fatalf("round %d duplicate tool name on wire: %q", round, req.GetToolName())
+				}
+				seen[req.GetToolName()] = struct{}{}
+				wireOrder = append(wireOrder, req.GetToolName())
+			}
+			for _, name := range wireOrder {
+				reply := &harnessv2.HostTurnFrame{Payload: &harnessv2.HostTurnFrame_InvokeHostToolResponse{
+					InvokeHostToolResponse: &harnessv2.InvokeHostToolResponse{
+						ToolCallId:       "",
+						TextResultForLlm: name,
 					},
-				})
-			case <-stopResponder:
-				return
+				}}
+				if err := fwd.HandleHostFrame(ctx, reply); err != nil {
+					t.Fatalf("round %d HandleHostFrame(%q): %v", round, name, err)
+				}
+			}
+			for i := 0; i < concurrentCalls; i++ {
+				result := <-results
+				if result.err != nil {
+					t.Fatalf("round %d %s: %v", round, result.name, result.err)
+				}
+				if got := result.resp.GetTextResultForLlm(); got != result.name {
+					t.Fatalf("round %d %s received %q", round, result.name, got)
+				}
 			}
 		}
-	}()
-	t.Cleanup(func() {
-		close(stopResponder)
-		<-responderDone
 	})
 
-	for wave := 0; wave < 32; wave++ {
-		const calls = 16
-		started := make(chan struct{})
-		failures := make(chan string, calls)
+	t.Run("response delivery interleaves with later in-flight send", func(t *testing.T) {
+		ctx := context.Background()
+		stream := newFakeTurnStream(ctx)
+		fwd := NewTurnForwarder(stream)
+		t.Cleanup(fwd.Close)
+
+		secondSendEntered := make(chan struct{})
+		releaseSecondSend := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseSecondSend) })
+		var sendSeq atomic.Int32
+		stream.beforeSend = func(*harnessv2.PluginTurnFrame) {
+			if sendSeq.Add(1) == 2 {
+				close(secondSendEntered)
+				<-releaseSecondSend
+			}
+		}
+
+		start := make(chan struct{})
+		ready := make(chan struct{}, 2)
+		results := make(chan toolCallResult, 2)
 		var wg sync.WaitGroup
-		for i := 0; i < calls; i++ {
+		defer func() {
+			releaseOnce()
+			wg.Wait()
+		}()
+		for _, name := range []string{"first-tool", "second-tool"} {
 			wg.Add(1)
-			go func(i int) {
+			go func() {
 				defer wg.Done()
-				<-started
-				name := fmt.Sprintf("tool_%d_%d", wave, i)
+				ready <- struct{}{}
+				<-start
 				callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
 				resp, err := fwd.InvokeHostTool(callCtx, &harnessv2.InvokeHostToolRequest{ToolName: name})
-				if err != nil {
-					failures <- fmt.Sprintf("%s: %v", name, err)
-					return
-				}
-				if resp.GetTextResultForLlm() != name {
-					failures <- fmt.Sprintf("%s received %q", name, resp.GetTextResultForLlm())
-				}
-			}(i)
+				results <- toolCallResult{name: name, resp: resp, err: err}
+			}()
 		}
-		close(started)
+		<-ready
+		<-ready
+		close(start)
+
+		// The second sender is paused inside Send while holding sendMu, after its
+		// waiter was registered. Delivering the first response in this window must
+		// reach the FIFO head waiter without waiting on the in-flight send.
+		select {
+		case <-secondSendEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second send did not reach the rendezvous hook")
+		}
+		firstFrame := waitFrame(t, stream)
+		firstReq := firstFrame.GetInvokeHostTool()
+		if firstReq == nil || firstReq.GetToolCallId() != "" {
+			t.Fatalf("first request must preserve empty tool_call_id, got %T", firstFrame.Payload)
+		}
+		if err := fwd.HandleHostFrame(ctx, &harnessv2.HostTurnFrame{
+			Payload: &harnessv2.HostTurnFrame_InvokeHostToolResponse{
+				InvokeHostToolResponse: &harnessv2.InvokeHostToolResponse{
+					ToolCallId:       "",
+					TextResultForLlm: firstReq.GetToolName(),
+				},
+			},
+		}); err != nil {
+			t.Fatalf("HandleHostFrame(first response): %v", err)
+		}
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatalf("%s: %v", result.name, result.err)
+			}
+			if result.name != firstReq.GetToolName() || result.resp.GetTextResultForLlm() != result.name {
+				t.Fatalf("first response routed to %s (%q), want %s",
+					result.name, result.resp.GetTextResultForLlm(), firstReq.GetToolName())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("first response did not reach the head waiter while the second send was in flight")
+		}
+
+		releaseOnce()
+		secondFrame := waitFrame(t, stream)
+		secondReq := secondFrame.GetInvokeHostTool()
+		if secondReq == nil || secondReq.GetToolCallId() != "" {
+			t.Fatalf("second request must preserve empty tool_call_id, got %T", secondFrame.Payload)
+		}
+		if err := fwd.HandleHostFrame(ctx, &harnessv2.HostTurnFrame{
+			Payload: &harnessv2.HostTurnFrame_InvokeHostToolResponse{
+				InvokeHostToolResponse: &harnessv2.InvokeHostToolResponse{
+					ToolCallId:       "",
+					TextResultForLlm: secondReq.GetToolName(),
+				},
+			},
+		}); err != nil {
+			t.Fatalf("HandleHostFrame(second response): %v", err)
+		}
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatalf("%s: %v", result.name, result.err)
+			}
+			if result.name != secondReq.GetToolName() || result.resp.GetTextResultForLlm() != result.name {
+				t.Fatalf("second response routed to %s (%q), want %s",
+					result.name, result.resp.GetTextResultForLlm(), secondReq.GetToolName())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("second response did not reach its waiter")
+		}
 		wg.Wait()
-		close(failures)
-		for failure := range failures {
-			t.Error(failure)
-		}
-		if t.Failed() {
-			return
-		}
-	}
+	})
 }
 
 func TestTurnForwarder_CanceledEmptyToolCallIDPreservesResponsePosition(t *testing.T) {

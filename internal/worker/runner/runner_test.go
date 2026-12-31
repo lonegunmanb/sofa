@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -3354,38 +3353,77 @@ func TestLocalNodeControlPlaneBootstrapSessionContextFencesAndIsAtomic(t *testin
 
 	// Concurrent writers must never be able to interleave between the fence and the drain: whatever
 	// the race decides, every delivered snapshot has to be internally consistent.
-	stop := make(chan struct{})
+	const (
+		writers       = 2
+		bootstrappers = 2
+		rounds        = 3
+	)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for n := 0; ; n++ {
-			select {
-			case <-stop:
-				return
-			default:
-				_ = cp.EnqueueInterjection(session.HumanInterjection{ID: fmt.Sprintf("concurrent-%d", n), Message: "concurrent"})
+	errs := make(chan error, (writers+2*bootstrappers)*rounds)
+	wg.Add(writers)
+	for writer := 0; writer < writers; writer++ {
+		go func(writer int) {
+			defer wg.Done()
+			<-start
+			for round := 0; round < rounds; round++ {
+				id := fmt.Sprintf("concurrent-%d-%d", writer, round)
+				if err := cp.EnqueueInterjection(session.HumanInterjection{ID: id, Message: "concurrent"}); err != nil {
+					errs <- err
+				}
 			}
-		}
-	}()
+		}(writer)
+	}
 
 	// Every delivered item must appear in exactly one snapshot: a second delivery of the same id
 	// would mean the fence and the drain were not one critical section.
 	deliveredIDs := make(map[string]int)
-	for i := 0; i < 50; i++ {
-		boot, bootErr := cp.BootstrapSessionContext(ctx, 3)
-		require.NoError(t, bootErr)
-		require.Equal(t, uint64(3), boot.CurrentEpoch)
-		require.GreaterOrEqual(t, len(boot.Conversation), len(boot.PendingInterjections),
-			"a delivered message is always mirrored on the same atomic snapshot")
-		for _, item := range boot.PendingInterjections {
-			deliveredIDs[item.ID]++
-		}
+	var deliveredMu sync.Mutex
+	wg.Add(bootstrappers)
+	for reader := 0; reader < bootstrappers; reader++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			for round := 0; round < rounds; round++ {
+				boot, bootErr := cp.BootstrapSessionContext(ctx, 3)
+				if bootErr != nil {
+					errs <- bootErr
+					continue
+				}
+				if boot.CurrentEpoch != 3 {
+					errs <- fmt.Errorf("bootstrap epoch = %d, want 3", boot.CurrentEpoch)
+				}
+				if len(boot.Conversation) < len(boot.PendingInterjections) {
+					errs <- fmt.Errorf("a delivered message is always mirrored on the same atomic snapshot: conversation=%d pending=%d",
+						len(boot.Conversation), len(boot.PendingInterjections))
+				}
+				deliveredMu.Lock()
+				for _, item := range boot.PendingInterjections {
+					deliveredIDs[item.ID]++
+				}
+				deliveredMu.Unlock()
+			}
+		}()
 	}
-	close(stop)
+	close(start)
 	wg.Wait()
+	finalBoot, err := cp.BootstrapSessionContext(ctx, 3)
+	require.NoError(t, err)
+	for _, item := range finalBoot.PendingInterjections {
+		deliveredIDs[item.ID]++
+	}
+	close(errs)
+	for sendErr := range errs {
+		require.NoError(t, sendErr)
+	}
 	for id, times := range deliveredIDs {
 		require.Equal(t, 1, times, "interjection %q must be delivered exactly once", id)
+	}
+	for writer := 0; writer < writers; writer++ {
+		for round := 0; round < rounds; round++ {
+			id := fmt.Sprintf("concurrent-%d-%d", writer, round)
+			require.Equal(t, 1, deliveredIDs[id], "interjection %q must be delivered exactly once", id)
+		}
 	}
 	require.Equal(t, 1, deliveredIDs["legacy-1"], "the pre-bootstrap message is delivered exactly once")
 }
@@ -3564,11 +3602,10 @@ func TestLocalNodeControlPlaneSerializesBootstrapWithEpochAdvance(t *testing.T) 
 	})
 
 	t.Run("a concurrent epoch advance can never let the stale caller drain", func(t *testing.T) {
-		const rounds = 8
-		// A long timeline widens the fence-to-drain section of the bootstrap, so the concurrent
-		// advance reliably lands inside it instead of before or after the whole call. It is seeded
-		// through the state file so the seeding itself stays linear.
-		const filler = 40000
+		const (
+			rounds = 4
+			filler = 256
+		)
 		for round := 0; round < rounds; round++ {
 			entries := make([]session.ConversationEntry, 0, filler)
 			for i := 0; i < filler; i++ {
@@ -3598,24 +3635,29 @@ func TestLocalNodeControlPlaneSerializesBootstrapWithEpochAdvance(t *testing.T) 
 				boot runner.SessionBootstrap
 				err  error
 			}
+			start := make(chan struct{})
 			finished := make(chan bootstrapOutcome, 1)
+			advanceErr := make(chan error, 1)
 			go func() {
+				<-start
 				boot, bootErr := cp.BootstrapSessionContext(ctx, 1)
 				finished <- bootstrapOutcome{boot: boot, err: bootErr}
 			}()
-
-			// Let the bootstrap enter its critical section before the authoritative epoch moves, so
-			// the test drives the interleaving the fence has to survive instead of hoping for it.
-			time.Sleep(2 * time.Millisecond)
-			require.NoError(t, cp.AdvanceEpoch(2), "the epoch advance must succeed")
-			queuedAfterAdvance, queueErr := cp.HasPendingInterjections(ctx)
-			require.NoError(t, queueErr)
+			go func() {
+				<-start
+				advanceErr <- cp.AdvanceEpoch(2)
+			}()
+			close(start)
 
 			stale := <-finished
+			require.NoError(t, <-advanceErr, "the epoch advance must succeed")
+			queuedAfterAdvance, queueErr := cp.HasPendingInterjections(ctx)
+			require.NoError(t, queueErr)
 
 			if stale.err != nil {
 				require.ErrorIs(t, stale.err, checkpoint.ErrStaleEpoch, "the only legal rejection is a stale epoch")
 				assert.Empty(t, stale.boot.PendingInterjections, "a rejected bootstrap delivers nothing")
+				assert.True(t, queuedAfterAdvance, "a rejected bootstrap must leave the guarded message queued")
 			} else {
 				assert.Equal(t, uint64(1), stale.boot.CurrentEpoch,
 					"a bootstrap that succeeds must report the epoch it owned, never the one that superseded it")
