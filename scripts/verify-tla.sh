@@ -22,7 +22,7 @@
 #      so a MergeActor change also re-verifies the cluster it participates in,
 #      then runs the //go:build formal negative controls against the real
 #      tlc2.TLC;
-#   3. always checks the hand-written WorkerRunner and RunPendingGitOp models,
+#   3. always checks the hand-written WorkerRunner, RunPendingGitOp, and MergeRework models,
 #      including witnesses and negative controls. These models are outside
 #      the generated proof lock.
 #
@@ -145,8 +145,8 @@ else
 fi
 
 # The hand-written models have no generated lock entry, so they run on every gate.
-echo "Running the standalone WorkerRunner and RunPendingGitOp TLC checks"
-standalone_tests='^TestFormal_(Issue197WorkerRunner|Issue198RunPendingGitOp)'
+echo "Running the standalone WorkerRunner, RunPendingGitOp, and MergeRework TLC checks"
+standalone_tests='^TestFormal_(Issue197WorkerRunner|Issue198RunPendingGitOp|Issue203MergeRework)'
 go test -tags formal -parallel 2 ./verification/tla/... -run "${standalone_tests}" -count=1 -v -timeout 180m
 
 echo "Running the formal TLC test suite"

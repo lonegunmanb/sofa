@@ -9,7 +9,7 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
-func TestLookupMergeMaxReworksBackwardCompatibilityAndResolvedCount(t *testing.T) {
+func TestLookupMergeMaxReworksBackwardCompatibilityAndDefault(t *testing.T) {
 	workerSource := func(name string) cty.Value {
 		return cty.ObjectVal(map[string]cty.Value{
 			"address":     cty.StringVal("worker." + name),
@@ -34,21 +34,21 @@ func TestLookupMergeMaxReworksBackwardCompatibilityAndResolvedCount(t *testing.T
 	archived := buildPlan(cty.ObjectVal(map[string]cty.Value{
 		"sources": threeSources,
 	}))
-	assert.Equal(t, 3, lookupMergeMaxReworks(archived, "merge.integrate"), "archived plan omitting max_reworks derives planned branch count")
+	assert.Equal(t, 3, lookupMergeMaxReworks(archived, "merge.integrate"), "archived plan without a limit uses the finite default")
 
 	noCount := buildPlan(cty.EmptyObjectVal)
-	assert.Equal(t, 2, lookupMergeMaxReworks(noCount, "merge.integrate"), "fallback is 2 when no branch count is available")
+	assert.Equal(t, 3, lookupMergeMaxReworks(noCount, "merge.integrate"))
 
 	omittedDynamic := buildPlan(cty.ObjectVal(map[string]cty.Value{
 		"sources":         cty.UnknownVal(cty.DynamicPseudoType),
 		"max_reworks":     cty.NumberIntVal(2),
 		"max_reworks_set": cty.BoolVal(false),
 	}))
-	assert.Equal(t, 2, lookupMergeMaxReworks(omittedDynamic, "merge.integrate"))
+	assert.Equal(t, 3, lookupMergeMaxReworks(omittedDynamic, "merge.integrate"))
 	rec := &nodeStateRecord{SourcesKnown: true, ExpectedSources: []string{"a", "b", "c", "d"}}
-	assert.Equal(t, 4, effectiveMergeMaxReworks(omittedDynamic, "merge.integrate", rec), "resolved branch count wins over fallback for omitted max_reworks")
+	assert.Equal(t, 3, effectiveMergeMaxReworks(omittedDynamic, "merge.integrate", rec), "resolved branch count cannot change the default")
 	stale := &nodeStateRecord{SourcesKnown: true, ExpectedSources: []string{"a", "b", "c", "d"}, MergeMaxReworksSet: true, MergeMaxReworks: 2}
-	assert.Equal(t, 4, effectiveMergeMaxReworks(omittedDynamic, "merge.integrate", stale), "resolved branch count wins over stale omitted default")
+	assert.Equal(t, 3, effectiveMergeMaxReworks(omittedDynamic, "merge.integrate", stale), "an older persisted default is superseded")
 
 	for _, explicit := range []int{0, 1} {
 		p := buildPlan(cty.ObjectVal(map[string]cty.Value{
@@ -75,7 +75,7 @@ func TestLookupMergeMaxReworksBackwardCompatibilityAndResolvedCount(t *testing.T
 		"max_reworks":     cty.NumberIntVal(3),
 		"max_reworks_set": cty.BoolVal(false),
 	}))
-	assert.Equal(t, 3, effectiveMergeMaxReworks(streamingPlan, "merge.integrate", streaming), "known planned cardinality must win during streaming even with stale fallback state")
+	assert.Equal(t, 3, effectiveMergeMaxReworks(streamingPlan, "merge.integrate", streaming), "streaming uses the finite default even with stale fallback state")
 }
 
 func TestMaterializeMergeConfigOmittedOverrideClearsExplicitLimitWhileStreaming(t *testing.T) {
@@ -94,7 +94,7 @@ func TestMaterializeMergeConfigOmittedOverrideClearsExplicitLimitWhileStreaming(
 		BranchCountKnown: true,
 	}
 	got := materializeMergeConfig(base, override)
-	assert.Equal(t, 3, got.MaxReworks, "null/omitted override must replace the old explicit limit with the known branch-count default")
+	assert.Equal(t, 3, got.MaxReworks, "null/omitted override must replace the old explicit limit with the finite default")
 	assert.False(t, got.MaxReworksSet, "null/omitted override must clear the explicit marker even while sources are unpublished")
 
 	explicitOverride := MergePolicy{
@@ -110,6 +110,6 @@ func TestMaterializeMergeConfigOmittedOverrideClearsExplicitLimitWhileStreaming(
 		MergePolicy{Name: "integrate", MaxReworks: 0, MaxReworksSet: true},
 		MergePolicy{Name: "integrate", MaxReworks: 2},
 	)
-	assert.Equal(t, 2, unknownCardinality.MaxReworks, "fallback 2 only when cardinality is genuinely unavailable")
+	assert.Equal(t, 3, unknownCardinality.MaxReworks, "unknown cardinality must not change the default")
 	assert.False(t, unknownCardinality.MaxReworksSet)
 }
