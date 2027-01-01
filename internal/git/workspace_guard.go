@@ -146,6 +146,7 @@ type WorkspaceLimiter interface {
 }
 
 var _ WorkspaceLimiter = (*CLIAdapter)(nil)
+var _ EphemeralWorkspaceLimiter = (*CLIAdapter)(nil)
 
 // ValidateWorkspaceLimits implements WorkspaceLimiter.
 //
@@ -154,6 +155,20 @@ var _ WorkspaceLimiter = (*CLIAdapter)(nil)
 // symlink to /dev/zero must not report an infinite size), and directories are ignored because
 // porcelain status reports files only.
 func (a *CLIAdapter) ValidateWorkspaceLimits(ctx context.Context, workspaceDir string) error {
+	return a.validateWorkspaceLimits(ctx, workspaceDir, nil)
+}
+
+// ValidateWorkspaceLimitsExcluding implements EphemeralWorkspaceLimiter. Unsafe ephemeral globs
+// fail closed rather than silently widening the pre-stage limits.
+func (a *CLIAdapter) ValidateWorkspaceLimitsExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) error {
+	safeGlobs, err := validateSafeEphemeralGlobs(ephemeralGlobs)
+	if err != nil {
+		return err
+	}
+	return a.validateWorkspaceLimits(ctx, workspaceDir, safeGlobs)
+}
+
+func (a *CLIAdapter) validateWorkspaceLimits(ctx context.Context, workspaceDir string, ephemeralGlobs []string) error {
 	if strings.TrimSpace(workspaceDir) == "" {
 		return errors.New("workspace directory is required")
 	}
@@ -166,6 +181,7 @@ func (a *CLIAdapter) ValidateWorkspaceLimits(ctx context.Context, workspaceDir s
 		// caller's own git operation surfaces the real error with better context.
 		return nil //nolint:nilerr // best-effort guard: the caller's git operation reports the real error
 	}
+	changed = filterChangedPathsExcludingEphemeral(changed, ephemeralGlobs)
 
 	// The untracked/modified set is filtered to the paths a checkpoint would actually stage: the
 	// `.sofa` host bookkeeping root is excluded on the host and `.git` never appears in status.

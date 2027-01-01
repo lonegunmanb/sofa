@@ -73,7 +73,9 @@ type Config struct {
 	SystemPrompt    cty.Value
 	Prompt          cty.Value
 	WritablePaths   []string
-	// EphemeralWritablePaths is a test-first Issue #204 schema stub; runtime wiring is pending.
+	// EphemeralWritablePaths are workspace-relative write grants for attempt-local artifacts
+	// that are writable at runtime but excluded from persistent Git staging, unauthorized
+	// path checks, and require_clean_worktree snapshots.
 	EphemeralWritablePaths []string
 	Tolerations            []string
 	ContextWindow          int64
@@ -168,6 +170,7 @@ var (
 		"system_prompt":               {},
 		"prompt":                      {},
 		"writable_paths":              {},
+		"ephemeral_writable_paths":    {},
 		"tolerations":                 {},
 		"context_window":              {},
 		"auto_compact_token_limit":    {},
@@ -1113,6 +1116,14 @@ func (w *WorkerBlock) decodeCoreExecution(block *golden.HclBlock, ctx *hcl.EvalC
 	}
 	for _, candidate := range w.planned.WritablePaths {
 		if err := validateWorkspaceRelativePath(candidate, "writable_paths entry", true); err != nil {
+			return err
+		}
+	}
+	if w.planned.EphemeralWritablePaths, err = optionalKnownStringList(block, ctx, "ephemeral_writable_paths", scope, true); err != nil {
+		return err
+	}
+	for _, candidate := range w.planned.EphemeralWritablePaths {
+		if err := ValidateEphemeralWritablePath(candidate, "ephemeral_writable_paths entry"); err != nil {
 			return err
 		}
 	}

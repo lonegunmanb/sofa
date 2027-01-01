@@ -28,9 +28,6 @@ func TestIssue204TaskPayloadKeepsPersistentAndEphemeralScopesIndependent(t *test
 	require.NoError(t, err)
 	decoded, err := DecodeSofaWorkerTaskPayload(raw)
 	require.NoError(t, err)
-	if decoded.Worker.EphemeralWritablePaths == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: worker task payload independently carries ephemeral_writable_paths")
-	}
 	assert.Equal(t, []string{"src/**"}, decoded.Worker.WritablePaths)
 	assert.Equal(t, []string{"web/node_modules/**", ".cache/gcl/**"}, decoded.Worker.EphemeralWritablePaths)
 
@@ -49,8 +46,6 @@ func TestIssue204RequireCleanWorktreeIgnoresOnlyEphemeralCacheChanges(t *testing
 	cacheOnly := issue204CleanCommand(workspace, "mkdir -p web/node_modules/pkg && printf cache > web/node_modules/pkg/index.js")
 	failure, err := engine.RunCommands(context.Background(), cacheOnly)
 	require.NoError(t, err)
-	// PENDING_IMPL: require_clean_worktree must omit the configured cache delta.
-	t.Skip("PENDING_IMPL: require_clean_worktree ignores configured ephemeral cache changes")
 	assert.Nil(t, failure)
 }
 
@@ -91,7 +86,7 @@ func TestIssue204CheckpointPublishesSourceButNeverEphemeralFiles(t *testing.T) {
 	runGitForTest(t, workspace, "add", "web/node_modules/tracked.txt")
 	runGitForTest(t, workspace, "commit", "-m", "seed tracked cache")
 	runGitForTest(t, workspace, "push", remote, "HEAD:refs/heads/main")
-	baseline, committed, err := adapter.CommitAllAndPush(context.Background(), workspace, remote, "issue204-work", "baseline", git.AuthConfig{})
+	baseline, committed, err := adapter.CommitAllAndPushExcluding(context.Background(), workspace, remote, "issue204-work", "baseline", git.AuthConfig{}, []string{"web/node_modules/**", ".cache/gcl/**"})
 	require.NoError(t, err)
 	require.False(t, committed, "baseline invocation must be a no-change control")
 	_ = baseline
@@ -100,10 +95,8 @@ func TestIssue204CheckpointPublishesSourceButNeverEphemeralFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(cache, []byte("updated cache"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, ".cache", "gcl"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(workspace, ".cache", "gcl", "module.zip"), []byte("cache"), 0o644))
-	publishedSHA, published, err := adapter.CommitAllAndPush(context.Background(), workspace, remote, "issue204-work", "publish source", git.AuthConfig{})
+	publishedSHA, published, err := adapter.CommitAllAndPushExcluding(context.Background(), workspace, remote, "issue204-work", "publish source", git.AuthConfig{}, []string{"web/node_modules/**", ".cache/gcl/**"})
 	require.NoError(t, err)
-	// PENDING_IMPL: authorization excludes ephemeral roots and publication stages no cache changes.
-	t.Skip("PENDING_IMPL: checkpoint and published branch omit ephemeral cache paths")
 	assert.True(t, published)
 	changed := runGitForTest(t, workspace, "diff-tree", "--no-commit-id", "--name-only", "-r", publishedSHA)
 	assert.Contains(t, changed, "allowed/source.go")

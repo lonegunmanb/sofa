@@ -1,6 +1,7 @@
 package git
 
 import (
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -30,10 +31,32 @@ func FindUnauthorizedPaths(changed []ChangedPath, writableGlobs []string) []stri
 // unauthorized, even when it matches writableGlobs such as "**". A trailing "/" on a forbidden
 // prefix is ignored, so ".sofa/" and ".sofa" are equivalent.
 func FindUnauthorizedPathsWithForbidden(changed []ChangedPath, writableGlobs, forbiddenPrefixes []string) []string {
+	return findUnauthorizedPaths(changed, writableGlobs, forbiddenPrefixes, nil)
+}
+
+// FindUnauthorizedPathsWithForbiddenAndEphemeral is FindUnauthorizedPathsWithForbidden with a
+// separate ephemeral_writable_paths exclusion list. Ephemeral paths are writable during an attempt
+// but are never treated as part of the persistent workspace: they are excluded from authorization
+// and staging before persistent writable_paths matching. An ephemeral glob containing traversal or
+// an absolute path is ignored (fail closed) rather than exempting arbitrary changes.
+func FindUnauthorizedPathsWithForbiddenAndEphemeral(
+	changed []ChangedPath,
+	writableGlobs, forbiddenPrefixes, ephemeralGlobs []string,
+) []string {
+	return findUnauthorizedPaths(changed, writableGlobs, forbiddenPrefixes, ephemeralGlobs)
+}
+
+func findUnauthorizedPaths(changed []ChangedPath, writableGlobs, forbiddenPrefixes, ephemeralGlobs []string) []string {
 	if len(changed) == 0 {
 		return nil
 	}
-	if writableGlobs == nil && len(forbiddenPrefixes) == 0 {
+	safeEphemeral := make([]string, 0, len(ephemeralGlobs))
+	for _, glob := range ephemeralGlobs {
+		if ephemeralGlobIsSafe(glob) {
+			safeEphemeral = append(safeEphemeral, glob)
+		}
+	}
+	if writableGlobs == nil && len(forbiddenPrefixes) == 0 && len(safeEphemeral) == 0 {
 		return nil
 	}
 
@@ -55,6 +78,9 @@ func FindUnauthorizedPathsWithForbidden(changed []ChangedPath, writableGlobs, fo
 		first, _, _ := strings.Cut(p, "/")
 		if _, denied := forbidden[first]; denied {
 			unauthorized[p] = struct{}{}
+			return
+		}
+		if len(safeEphemeral) > 0 && !pathTouchesReservedControlDir(p) && matchesAnyGlob(p, safeEphemeral) {
 			return
 		}
 		if writableGlobs == nil {
@@ -81,6 +107,83 @@ func FindUnauthorizedPathsWithForbidden(changed []ChangedPath, writableGlobs, fo
 	}
 	sort.Strings(out)
 	return out
+}
+
+func ephemeralGlobIsSafe(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return false
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(normalized, "/") || (len(normalized) >= 2 && normalized[1] == ':') {
+		return false
+	}
+	for _, r := range normalized {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(normalized, "/") {
+		if segment == ".." {
+			return false
+		}
+	}
+	cleaned := path.Clean(normalized)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return false
+	}
+	for _, segment := range strings.Split(cleaned, "/") {
+		if isReservedControlDirSegment(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSafeEphemeralGlobs(globs []string) ([]string, error) {
+	safe := make([]string, 0, len(globs))
+	for index, raw := range globs {
+		if !ephemeralGlobIsSafe(raw) {
+			return nil, fmt.Errorf("ephemeral_writable_paths[%d] %q is unsafe for Git exclusion", index, raw)
+		}
+		safe = append(safe, raw)
+	}
+	return safe, nil
+}
+
+func filterChangedPathsExcludingEphemeral(changed []ChangedPath, safeGlobs []string) []ChangedPath {
+	if len(changed) == 0 || len(safeGlobs) == 0 {
+		return changed
+	}
+	out := make([]ChangedPath, 0, len(changed))
+	for _, entry := range changed {
+		keepNew := entry.Path != "" && !matchesAnyGlob(cleanRelPOSIXPath(entry.Path), safeGlobs)
+		keepOld := entry.OldPath != "" && !matchesAnyGlob(cleanRelPOSIXPath(entry.OldPath), safeGlobs)
+		switch {
+		case keepNew:
+			out = append(out, entry)
+		case keepOld:
+			out = append(out, ChangedPath{Path: entry.OldPath})
+		}
+	}
+	return out
+}
+
+func pathTouchesReservedControlDir(relPath string) bool {
+	cleaned := cleanRelPOSIXPath(relPath)
+	if cleaned == "" {
+		return false
+	}
+	for _, segment := range strings.Split(cleaned, "/") {
+		if isReservedControlDirSegment(segment) {
+			return true
+		}
+	}
+	return false
+}
+
+func isReservedControlDirSegment(segment string) bool {
+	return strings.EqualFold(segment, ".git") || strings.EqualFold(segment, ".sofa") || strings.EqualFold(segment, ".nib")
 }
 
 func cleanRelPOSIXPath(p string) string {
@@ -157,8 +260,8 @@ func MatchGlob(pattern, relPath string) bool {
 	return dp[0][0]
 }
 
-// FindUnauthorizedPathsWithEphemeral is a test-first Issue #204 seam. The implementation worker
-// will apply the ephemeral exclusion before authorization and staging.
+// FindUnauthorizedPathsWithEphemeral returns changed paths outside writableGlobs after excluding
+// changes matched by the independent ephemeral_writable_paths allowlist.
 func FindUnauthorizedPathsWithEphemeral(changed []ChangedPath, writableGlobs, ephemeralGlobs []string) []string {
-	return FindUnauthorizedPaths(changed, writableGlobs)
+	return FindUnauthorizedPathsWithForbiddenAndEphemeral(changed, writableGlobs, nil, ephemeralGlobs)
 }

@@ -158,6 +158,9 @@ type DualRootMountBudgetOptions struct {
 	DistinctHarnesses   int
 	HasContainerNesting bool
 	HasLLMProxy         bool
+	// ContainerRoot optionally supplies the in-container control root whose basename is reserved
+	// from ephemeral_writable_paths. Empty selects the neutral nib default.
+	ContainerRoot string
 	// WorkspaceRoot optionally supplies the resolved host workspace root. When empty, the
 	// default layout models <execRoot>/workspace using hostPathBytes + len("/workspace").
 	WorkspaceRoot string
@@ -177,6 +180,12 @@ type DualRootMountBudgetOptions struct {
 // <execRoot>/workspace (120 bytes), so each workspace mount adds 10 bytes to those figures. The
 // legacy NerdctlMountBudgetForDriver intentionally keeps its historical workspace accounting.
 func DualRootNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) MountBudget {
+	return DualRootNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, nil, hostPathBytes, opts)
+}
+
+// DualRootNerdctlMountBudgetForDriverWithEphemeral is
+// DualRootNerdctlMountBudgetForDriver with an independent ephemeral_writable_paths mount set.
+func DualRootNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths, ephemeralPaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) MountBudget {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return MountBudget{}
 	}
@@ -195,7 +204,9 @@ func DualRootNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMoun
 	if opts.HasLLMProxy {
 		points = append(points, bindMountPoint(dualRootLLMProxySource(opts), "/.nib/llm-proxy.sock", true))
 	}
-	for _, mount := range workspaceBudgetMountsAt(dualRootWorkspaceRoot(root, opts), writablePaths) {
+	for _, mount := range workspaceBudgetMountsAtWithEphemeralControlDirs(
+		dualRootWorkspaceRoot(root, opts), writablePaths, ephemeralPaths, ephemeralControlDirNames(opts.ContainerRoot),
+	) {
 		points = append(points, mountBudgetPoint(mount))
 	}
 	return renderedMountPointBudget(points)
@@ -226,10 +237,16 @@ func resolvedBudgetPath(raw string) string {
 // ValidateDualRootNerdctlMountBudgetForDriver fails when the dual-root node container layout
 // would exceed containerd's per-label limit on a nerdctl-backed runtime.
 func ValidateDualRootNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) error {
+	return ValidateDualRootNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, nil, hostPathBytes, opts)
+}
+
+// ValidateDualRootNerdctlMountBudgetForDriverWithEphemeral validates the dual-root mount budget
+// including ephemeral_writable_paths mounts.
+func ValidateDualRootNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths, ephemeralPaths []string, hostPathBytes int, opts DualRootMountBudgetOptions) error {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return nil
 	}
-	budget := DualRootNerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes, opts)
+	budget := DualRootNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, ephemeralPaths, hostPathBytes, opts)
 	if !budget.Exceeded() {
 		return nil
 	}
@@ -316,6 +333,12 @@ func NerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writableP
 // NerdctlMountBudgetForDriver is the driver-aware variant used by the planner, where an isolated
 // kernel sandbox driven through the docker CLI has no nerdctl/mounts label at all.
 func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts NodeContainerMountOptions) MountBudget {
+	return NerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, nil, hostPathBytes, opts)
+}
+
+// NerdctlMountBudgetForDriverWithEphemeral is NerdctlMountBudgetForDriver with an independent
+// ephemeral_writable_paths mount set.
+func NerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths, ephemeralPaths []string, hostPathBytes int, opts NodeContainerMountOptions) MountBudget {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return MountBudget{}
 	}
@@ -358,7 +381,9 @@ func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []Mou
 			sandboxMount.ReadOnly,
 		))
 	}
-	for _, mount := range workspaceBudgetMounts(root, writablePaths) {
+	for _, mount := range workspaceBudgetMountsAtWithEphemeralControlDirs(
+		root, writablePaths, ephemeralPaths, ephemeralControlDirNames(opts.RoleMountRoot),
+	) {
 		points = append(points, mountBudgetPoint(mount))
 	}
 	return renderedMountPointBudget(points)
@@ -481,10 +506,16 @@ func ValidateNerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, w
 // effective nerdctl CLI (the isolated-kernel default, or an explicit driver = "nerdctl") stores
 // mounts in the nerdctl/mounts label.
 func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int, opts NodeContainerMountOptions) error {
+	return ValidateNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, nil, hostPathBytes, opts)
+}
+
+// ValidateNerdctlMountBudgetForDriverWithEphemeral validates the nerdctl mount budget including
+// ephemeral_writable_paths mounts.
+func ValidateNerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths, ephemeralPaths []string, hostPathBytes int, opts NodeContainerMountOptions) error {
 	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return nil
 	}
-	budget := NerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes, opts)
+	budget := NerdctlMountBudgetForDriverWithEphemeral(runtimeName, driver, sandboxMounts, writablePaths, ephemeralPaths, hostPathBytes, opts)
 	if !budget.Exceeded() {
 		return nil
 	}
@@ -665,34 +696,152 @@ func workspaceBudgetMounts(root string, writablePaths []string) []mountBudgetMou
 // read-only, and non-empty lists mount /workspace read-only plus one rw submount per distinct
 // top-level directory. A root-level wildcard falls back to the full writable workspace.
 func workspaceBudgetMountsAt(workspaceRoot string, writablePaths []string) []mountBudgetMount {
+	return workspaceBudgetMountsAtWithEphemeral(workspaceRoot, writablePaths, nil)
+}
+
+// workspaceBudgetMountsAtWithEphemeral mirrors ComputeWorkspaceMountsWithEphemeral for budget
+// accounting: ephemeral globs narrow to their deepest literal directory and deduplicate by target.
+func workspaceBudgetMountsAtWithEphemeral(workspaceRoot string, writablePaths, ephemeralPaths []string) []mountBudgetMount {
+	return workspaceBudgetMountsAtWithEphemeralControlDirs(
+		workspaceRoot, writablePaths, ephemeralPaths, ephemeralControlDirNames(""),
+	)
+}
+
+func workspaceBudgetMountsAtWithEphemeralControlDirs(workspaceRoot string, writablePaths, ephemeralPaths, controlDirs []string) []mountBudgetMount {
 	workspace := mountBudgetMount{source: workspaceRoot, target: defaultContainerWorkspaceTarget}
 	git := mountBudgetMount{source: path.Join(workspaceRoot, ".git"), target: defaultContainerWorkspaceTarget + "/.git", readOnly: true}
 	if writablePaths == nil {
 		return []mountBudgetMount{workspace, git}
 	}
+	fullWorkspace := []mountBudgetMount{workspace, git}
 	if len(writablePaths) == 0 {
+		ephemeralMounts, fallback := ephemeralBudgetSubMounts(workspaceRoot, ephemeralPaths, controlDirs)
+		if fallback {
+			return fullWorkspace
+		}
 		workspace.readOnly = true
-		return []mountBudgetMount{workspace}
+		mounts := make([]mountBudgetMount, 0, 2+len(ephemeralMounts))
+		mounts = append(mounts, workspace)
+		mounts = append(mounts, ephemeralMounts...)
+		return mounts
 	}
 
-	seen := make(map[string]struct{}, len(writablePaths))
-	subMounts := make([]mountBudgetMount, 0, len(writablePaths))
+	seen := make(map[string]struct{}, len(writablePaths)+len(ephemeralPaths))
+	subMounts := make([]mountBudgetMount, 0, len(writablePaths)+len(ephemeralPaths))
 	for _, raw := range writablePaths {
 		first := writableTopLevel(raw)
 		if first == "." || hasGlobMeta(first) {
-			return []mountBudgetMount{workspace, git}
+			return fullWorkspace
 		}
-		if _, duplicate := seen[first]; duplicate {
+		target := defaultContainerWorkspaceTarget + "/" + first
+		if _, duplicate := seen[target]; duplicate {
 			continue
 		}
-		seen[first] = struct{}{}
+		seen[target] = struct{}{}
 		subMounts = append(subMounts, mountBudgetMount{
 			source: path.Join(workspaceRoot, first),
-			target: defaultContainerWorkspaceTarget + "/" + first,
+			target: target,
 		})
+	}
+	ephemeralMounts, fallback := ephemeralBudgetSubMounts(workspaceRoot, ephemeralPaths, controlDirs)
+	if fallback {
+		return fullWorkspace
+	}
+	for _, mount := range ephemeralMounts {
+		if _, duplicate := seen[mount.target]; duplicate {
+			continue
+		}
+		seen[mount.target] = struct{}{}
+		subMounts = append(subMounts, mount)
 	}
 	workspace.readOnly = true
 	return append(append([]mountBudgetMount{workspace}, subMounts...), git)
+}
+
+func ephemeralBudgetSubMounts(workspaceRoot string, ephemeralPaths, controlDirs []string) ([]mountBudgetMount, bool) {
+	if len(ephemeralPaths) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(ephemeralPaths))
+	mounts := make([]mountBudgetMount, 0, len(ephemeralPaths))
+	for _, raw := range ephemeralPaths {
+		literal, fallback := ephemeralBudgetRoot(raw, controlDirs)
+		if fallback {
+			return nil, true
+		}
+		target := defaultContainerWorkspaceTarget + "/" + literal
+		if _, duplicate := seen[target]; duplicate {
+			continue
+		}
+		seen[target] = struct{}{}
+		mounts = append(mounts, mountBudgetMount{
+			source: path.Join(workspaceRoot, literal),
+			target: target,
+		})
+	}
+	return mounts, false
+}
+
+func ephemeralBudgetRoot(pattern string, controlDirs []string) (string, bool) {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(pattern), `\`, "/")
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || (len(cleaned) >= 2 && cleaned[1] == ':') {
+		return "", true
+	}
+	for _, segment := range strings.Split(cleaned, "/") {
+		if segment == ".." || pathTouchesEphemeralControlDir(segment, controlDirs) {
+			return "", true
+		}
+	}
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	literal := make([]string, 0, 4)
+	for _, segment := range strings.Split(cleaned, "/") {
+		if segment == "" || segment == "." {
+			continue
+		}
+		if hasGlobMeta(segment) {
+			if len(literal) == 0 {
+				return "", true
+			}
+			return strings.Join(literal, "/"), false
+		}
+		literal = append(literal, segment)
+	}
+	if len(literal) == 0 {
+		return "", true
+	}
+	return strings.Join(literal, "/"), false
+}
+
+func ephemeralControlDirNames(containerRoot string) []string {
+	names := []string{".git", ".nib"}
+	seen := map[string]struct{}{".git": {}, ".nib": {}}
+	add := func(root string) {
+		base := path.Base(strings.TrimSpace(root))
+		if base == "" || base == "." || base == "/" {
+			return
+		}
+		if _, ok := seen[base]; ok {
+			return
+		}
+		seen[base] = struct{}{}
+		names = append(names, base)
+	}
+	if strings.TrimSpace(containerRoot) == "" {
+		containerRoot = defaultNodeContainerRoleRoot
+	}
+	add(containerRoot)
+	return names
+}
+
+func pathTouchesEphemeralControlDir(relPath string, controlDirs []string) bool {
+	for _, segment := range strings.Split(relPath, "/") {
+		for _, controlDir := range controlDirs {
+			if strings.EqualFold(segment, controlDir) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func writableTopLevel(raw string) string {

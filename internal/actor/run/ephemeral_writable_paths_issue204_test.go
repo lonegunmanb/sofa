@@ -71,9 +71,7 @@ func TestIssue204RunActorDispatchPreservesIndependentWritableScopes(t *testing.T
 		}
 	})
 	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{RunID: runID, PlanBlobKey: meta.Key, PlanSHA256: meta.SHA256})
-	if err != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: RunActor accepts ephemeral_writable_paths and dispatches it")
-	}
+	require.NoError(t, err)
 	require.Empty(t, base.submissions())
 	_, err = h.runActor.GrantNodeWritablePaths(h.ctx, &run.GrantNodeWritablePathsReq{RunID: runID, NodeAddr: "worker.w1", Paths: []string{"docs/"}})
 	require.NoError(t, err)
@@ -84,8 +82,5 @@ func TestIssue204RunActorDispatchPreservesIndependentWritableScopes(t *testing.T
 	payload, err := runner.DecodeSofaWorkerTaskPayload(specs[0].Payload)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"src/**"}, payload.Worker.WritablePaths)
-	if payload.Worker.EphemeralWritablePaths == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: RunActor dispatch carries ephemeral_writable_paths independently")
-	}
 	assert.Equal(t, []string{"web/node_modules/**", ".cache/gcl/**"}, payload.Worker.EphemeralWritablePaths)
 }

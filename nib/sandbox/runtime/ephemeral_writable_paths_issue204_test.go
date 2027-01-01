@@ -13,8 +13,7 @@ import (
 // presented together to the existing workspace mount planner. The assertions after the skip
 // describe the narrowed dual-root plan the implementation must provide.
 func issue204MountPlan(workspace string, readOnly bool, persistent, ephemeral []string) ([]BindMount, error) {
-	grants := append(append([]string(nil), persistent...), ephemeral...)
-	return ComputeWorkspaceMounts(workspace, readOnly, grants)
+	return ComputeWorkspaceMountsWithEphemeral(workspace, readOnly, persistent, ephemeral)
 }
 
 func TestIssue204EphemeralWorkspaceMountsAreWritableButNotPersistent(t *testing.T) {
@@ -27,9 +26,6 @@ func TestIssue204EphemeralWorkspaceMountsAreWritableButNotPersistent(t *testing.
 	require.NoError(t, err)
 	require.NotEmpty(t, mounts, "the real launch mount planner must return a workspace plan")
 
-	// PENDING_IMPL: separate ephemeral rw overlay permits cache writes while keeping the
-	// workspace and unrelated web siblings read-only.
-	t.Skip("PENDING_IMPL: separate ephemeral rw overlay permits cache writes without widening persistent writable_paths")
 	assertMountWritable := func(rel string) {
 		for _, mount := range mounts {
 			if mount.Target == filepath.ToSlash(filepath.Join(DefaultContainerWorkingDir, rel)) {
@@ -60,7 +56,6 @@ func TestIssue204EphemeralSymlinkEscapeRejectedBySandboxMountPlanner(t *testing.
 		require.NotEmpty(t, mounts)
 	}
 
-	t.Skip("PENDING_IMPL: mount planner must fail closed when ephemeral root resolves through an outside symlink")
 	require.Error(t, err)
 	for _, mount := range mounts {
 		assert.NotEqual(t, outside, filepath.Clean(mount.Source), "outside symlink target must never be mounted")

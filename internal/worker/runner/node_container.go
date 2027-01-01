@@ -14,6 +14,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -47,23 +48,24 @@ var (
 // nodeContainerStartParams collects everything the single per-epoch node container needs to mount
 // both role trees. It is built once in Run, after the epoch workspace, imports and artifacts exist.
 type nodeContainerStartParams struct {
-	Req              NodeExecutionRequest
-	Sandbox          sandboxspec.SandboxConfig
-	Platform         harnessinstaller.Platform
-	HostOS           string
-	HostWorkspaceDir string
-	WritablePaths    []string
-	BundleDir        string
-	ImportsDir       string
-	ArtifactsDir     string
-	WorkToolsDir     string
-	QCToolsDir       string
-	SkillsRootDir    string
-	WorkStoreDir     string
-	QCStoreDir       string
-	WorkToolIPCDir   string
-	QCToolIPCDir     string
-	QCReprosDir      string
+	Req                    NodeExecutionRequest
+	Sandbox                sandboxspec.SandboxConfig
+	Platform               harnessinstaller.Platform
+	HostOS                 string
+	HostWorkspaceDir       string
+	WritablePaths          []string
+	EphemeralWritablePaths []string
+	BundleDir              string
+	ImportsDir             string
+	ArtifactsDir           string
+	WorkToolsDir           string
+	QCToolsDir             string
+	SkillsRootDir          string
+	WorkStoreDir           string
+	QCStoreDir             string
+	WorkToolIPCDir         string
+	QCToolIPCDir           string
+	QCReprosDir            string
 	// PluginSocketDir is the epoch-owned host directory bind-mounted at /.sofa/plugin.
 	PluginSocketDir string
 	// PluginSocketDialDir is the short host pathname the go-plugin client dials. It resolves to
@@ -186,13 +188,14 @@ func validateNodeContainerMountBudget(p nodeContainerStartParams, engine sandbox
 			DistinctHarnesses:   harnessMountCount,
 			HasContainerNesting: p.Sandbox.ContainerNesting != nil,
 			HasLLMProxy:         nodeContainerProxyInfo(engine) != nil,
+			ContainerRoot:       brand.DefaultSofa().ContainerRootDir,
 		}
-		if err := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, budgetOpts); err != nil {
+		if err := nibsandboxspec.ValidateDualRootNerdctlMountBudgetForDriverWithEphemeral(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, p.EphemeralWritablePaths, 0, budgetOpts); err != nil {
 			return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
 		}
 		return nil
 	}
-	if err := nibsandboxspec.ValidateNerdctlMountBudgetForDriver(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, 0, sofaNodeContainerMountOptions(p.QCReprosDir)); err != nil {
+	if err := nibsandboxspec.ValidateNerdctlMountBudgetForDriverWithEphemeral(p.Sandbox.Runtime, p.Sandbox.Driver, p.Sandbox.Mounts, p.WritablePaths, p.EphemeralWritablePaths, 0, sofaNodeContainerMountOptions(p.QCReprosDir)); err != nil {
 		return fmt.Errorf("worker runner: writable_paths exceed the shared node container mount budget: %w", err)
 	}
 	return nil
@@ -251,33 +254,34 @@ func newNodeContainerSpec(
 	publishPluginPort bool,
 ) sandboxruntime.ManagedContainerSpec {
 	sofaSpec := SofaNodeContainerSpec{
-		Sandbox:              p.Sandbox,
-		HostOS:               p.HostOS,
-		ContainerName:        "sofa-node-" + uuid.NewString()[:12],
-		HostWorkspaceDir:     p.HostWorkspaceDir,
-		WritablePaths:        p.WritablePaths,
-		BundleDir:            p.BundleDir,
-		ImportsDir:           p.ImportsDir,
-		ArtifactsDir:         p.ArtifactsDir,
-		WorkToolsDir:         p.WorkToolsDir,
-		QCToolsDir:           p.QCToolsDir,
-		WorkSkillsDir:        dirJoin(p.SkillsRootDir, NodeWorkRole),
-		QCSkillsDir:          dirJoin(p.SkillsRootDir, NodeQCRole),
-		WorkSessionStoreDir:  p.WorkStoreDir,
-		QCSessionStoreDir:    p.QCStoreDir,
-		WorkToolIPCDir:       p.WorkToolIPCDir,
-		QCToolIPCDir:         p.QCToolIPCDir,
-		QCReprosDir:          p.QCReprosDir,
-		WorkHarnessDir:       workHarnessDir,
-		QCHarnessDir:         qcHarnessDir,
-		PluginSocketDir:      pluginSocketDir,
-		PreviousEpochDir:     p.PreviousEpochDir,
-		PublishPluginPort:    publishPluginPort,
-		NestingStorageVolume: p.NestingStorageVolume,
-		NestingEnv:           p.NestingEnv,
-		AllocatedDevices:     p.Req.AllocatedDevices,
-		SofaRORootDir:        p.NibRORootDir,
-		SofaRWRootDir:        p.NibRWRootDir,
+		Sandbox:                p.Sandbox,
+		HostOS:                 p.HostOS,
+		ContainerName:          "sofa-node-" + uuid.NewString()[:12],
+		HostWorkspaceDir:       p.HostWorkspaceDir,
+		WritablePaths:          p.WritablePaths,
+		EphemeralWritablePaths: p.EphemeralWritablePaths,
+		BundleDir:              p.BundleDir,
+		ImportsDir:             p.ImportsDir,
+		ArtifactsDir:           p.ArtifactsDir,
+		WorkToolsDir:           p.WorkToolsDir,
+		QCToolsDir:             p.QCToolsDir,
+		WorkSkillsDir:          dirJoin(p.SkillsRootDir, NodeWorkRole),
+		QCSkillsDir:            dirJoin(p.SkillsRootDir, NodeQCRole),
+		WorkSessionStoreDir:    p.WorkStoreDir,
+		QCSessionStoreDir:      p.QCStoreDir,
+		WorkToolIPCDir:         p.WorkToolIPCDir,
+		QCToolIPCDir:           p.QCToolIPCDir,
+		QCReprosDir:            p.QCReprosDir,
+		WorkHarnessDir:         workHarnessDir,
+		QCHarnessDir:           qcHarnessDir,
+		PluginSocketDir:        pluginSocketDir,
+		PreviousEpochDir:       p.PreviousEpochDir,
+		PublishPluginPort:      publishPluginPort,
+		NestingStorageVolume:   p.NestingStorageVolume,
+		NestingEnv:             p.NestingEnv,
+		AllocatedDevices:       p.Req.AllocatedDevices,
+		SofaRORootDir:          p.NibRORootDir,
+		SofaRWRootDir:          p.NibRWRootDir,
 	}
 	return BuildManagedContainerSpec(sofaSpec)
 }

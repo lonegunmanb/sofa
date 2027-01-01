@@ -394,7 +394,13 @@ func validateSidecarRunArgs(
 		return sidecarRunConfig{}, err
 	}
 
-	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	workspaceMounts, err := ComputeWorkspaceMountsWithEphemeralForBrand(
+		layout.HostWorkspaceDir,
+		layout.ReadOnlyWorkspace,
+		layout.WritablePaths,
+		layout.EphemeralWritablePaths,
+		layout.Brand,
+	)
 	if err != nil {
 		return sidecarRunConfig{}, err
 	}
@@ -712,7 +718,13 @@ func validateIsolatedSidecarRunArgs(
 	if err != nil {
 		return isolatedSidecarRunConfig{}, fmt.Errorf("resolve sidecar TLS server directory %q: %w", tlsServerDir, err)
 	}
-	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	workspaceMounts, err := ComputeWorkspaceMountsWithEphemeralForBrand(
+		layout.HostWorkspaceDir,
+		layout.ReadOnlyWorkspace,
+		layout.WritablePaths,
+		layout.EphemeralWritablePaths,
+		layout.Brand,
+	)
 	if err != nil {
 		return isolatedSidecarRunConfig{}, err
 	}

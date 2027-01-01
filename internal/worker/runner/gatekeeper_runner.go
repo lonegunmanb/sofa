@@ -13,17 +13,18 @@ import (
 
 // GatekeeperRunSpec configures one sofa gatekeeper batch.
 type GatekeeperRunSpec struct {
-	Sandbox               sandboxspec.SandboxConfig
-	HostWorkspaceDir      string
-	BundleDir             string
-	ImportsDir            string
-	ArtifactsDir          string
-	HostOS                string
-	NestingStorageVolume  string
-	NestingEnv            map[string]string
-	ExistingContainerName string
-	AllocatedDevices      []model.AllocatedDevice
-	Results               *[]GatekeeperRunResult
+	Sandbox                sandboxspec.SandboxConfig
+	HostWorkspaceDir       string
+	BundleDir              string
+	ImportsDir             string
+	ArtifactsDir           string
+	HostOS                 string
+	NestingStorageVolume   string
+	NestingEnv             map[string]string
+	ExistingContainerName  string
+	AllocatedDevices       []model.AllocatedDevice
+	EphemeralWritablePaths []string
+	Results                *[]GatekeeperRunResult
 }
 
 // GatekeeperRunResult captures the trailing output of one passed gatekeeper.
@@ -70,20 +71,21 @@ func RunGatekeepers(
 	}
 	var commandResults []sandboxruntime.CommandRunResult
 	batch := sandboxruntime.CommandBatchSpec{
-		Sandbox:              runSpec.Sandbox,
-		Commands:             commands,
-		HostWorkspaceDir:     runSpec.HostWorkspaceDir,
-		ContainerName:        runSpec.ExistingContainerName,
-		ContainerPrefix:      "sofa-gk-",
-		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
-		ContainerBundleRoot:  bundleRoot,
-		BundleDir:            runSpec.BundleDir,
-		ImportsDir:           runSpec.ImportsDir,
-		ArtifactsDir:         runSpec.ArtifactsDir,
-		HostOS:               runSpec.HostOS,
-		NestingStorageVolume: runSpec.NestingStorageVolume,
-		NestingEnv:           runSpec.NestingEnv,
-		AllocatedDevices:     runSpec.AllocatedDevices,
+		Sandbox:                runSpec.Sandbox,
+		EphemeralWritablePaths: runSpec.EphemeralWritablePaths,
+		Commands:               commands,
+		HostWorkspaceDir:       runSpec.HostWorkspaceDir,
+		ContainerName:          runSpec.ExistingContainerName,
+		ContainerPrefix:        "sofa-gk-",
+		ContainerRoot:          brand.DefaultSofa().ContainerRootDir,
+		ContainerBundleRoot:    bundleRoot,
+		BundleDir:              runSpec.BundleDir,
+		ImportsDir:             runSpec.ImportsDir,
+		ArtifactsDir:           runSpec.ArtifactsDir,
+		HostOS:                 runSpec.HostOS,
+		NestingStorageVolume:   runSpec.NestingStorageVolume,
+		NestingEnv:             runSpec.NestingEnv,
+		AllocatedDevices:       runSpec.AllocatedDevices,
 	}
 	if runSpec.Results != nil {
 		batch.Results = &commandResults

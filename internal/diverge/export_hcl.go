@@ -28,6 +28,7 @@ var exportAttributeOrder = []string{
 	"system_prompt",
 	"prompt",
 	"writable_paths",
+	"ephemeral_writable_paths",
 	"tolerations",
 	"tool_ids",
 	"mcp_tool_ids",
@@ -401,6 +402,8 @@ func shardListAttribute(attribute string, cfg *workerspec.Config, presence *item
 	switch attribute {
 	case "writable_paths":
 		return optionalStringListExpression(cfg.WritablePaths, presence.has(attribute))
+	case "ephemeral_writable_paths":
+		return optionalStringListExpression(cfg.EphemeralWritablePaths, presence.has(attribute))
 	case "tolerations":
 		return stringListExpression(cfg.Tolerations, presence.has(attribute))
 	case "tool_ids":

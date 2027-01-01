@@ -581,7 +581,7 @@ func (r *WorkerRunner) initRunEnvironment(ctx context.Context, st *runState) err
 		RepoURL:     st.req.RepoURL,
 		Auth:        st.req.Auth,
 		StateStore:  r.deps.ControlPlane,
-		GitAdapter:  r.deps.GitAdapter,
+		GitAdapter:  withEphemeralExclusions(r.deps.GitAdapter, st.req.Worker.EphemeralWritablePaths),
 		BlobStore:   r.deps.BlobStore,
 		ArtifactSvc: st.artSvc,
 		QCReprosDir: st.roots.qcReprosDir,
@@ -1024,8 +1024,18 @@ func (s *runState) installCheckpointHelpers(ctx context.Context) {
 	runRedactor := SecretRedactorFromContext(ctx)
 	s.saveCheckpoint = func(cctx context.Context, diary session.DiaryInput) (checkpoint.CheckpointRecord, error) {
 		diary = scrubDiaryInput(runRedactor, diary)
+		if len(s.req.Worker.EphemeralWritablePaths) > 0 && s.workWorkspaceDir != "" {
+			if err := validateSofaEphemeralRoots(s.workWorkspaceDir, s.req.Worker.EphemeralWritablePaths); err != nil {
+				return checkpoint.CheckpointRecord{}, err
+			}
+		}
 		if syncErr := s.nesting.SyncWorktree(cctx); syncErr != nil {
 			return checkpoint.CheckpointRecord{}, syncErr
+		}
+		if len(s.req.Worker.EphemeralWritablePaths) > 0 {
+			if err := validateSofaEphemeralRoots(s.roots.workspaceDir, s.req.Worker.EphemeralWritablePaths); err != nil {
+				return checkpoint.CheckpointRecord{}, err
+			}
 		}
 		if gateErr := s.runner.revertForbiddenPathsIfPresent(cctx, s.roots.workspaceDir, s.cfg.forbiddenPrefixes); gateErr != nil {
 			return checkpoint.CheckpointRecord{}, gateErr
@@ -1075,7 +1085,17 @@ func treeHasherFor(adapter git.Adapter) git.TreeHasher {
 // fails closed with an empty string when the adapter cannot hash trees or the hash fails, so no
 // verification marker is ever written from an unproven tree.
 func (r *WorkerRunner) captureGatekeeperTestedTree(ctx context.Context, workspaceDir string) string {
-	hasher := treeHasherFor(r.deps.GitAdapter)
+	return r.captureGatekeeperTestedTreeExcluding(ctx, workspaceDir, nil)
+}
+
+func (r *WorkerRunner) captureGatekeeperTestedTreeExcluding(ctx context.Context, workspaceDir string, ephemeralPaths []string) string {
+	if len(ephemeralPaths) > 0 && strings.TrimSpace(workspaceDir) != "" {
+		if err := validateSofaEphemeralRoots(workspaceDir, ephemeralPaths); err != nil {
+			return ""
+		}
+	}
+	adapter := withEphemeralExclusions(r.deps.GitAdapter, ephemeralPaths)
+	hasher := treeHasherFor(adapter)
 	if hasher == nil || strings.TrimSpace(workspaceDir) == "" {
 		return ""
 	}
@@ -1190,31 +1210,32 @@ func (s *runState) nodeContainerStartParams(qcHarness *harnessspec.HarnessConfig
 		pluginSocketDir = ""
 	}
 	params := nodeContainerStartParams{
-		Req:                  s.req,
-		Sandbox:              s.cfg.workSandbox,
-		Platform:             s.workPlatform,
-		HostOS:               s.cfg.hostOS,
-		HostWorkspaceDir:     s.workWorkspaceDir,
-		WritablePaths:        s.req.Worker.WritablePaths,
-		BundleDir:            bundleDir,
-		ImportsDir:           preferShortMountSource(s.roots.mountSources.importsDir, s.roots.importsDir),
-		ArtifactsDir:         preferShortMountSource(s.roots.mountSources.artifactsDir, s.roots.artifactsDir),
-		WorkToolsDir:         preferShortMountSource(s.roots.mountSources.workToolsDir, s.roots.workToolsDir),
-		QCToolsDir:           preferShortMountSource(s.roots.mountSources.qcToolsDir, s.roots.qcToolsDir),
-		SkillsRootDir:        preferShortMountSource(s.roots.mountSources.skillsRoot, s.roots.skillsRoot),
-		WorkStoreDir:         preferShortMountSource(s.roots.mountSources.workStoreDir, s.roots.workStoreDir),
-		QCStoreDir:           preferShortMountSource(s.roots.mountSources.qcStoreDir, s.roots.qcStoreDir),
-		WorkToolIPCDir:       preferShortMountSource(s.roots.mountSources.workToolIPCDir, s.roots.workToolIPCDir),
-		QCToolIPCDir:         preferShortMountSource(s.roots.mountSources.qcToolIPCDir, s.roots.qcToolIPCDir),
-		QCReprosDir:          preferShortMountSource(s.roots.mountSources.qcReprosDir, s.roots.qcReprosDir),
-		PluginSocketDir:      pluginSocketDir,
-		PluginSocketDialDir:  s.roots.pluginSocketDialDir,
-		PreviousEpochDir:     prevEpochDir,
-		WorkHarness:          s.cfg.workHarness,
-		QCHarness:            qcHarness,
-		NestingStorageVolume: s.workStoreVolume,
-		NibRORootDir:         s.roots.sofaRORoot,
-		NibRWRootDir:         s.roots.sofaRWRoot,
+		Req:                    s.req,
+		Sandbox:                s.cfg.workSandbox,
+		Platform:               s.workPlatform,
+		HostOS:                 s.cfg.hostOS,
+		HostWorkspaceDir:       s.workWorkspaceDir,
+		WritablePaths:          s.req.Worker.WritablePaths,
+		EphemeralWritablePaths: s.req.Worker.EphemeralWritablePaths,
+		BundleDir:              bundleDir,
+		ImportsDir:             preferShortMountSource(s.roots.mountSources.importsDir, s.roots.importsDir),
+		ArtifactsDir:           preferShortMountSource(s.roots.mountSources.artifactsDir, s.roots.artifactsDir),
+		WorkToolsDir:           preferShortMountSource(s.roots.mountSources.workToolsDir, s.roots.workToolsDir),
+		QCToolsDir:             preferShortMountSource(s.roots.mountSources.qcToolsDir, s.roots.qcToolsDir),
+		SkillsRootDir:          preferShortMountSource(s.roots.mountSources.skillsRoot, s.roots.skillsRoot),
+		WorkStoreDir:           preferShortMountSource(s.roots.mountSources.workStoreDir, s.roots.workStoreDir),
+		QCStoreDir:             preferShortMountSource(s.roots.mountSources.qcStoreDir, s.roots.qcStoreDir),
+		WorkToolIPCDir:         preferShortMountSource(s.roots.mountSources.workToolIPCDir, s.roots.workToolIPCDir),
+		QCToolIPCDir:           preferShortMountSource(s.roots.mountSources.qcToolIPCDir, s.roots.qcToolIPCDir),
+		QCReprosDir:            preferShortMountSource(s.roots.mountSources.qcReprosDir, s.roots.qcReprosDir),
+		PluginSocketDir:        pluginSocketDir,
+		PluginSocketDialDir:    s.roots.pluginSocketDialDir,
+		PreviousEpochDir:       prevEpochDir,
+		WorkHarness:            s.cfg.workHarness,
+		QCHarness:              qcHarness,
+		NestingStorageVolume:   s.workStoreVolume,
+		NibRORootDir:           s.roots.sofaRORoot,
+		NibRWRootDir:           s.roots.sofaRWRoot,
 	}
 	return params
 }

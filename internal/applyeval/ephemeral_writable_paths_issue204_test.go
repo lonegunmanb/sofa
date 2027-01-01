@@ -39,17 +39,13 @@ func TestIssue204ApplyEvalPreservesEphemeralPathsAcrossPlanArchive(t *testing.T)
 }
 `)
 	planned, err := compileIssue204Plan(t, root)
-	if err != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: apply planner recognizes ephemeral_writable_paths")
-	}
+	require.NoError(t, err)
 	require.NoError(t, plan.SaveArchive(archive, planned, plan.ArchiveSource{ConfigDir: root}))
 	loaded, err := plan.LoadArchive(archive, extracted, plan.LoadArchiveOptions{})
 	require.NoError(t, err)
 	cfg, err := applyeval.EvalReadyWorker(&hcl.EvalContext{}, nodeByAddress(t, loaded.Plan, "worker.work"), applyeval.WithPlan(loaded.Plan))
 	require.NoError(t, err)
-	if cfg.EphemeralWritablePaths == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: archive reload and EvalReadyWorker preserve ephemeral_writable_paths")
-	}
+	require.NotNil(t, cfg.EphemeralWritablePaths)
 	assert.Equal(t, []string{"web/node_modules/**", ".cache/gcl/**"}, cfg.EphemeralWritablePaths)
 	assert.Equal(t, []string{"src/**"}, cfg.WritablePaths)
 }
@@ -57,9 +53,9 @@ func TestIssue204ApplyEvalPreservesEphemeralPathsAcrossPlanArchive(t *testing.T)
 func TestIssue204ApplyEvalDynamicAndSerializedListsKeepValuesAndOrder(t *testing.T) {
 	root, archive, extracted := t.TempDir(), filepath.Join(t.TempDir(), "issue204-workers.sofaplan"), t.TempDir()
 	writeHCLFile(t, filepath.Join(root, "main.sofa.hcl"), writablePathsRoundtripInfra+`dynamic_worker "dyn" {
- upstream = source.project
  workers = [{
    name = "one"
+   upstream = source.project
    model = "gpt-5"
    system_prompt = "dynamic"
    ephemeral_writable_paths = [".cache/gcl/**"]
@@ -81,9 +77,7 @@ serialized_worker "serial" {
 }
 `)
 	planned, err := compileIssue204Plan(t, root)
-	if err != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: dynamic and serialized ephemeral values are planned")
-	}
+	require.NoError(t, err)
 	require.NoError(t, plan.SaveArchive(archive, planned, plan.ArchiveSource{ConfigDir: root}))
 	loaded, err := plan.LoadArchive(archive, extracted, plan.LoadArchiveOptions{})
 	require.NoError(t, err)
@@ -95,9 +89,9 @@ serialized_worker "serial" {
 	require.NoError(t, err)
 	serial, err := applyeval.EvalSerializedWorker(ctx, nodeByAddress(t, loaded.Plan, "serialized_worker.serial"), workerspec.ResolveInheritedWorkerDefaults(ctx))
 	require.NoError(t, err)
-	if len(items) == 0 || len(serial.Workers) != 2 || items[0].Config.EphemeralWritablePaths == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: apply evaluation carries dynamic and serialized ephemeral lists")
-	}
+	require.NotEmpty(t, items)
+	require.Len(t, serial.Workers, 2)
+	require.NotNil(t, items[0].Config.EphemeralWritablePaths)
 	assert.Equal(t, []string{".cache/gcl/**"}, items[0].Config.EphemeralWritablePaths)
 	assert.Equal(t, []string{"slice-0", "slice-1"}, []string{serial.Workers[0].Name, serial.Workers[1].Name})
 	assert.Equal(t, []string{".cache/first/**"}, serial.Workers[0].Config.EphemeralWritablePaths)

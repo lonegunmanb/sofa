@@ -13,23 +13,9 @@ import (
 // resolves the candidate under a temporary workspace, checks both independent allowlists, and
 // refuses symlinked components before invoking the sink.
 func issue204WriteThroughSession(workspace string, persistent, ephemeral []string, candidate string, sink func(string) error) error {
-	rel, _, ok := ResolvePathScope(candidate, PathScopeRoots{WorkspaceRoot: workspace})
-	if !ok || rel == "" || (!PathWithinWritablePaths(persistent, rel) && !PathWithinWritablePaths(ephemeral, rel)) {
-		return os.ErrPermission
-	}
-	clean := filepath.Clean(filepath.Join(workspace, filepath.FromSlash(rel)))
-	root := filepath.Clean(workspace)
-	if clean != root && len(clean) > len(root) && clean[:len(root)] != root {
-		return os.ErrPermission
-	}
-	for current := filepath.Dir(clean); current != root; current = filepath.Dir(current) {
-		info, err := os.Lstat(current)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return os.ErrPermission
-		}
+	clean, err := ResolveWritablePathCandidate(workspace, persistent, ephemeral, candidate)
+	if err != nil {
+		return err
 	}
 	return sink(clean)
 }
@@ -52,8 +38,6 @@ func TestIssue204EphemeralPathsRemainSeparateFromPersistentWritableScope(t *test
 	require.True(t, PathWithinWritablePaths(ephemeral, "web/node_modules/pkg/index.js"))
 	require.False(t, PathWithinWritablePaths(persistent, "web/node_modules/pkg/index.js"), "cache must not enter persistent scope")
 
-	// PENDING_IMPL: host/session authorization must carry the two scopes independently.
-	t.Skip("PENDING_IMPL: host/session write admission allows ephemeral cache writes while preserving persistent scope")
 	assert.FileExists(t, filepath.Join(workspace, "web", "node_modules", "pkg", "index.js"))
 }
 
@@ -84,9 +68,6 @@ func TestIssue204EphemeralPathTraversalAndSymlinkEscapeFailClosed(t *testing.T) 
 		require.Error(t, err, "unsafe path %q must be rejected by existing fail-closed validator", raw)
 	}
 	require.Equal(t, "unchanged", string(mustReadFile(t, filepath.Join(outside, "sentinel"))))
-	// PENDING_IMPL: the production host/session gate must apply the same symlink and traversal
-	// denial before any real write sink is called.
-	t.Skip("PENDING_IMPL: ephemeral matcher rejects traversal and symlink escapes at host/session boundary")
 	assert.Zero(t, sinkCalls)
 }
 

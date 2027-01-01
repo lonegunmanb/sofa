@@ -11,7 +11,7 @@ import (
 )
 
 func TestIssue204DivergeSelfAndHCLOverridePreserveEphemeralPaths(t *testing.T) {
-	source := strings.Replace(validWorkerHCL, `tolerations   = ["gpu"]`, `tolerations   = ["gpu"]
+	source := strings.Replace(validWorkerHCL, `disallowed_tools = ["bash"]`, `disallowed_tools = ["bash"]
   writable_paths = ["src/**"]
   ephemeral_writable_paths = ["web/node_modules/**"]`, 1)
 	original := &workerspec.Config{WritablePaths: []string{"src/**"}, EphemeralWritablePaths: []string{"web/node_modules/**"}}
@@ -25,9 +25,7 @@ func TestIssue204DivergeSelfAndHCLOverridePreserveEphemeralPaths(t *testing.T) {
 		OriginSource: source,
 	})
 	require.Empty(t, exported.Diagnostics)
-	if !strings.Contains(exported.HCL, "ephemeral_writable_paths") {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: diverge export includes ephemeral_writable_paths")
-	}
+	require.Contains(t, exported.HCL, "ephemeral_writable_paths")
 
 	merged := ApplyHCLOverride(ApplyHCLOverrideRequest{
 		NodeAddr:    "worker.implement",
@@ -39,9 +37,8 @@ func TestIssue204DivergeSelfAndHCLOverridePreserveEphemeralPaths(t *testing.T) {
 		EvalCtx:     testEvalContext(t),
 		Self:        self,
 	})
-	if len(merged.Diagnostics) != 0 || merged.Worker == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: diverge merge preserves exported ephemeral_writable_paths")
-	}
+	require.Empty(t, merged.Diagnostics)
+	require.NotNil(t, merged.Worker)
 	require.NotNil(t, merged.Worker)
 	assert.Equal(t, []string{"web/node_modules/**"}, merged.Worker.EphemeralWritablePaths)
 
@@ -55,8 +52,7 @@ func TestIssue204DivergeSelfAndHCLOverridePreserveEphemeralPaths(t *testing.T) {
 		EvalCtx:     testEvalContext(t),
 		Self:        self,
 	})
-	if len(replaced.Diagnostics) != 0 || replaced.Worker == nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: diverge override replaces ephemeral_writable_paths exactly")
-	}
+	require.Empty(t, replaced.Diagnostics)
+	require.NotNil(t, replaced.Worker)
 	assert.Equal(t, []string{".cache/gcl/**"}, replaced.Worker.EphemeralWritablePaths)
 }

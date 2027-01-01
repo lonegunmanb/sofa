@@ -1095,6 +1095,7 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	attrs["system_prompt"] = selfValueOrNull(cfg.SystemPrompt)
 	attrs["prompt"] = selfValueOrNull(cfg.Prompt)
 	attrs["writable_paths"] = optionalStringListValue(cfg.WritablePaths)
+	attrs["ephemeral_writable_paths"] = optionalStringListValue(cfg.EphemeralWritablePaths)
 	attrs["tolerations"] = stringListValue(cfg.Tolerations)
 	attrs["tool_ids"] = stringListValue(cfg.ToolIDs)
 	attrs["mcp_tool_ids"] = stringListValue(cfg.MCPToolIDs)

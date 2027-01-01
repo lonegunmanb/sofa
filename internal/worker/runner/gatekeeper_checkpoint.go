@@ -137,7 +137,8 @@ func (c *attemptScopedControlPlane) checkpointMirrorTree(ctx context.Context, re
 }
 
 func (s *runState) testedTreeProof(tree string) checkpointTestedTree {
-	return checkpointTestedTree{tree: strings.TrimSpace(tree), workspace: s.roots.workspaceDir, hasher: treeHasherFor(s.runner.deps.GitAdapter)}
+	adapter := withEphemeralExclusions(s.runner.deps.GitAdapter, s.req.Worker.EphemeralWritablePaths)
+	return checkpointTestedTree{tree: strings.TrimSpace(tree), workspace: s.roots.workspaceDir, hasher: treeHasherFor(adapter)}
 }
 
 func attemptControlPlane(cp NodeControlPlane) *attemptScopedControlPlane {

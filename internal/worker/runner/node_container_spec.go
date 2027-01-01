@@ -24,39 +24,40 @@ const (
 // container. It is translated into the domain-neutral ManagedContainerSpec by
 // BuildManagedContainerSpec.
 type SofaNodeContainerSpec struct {
-	Sandbox              nibsandboxspec.SandboxConfig
-	HostOS               string
-	ContainerName        string
-	HostWorkspaceDir     string
-	WorkingDir           string
-	WritablePaths        []string
-	BundleDir            string
-	ImportsDir           string
-	ArtifactsDir         string
-	WorkToolsDir         string
-	QCToolsDir           string
-	WorkSkillsDir        string
-	QCSkillsDir          string
-	WorkSessionStoreDir  string
-	QCSessionStoreDir    string
-	WorkHarnessDir       string
-	QCHarnessDir         string
-	PluginSocketDir      string
-	PreviousEpochDir     string
-	WorkToolIPCDir       string
-	QCToolIPCDir         string
-	QCReprosDir          string
-	PublishPluginPort    bool
-	Entrypoint           string
-	NestingStorageVolume string
-	NestingEnv           map[string]string
-	AllocatedDevices     []model.AllocatedDevice
-	LLMProxySocketPath   string
-	LLMProxyToken        string
-	LLMProxyUpstreamHost string
-	ExtraPluginPorts     []int
-	SofaRORootDir        string
-	SofaRWRootDir        string
+	Sandbox                nibsandboxspec.SandboxConfig
+	HostOS                 string
+	ContainerName          string
+	HostWorkspaceDir       string
+	WorkingDir             string
+	WritablePaths          []string
+	EphemeralWritablePaths []string
+	BundleDir              string
+	ImportsDir             string
+	ArtifactsDir           string
+	WorkToolsDir           string
+	QCToolsDir             string
+	WorkSkillsDir          string
+	QCSkillsDir            string
+	WorkSessionStoreDir    string
+	QCSessionStoreDir      string
+	WorkHarnessDir         string
+	QCHarnessDir           string
+	PluginSocketDir        string
+	PreviousEpochDir       string
+	WorkToolIPCDir         string
+	QCToolIPCDir           string
+	QCReprosDir            string
+	PublishPluginPort      bool
+	Entrypoint             string
+	NestingStorageVolume   string
+	NestingEnv             map[string]string
+	AllocatedDevices       []model.AllocatedDevice
+	LLMProxySocketPath     string
+	LLMProxyToken          string
+	LLMProxyUpstreamHost   string
+	ExtraPluginPorts       []int
+	SofaRORootDir          string
+	SofaRWRootDir          string
 }
 
 type roleMountEntry struct {
@@ -147,24 +148,25 @@ func BuildSofaNodeContainerMounts(spec SofaNodeContainerSpec) []sandboxruntime.B
 // legacy per-subtree system mounts while the deduplicated harness slots remain separate.
 func BuildManagedContainerSpec(s SofaNodeContainerSpec) sandboxruntime.ManagedContainerSpec {
 	spec := sandboxruntime.ManagedContainerSpec{
-		Brand:                brand.DefaultSofa(),
-		ContainerName:        s.ContainerName,
-		Sandbox:              s.Sandbox,
-		HostOS:               s.HostOS,
-		HostWorkspaceDir:     s.HostWorkspaceDir,
-		WorkingDir:           s.WorkingDir,
-		Entrypoint:           s.Entrypoint,
-		WritablePaths:        s.WritablePaths,
-		ContainerRoot:        brand.DefaultSofa().ContainerRootDir,
-		PluginSocketDir:      s.PluginSocketDir,
-		ExtraPluginPorts:     append([]int(nil), s.ExtraPluginPorts...),
-		PublishPluginPort:    s.PublishPluginPort,
-		LLMProxySocketPath:   s.LLMProxySocketPath,
-		LLMProxyToken:        s.LLMProxyToken,
-		LLMProxyUpstreamHost: s.LLMProxyUpstreamHost,
-		NestingStorageVolume: s.NestingStorageVolume,
-		NestingEnv:           s.NestingEnv,
-		AllocatedDevices:     s.AllocatedDevices,
+		Brand:                  brand.DefaultSofa(),
+		ContainerName:          s.ContainerName,
+		Sandbox:                s.Sandbox,
+		HostOS:                 s.HostOS,
+		HostWorkspaceDir:       s.HostWorkspaceDir,
+		WorkingDir:             s.WorkingDir,
+		Entrypoint:             s.Entrypoint,
+		WritablePaths:          s.WritablePaths,
+		EphemeralWritablePaths: s.EphemeralWritablePaths,
+		ContainerRoot:          brand.DefaultSofa().ContainerRootDir,
+		PluginSocketDir:        s.PluginSocketDir,
+		ExtraPluginPorts:       append([]int(nil), s.ExtraPluginPorts...),
+		PublishPluginPort:      s.PublishPluginPort,
+		LLMProxySocketPath:     s.LLMProxySocketPath,
+		LLMProxyToken:          s.LLMProxyToken,
+		LLMProxyUpstreamHost:   s.LLMProxyUpstreamHost,
+		NestingStorageVolume:   s.NestingStorageVolume,
+		NestingEnv:             s.NestingEnv,
+		AllocatedDevices:       s.AllocatedDevices,
 	}
 	hasRO := strings.TrimSpace(s.SofaRORootDir) != ""
 	hasRW := strings.TrimSpace(s.SofaRWRootDir) != ""

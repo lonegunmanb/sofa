@@ -1133,41 +1133,42 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 		return workerspec.Config{}, fmt.Errorf("%s worker config is missing or invalid", scope)
 	}
 	cfg := workerspec.Config{
-		Upstream:            attrOrNil(val, "upstream"),
-		UpstreamExpr:        readStringAttr(val, "upstream_expr"),
-		UpstreamURL:         readStringAttr(val, "upstream_url"),
-		UpstreamRef:         readStringAttr(val, "upstream_ref"),
-		UpstreamSHA:         readStringAttr(val, "upstream_commit_sha"),
-		SourceURL:           readStringAttr(val, "source_url"),
-		Sandbox:             defaultNullObject(attrOrNil(val, "sandbox")),
-		Harness:             defaultNullObject(attrOrNil(val, "harness")),
-		ModelProvider:       defaultNullObject(attrOrNil(val, "model_provider")),
-		Model:               readStringAttr(val, "model"),
-		Profile:             readStringAttr(val, "profile"),
-		ReasoningEffort:     readStringAttr(val, "reasoning_effort"),
-		SystemPrompt:        attrOrNil(val, "system_prompt"),
-		Prompt:              optionalPromptValue(attrOrNil(val, "prompt")),
-		WritablePaths:       readOptionalStringSlice(attrOrNil(val, "writable_paths")),
-		Tolerations:         readStringSliceAttr(val, "tolerations"),
-		CheckpointRounds:    workerspec.DefaultCheckpointRounds,
-		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
-		CheckpointInterval:  workerspec.DefaultCheckpointInterval,
-		Permission:          defaultNonEmpty(readStringAttr(val, "permission"), workerspec.DefaultPermission),
-		MaxProtocolAttempts: workerspec.DefaultMaxProtocolAttempts,
-		TimeoutRaw:          readStringAttr(val, "timeout_raw"),
-		Retry:               decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
-		ToolIDs:             readStringSliceAttr(val, "tool_ids"),
-		MCPToolIDs:          readStringSliceAttr(val, "mcp_tool_ids"),
-		MCPResourceIDs:      readStringSliceAttr(val, "mcp_resource_ids"),
-		TerminateToolID:     readStringAttr(val, "terminate_tool_id"),
-		ToolCallQuota:       readOptionalIntMap(attrOrNil(val, "tool_call_quota")),
-		AllowedTools:        readOptionalStringSlice(attrOrNil(val, "allowed_tools")),
-		DisallowedTools:     readOptionalStringSlice(attrOrNil(val, "disallowed_tools")),
-		SkillDirectories:    readStringSliceAttr(val, "skill_directories"),
-		Skills:              readStringSliceAttr(val, "skills"),
-		DisabledSkills:      readStringSliceAttr(val, "disabled_skills"),
-		Artifacts:           extractPlannedArtifacts(val),
-		DeferredExpression:  readStringAttr(val, "deferred_expression"),
+		Upstream:               attrOrNil(val, "upstream"),
+		UpstreamExpr:           readStringAttr(val, "upstream_expr"),
+		UpstreamURL:            readStringAttr(val, "upstream_url"),
+		UpstreamRef:            readStringAttr(val, "upstream_ref"),
+		UpstreamSHA:            readStringAttr(val, "upstream_commit_sha"),
+		SourceURL:              readStringAttr(val, "source_url"),
+		Sandbox:                defaultNullObject(attrOrNil(val, "sandbox")),
+		Harness:                defaultNullObject(attrOrNil(val, "harness")),
+		ModelProvider:          defaultNullObject(attrOrNil(val, "model_provider")),
+		Model:                  readStringAttr(val, "model"),
+		Profile:                readStringAttr(val, "profile"),
+		ReasoningEffort:        readStringAttr(val, "reasoning_effort"),
+		SystemPrompt:           attrOrNil(val, "system_prompt"),
+		Prompt:                 optionalPromptValue(attrOrNil(val, "prompt")),
+		WritablePaths:          readOptionalStringSlice(attrOrNil(val, "writable_paths")),
+		EphemeralWritablePaths: readOptionalStringSlice(attrOrNil(val, "ephemeral_writable_paths")),
+		Tolerations:            readStringSliceAttr(val, "tolerations"),
+		CheckpointRounds:       workerspec.DefaultCheckpointRounds,
+		CheckpointToolCalls:    workerspec.DefaultCheckpointToolCalls,
+		CheckpointInterval:     workerspec.DefaultCheckpointInterval,
+		Permission:             defaultNonEmpty(readStringAttr(val, "permission"), workerspec.DefaultPermission),
+		MaxProtocolAttempts:    workerspec.DefaultMaxProtocolAttempts,
+		TimeoutRaw:             readStringAttr(val, "timeout_raw"),
+		Retry:                  decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
+		ToolIDs:                readStringSliceAttr(val, "tool_ids"),
+		MCPToolIDs:             readStringSliceAttr(val, "mcp_tool_ids"),
+		MCPResourceIDs:         readStringSliceAttr(val, "mcp_resource_ids"),
+		TerminateToolID:        readStringAttr(val, "terminate_tool_id"),
+		ToolCallQuota:          readOptionalIntMap(attrOrNil(val, "tool_call_quota")),
+		AllowedTools:           readOptionalStringSlice(attrOrNil(val, "allowed_tools")),
+		DisallowedTools:        readOptionalStringSlice(attrOrNil(val, "disallowed_tools")),
+		SkillDirectories:       readStringSliceAttr(val, "skill_directories"),
+		Skills:                 readStringSliceAttr(val, "skills"),
+		DisabledSkills:         readStringSliceAttr(val, "disabled_skills"),
+		Artifacts:              extractPlannedArtifacts(val),
+		DeferredExpression:     readStringAttr(val, "deferred_expression"),
 	}
 	if n, ok := readOptionalIntAttr(val, "checkpoint_every_rounds"); ok {
 		cfg.CheckpointRounds = n
@@ -1274,6 +1275,13 @@ func applyDeferredWorkerStrings(cfg *workerspec.Config, val cty.Value, scope str
 			return err
 		}
 		cfg.WritablePaths = wp
+	}
+	if hasAttr(val, "ephemeral_writable_paths") {
+		ep, err := decodeOptionalStringSliceVal(attrOrNil(val, "ephemeral_writable_paths"), scope+" ephemeral_writable_paths")
+		if err != nil {
+			return err
+		}
+		cfg.EphemeralWritablePaths = ep
 	}
 	if hasAttr(val, "tolerations") {
 		tokens, _, err := corespec.EvalTolerationsValue(val.GetAttr("tolerations"), scope+" tolerations", false)
@@ -1456,6 +1464,11 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.E
 	}
 	if err := validateWorkerPrompt(cfg, scope); err != nil {
 		return err
+	}
+	for _, candidate := range cfg.EphemeralWritablePaths {
+		if err := workerspec.ValidateEphemeralWritablePath(candidate, scope+" ephemeral_writable_paths entry"); err != nil {
+			return err
+		}
 	}
 	normalized, err := corespec.NormalizeTaintSet(cfg.Tolerations)
 	if err != nil {

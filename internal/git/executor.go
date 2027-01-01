@@ -68,5 +68,19 @@ type GitAdapter interface {
 	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
 
+// EphemeralPathCommitter is an optional GitAdapter extension implemented by adapters that can
+// publish a checkpoint while keeping ephemeral_writable_paths out of the Git index and commit.
+// Callers may type-assert a GitAdapter to this interface; adapters without it can only use the
+// regular CommitAllAndPush path.
+type EphemeralPathCommitter interface {
+	CommitAllAndPushExcluding(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth AuthConfig, ephemeralGlobs []string) (newSHA string, committed bool, err error)
+}
+
+// EphemeralWorkspaceLimiter is an optional GitAdapter extension that applies pre-stage file-count
+// and size limits only to persistent changes, ignoring ephemeral_writable_paths cache/output trees.
+type EphemeralWorkspaceLimiter interface {
+	ValidateWorkspaceLimitsExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) error
+}
+
 // Adapter is the historical name of GitAdapter.
 type Adapter = GitAdapter

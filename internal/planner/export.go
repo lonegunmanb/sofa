@@ -802,6 +802,7 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		"system_prompt":                   cfg.SystemPrompt,
 		"prompt":                          promptVal,
 		"writable_paths":                  optionalStringListVal(cfg.WritablePaths),
+		"ephemeral_writable_paths":        optionalStringListVal(cfg.EphemeralWritablePaths),
 		"tolerations":                     stringListVal(cfg.Tolerations),
 		"checkpoint_every_rounds":         cty.NumberIntVal(int64(cfg.CheckpointRounds)),
 		"checkpoint_every_tool_calls":     cty.NumberIntVal(int64(cfg.CheckpointToolCalls)),

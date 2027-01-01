@@ -85,3 +85,11 @@ type TreeHasher interface {
 }
 
 var _ TreeHasher = (*CLIAdapter)(nil)
+
+// EphemeralTreeHasher is an optional TreeHasher extension that excludes ephemeral_writable_paths
+// from the throwaway-index tree hash so gatekeeper verdict proofs match checkpoint commits.
+type EphemeralTreeHasher interface {
+	WorktreeTreeSHAExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) (string, error)
+}
+
+var _ EphemeralTreeHasher = (*CLIAdapter)(nil)

@@ -1,12 +1,14 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
@@ -39,7 +41,13 @@ func ManagedContainerMountDescriptors(spec ManagedContainerSpec, tlsTempRoot str
 	if err != nil {
 		return nil, err
 	}
-	workspaceMounts, err := nodeContainerWorkspaceMountDescriptors(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	workspaceMounts, err := nodeContainerWorkspaceMountDescriptorsWithEphemeralForBrand(
+		layout.HostWorkspaceDir,
+		layout.ReadOnlyWorkspace,
+		layout.WritablePaths,
+		layout.EphemeralWritablePaths,
+		layout.Brand,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +255,29 @@ func isolatedSidecarTLSClientDir(tlsTempRoot string) string {
 // nodeContainerWorkspaceMountDescriptors mirrors ComputeWorkspaceMounts without mutating the
 // workspace so callers can size the label before the container engine starts.
 func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorkspace bool, writablePaths []string) ([]sandboxspec.MountDescriptor, error) {
+	return nodeContainerWorkspaceMountDescriptorsWithEphemeral(hostWorkspace, readOnlyWorkspace, writablePaths, nil)
+}
+
+// nodeContainerWorkspaceMountDescriptorsWithEphemeral mirrors
+// ComputeWorkspaceMountsWithEphemeral without mutating the workspace so callers can compute the
+// exact rendered descriptor set before the container engine starts. Ephemeral roots are narrowed
+// to their deepest literal directory and validated fail-closed against symlink escapes.
+func nodeContainerWorkspaceMountDescriptorsWithEphemeral(
+	hostWorkspace string,
+	readOnlyWorkspace bool,
+	writablePaths, ephemeralPaths []string,
+) ([]sandboxspec.MountDescriptor, error) {
+	return nodeContainerWorkspaceMountDescriptorsWithEphemeralForBrand(
+		hostWorkspace, readOnlyWorkspace, writablePaths, ephemeralPaths, brand.Config{},
+	)
+}
+
+func nodeContainerWorkspaceMountDescriptorsWithEphemeralForBrand(
+	hostWorkspace string,
+	readOnlyWorkspace bool,
+	writablePaths, ephemeralPaths []string,
+	cfg brand.Config,
+) ([]sandboxspec.MountDescriptor, error) {
 	if strings.TrimSpace(hostWorkspace) == "" {
 		return nil, fmt.Errorf("host workspace directory is required")
 	}
@@ -263,6 +294,13 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 	}
 	_, gitErr := os.Lstat(git.Source)
 	gitExists := gitErr == nil
+	normalizedEphemeral, err := validateAndNormalizeEphemeralWritablePathsForBrand(ephemeralPaths, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateEphemeralRootsForBrand(absWorkspace, normalizedEphemeral, cfg); err != nil {
+		return nil, err
+	}
 
 	if readOnlyWorkspace {
 		workspace.ReadOnly = true
@@ -278,8 +316,17 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 		return fullWorkspace(), nil
 	}
 	if len(writablePaths) == 0 {
+		ephemeralMounts, fallback, err := nodeContainerEphemeralSubMounts(absWorkspace, normalizedEphemeral)
+		if err != nil {
+			return nil, err
+		}
+		if fallback {
+			return fullWorkspace(), nil
+		}
 		workspace.ReadOnly = true
-		return []sandboxspec.MountDescriptor{workspace}, nil
+		mounts := []sandboxspec.MountDescriptor{workspace}
+		mounts = appendDeduplicatedMountDescriptors(mounts, ephemeralMounts)
+		return mounts, nil
 	}
 	normalized := writablePaths
 	if globs, normalizeErr := validateAndNormalizeWritablePaths(writablePaths); normalizeErr == nil {
@@ -292,14 +339,105 @@ func nodeContainerWorkspaceMountDescriptors(hostWorkspace string, readOnlyWorksp
 	if fallback {
 		return fullWorkspace(), nil
 	}
+	ephemeralMounts, ephemeralFallback, err := nodeContainerEphemeralSubMounts(absWorkspace, normalizedEphemeral)
+	if err != nil {
+		return nil, err
+	}
+	if ephemeralFallback {
+		return fullWorkspace(), nil
+	}
 	workspace.ReadOnly = true
-	mounts := make([]sandboxspec.MountDescriptor, 0, 2+len(subMounts))
+	mounts := make([]sandboxspec.MountDescriptor, 0, 2+len(subMounts)+len(ephemeralMounts))
 	mounts = append(mounts, workspace)
 	mounts = append(mounts, subMounts...)
+	mounts = appendDeduplicatedMountDescriptors(mounts, ephemeralMounts)
 	if gitExists {
 		mounts = append(mounts, git)
 	}
 	return mounts, nil
+}
+
+func appendDeduplicatedMountDescriptors(base, extra []sandboxspec.MountDescriptor) []sandboxspec.MountDescriptor {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base))
+	for _, mount := range base {
+		seen[mount.Target] = struct{}{}
+	}
+	for _, mount := range extra {
+		if _, duplicate := seen[mount.Target]; duplicate {
+			continue
+		}
+		seen[mount.Target] = struct{}{}
+		base = append(base, mount)
+	}
+	return base
+}
+
+func nodeContainerEphemeralSubMounts(absWorkspace string, normalized []string) ([]sandboxspec.MountDescriptor, bool, error) {
+	if len(normalized) == 0 {
+		return nil, false, nil
+	}
+	seen := make(map[string]struct{}, len(normalized))
+	mounts := make([]sandboxspec.MountDescriptor, 0, len(normalized))
+	for _, pattern := range normalized {
+		literal, mustBeDir, rootWildcard := ephemeralLiteralRoot(pattern)
+		if rootWildcard {
+			return nil, true, nil
+		}
+		hostRel, err := nodeContainerEphemeralMountRel(absWorkspace, literal, mustBeDir)
+		if err != nil {
+			return nil, false, err
+		}
+		target := path.Join(DefaultContainerWorkingDir, hostRel)
+		if _, duplicate := seen[target]; duplicate {
+			continue
+		}
+		seen[target] = struct{}{}
+		mounts = append(mounts, sandboxspec.MountDescriptor{
+			Source: filepath.Join(absWorkspace, filepath.FromSlash(hostRel)),
+			Target: target,
+		})
+	}
+	return mounts, false, nil
+}
+
+// nodeContainerEphemeralMountRel models prepareEphemeralMountRoot without creating directories.
+func nodeContainerEphemeralMountRel(absWorkspace, literal string, mustBeDir bool) (string, error) {
+	parts := strings.Split(literal, "/")
+	existingPrefix := ""
+	for index := range parts {
+		prefix := strings.Join(parts[:index+1], "/")
+		info, err := os.Lstat(filepath.Join(absWorkspace, filepath.FromSlash(prefix)))
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("ephemeral_writable_paths root %q must not be a symlink", prefix)
+			}
+			if index < len(parts)-1 {
+				if !info.IsDir() {
+					return "", fmt.Errorf("ephemeral_writable_paths prefix %q is not a directory", prefix)
+				}
+				existingPrefix = prefix
+				continue
+			}
+			if mustBeDir && !info.IsDir() {
+				return "", fmt.Errorf("ephemeral_writable_paths root %q must be a directory", prefix)
+			}
+			return prefix, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect ephemeral_writable_paths root %q: %w", prefix, err)
+		}
+		if mustBeDir {
+			return literal, nil
+		}
+		if existingPrefix != "" {
+			return existingPrefix, nil
+		}
+		return parts[0], nil
+	}
+	return literal, nil
 }
 
 // nodeContainerWritableSubMounts mirrors computeWorkspaceSubMounts without mutating the

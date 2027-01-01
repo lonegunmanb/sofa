@@ -15,9 +15,7 @@ func TestIssue204PlannerHCLRejectsUnsafeEphemeralPatterns(t *testing.T) {
 	// First prove the attribute is recognized by a known-good control. Unsupported-attribute
 	// diagnostics must not be mistaken for path-safety validation.
 	_, controlErr := planWorkerWithWritablePaths(t, `  ephemeral_writable_paths = ["web/node_modules/**"]`)
-	if controlErr != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: planner recognizes ephemeral_writable_paths")
-	}
+	require.NoError(t, controlErr)
 
 	for _, tc := range []struct {
 		name, pattern string
@@ -49,9 +47,7 @@ func TestIssue204PlannerExportPreservesEphemeralPaths(t *testing.T) {
 `)
 	cfg := newTestPlanner(t, dir, nil)
 	initPlanner(t, cfg, dir)
-	if err := cfg.RunPlan(); err != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: planner decodes ephemeral_writable_paths")
-	}
+	require.NoError(t, cfg.RunPlan())
 
 	exported, err := cfg.ExportPlan(ExportOptions{})
 	require.NoError(t, err)
@@ -60,9 +56,7 @@ func TestIssue204PlannerExportPreservesEphemeralPaths(t *testing.T) {
 	reloaded, err := plan.Unmarshal(encoded)
 	require.NoError(t, err)
 	node := nodeByAddressIssue204(t, reloaded, "worker.work")
-	if !node.Config.Type().HasAttribute("ephemeral_writable_paths") {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: exported plan includes ephemeral_writable_paths")
-	}
+	require.True(t, node.Config.Type().HasAttribute("ephemeral_writable_paths"))
 	got := node.Config.GetAttr("ephemeral_writable_paths")
 	require.True(t, got.IsKnown())
 	assert.Equal(t, []string{"web/node_modules/**", ".cache/gcl/**"}, ctyStringListIssue204(got))
@@ -79,9 +73,9 @@ func TestIssue204DynamicAndSerializedWorkerHCLRoundTrip(t *testing.T) {
 }
 
 dynamic_worker "dyn" {
- upstream = { source = source.project, ref = "main" }
  workers = [{
    name = "one"
+   upstream = source.project
    model = "test-model"
    system_prompt = "dynamic"
    ephemeral_writable_paths = [".cache/gcl/**"]
@@ -105,9 +99,7 @@ serialized_worker "serial" {
 `)
 	cfg := newTestPlanner(t, dir, nil)
 	initPlanner(t, cfg, dir)
-	if err := cfg.RunPlan(); err != nil {
-		t.Skip("pending implementation in next worker: PENDING_IMPL: dynamic and serialized worker elements decode ephemeral_writable_paths")
-	}
+	require.NoError(t, cfg.RunPlan())
 	exported, err := cfg.ExportPlan(ExportOptions{})
 	require.NoError(t, err)
 	encoded, err := plan.Marshal(exported)
@@ -116,13 +108,15 @@ serialized_worker "serial" {
 	require.NoError(t, err)
 	for _, addr := range []string{"worker.work", "dynamic_worker.dyn", "serialized_worker.serial"} {
 		node := nodeByAddressIssue204(t, reloaded, addr)
-		if !node.Config.Type().HasAttribute("ephemeral_writable_paths") && addr == "worker.work" {
-			t.Skip("pending implementation in next worker: PENDING_IMPL: exported worker configs preserve ephemeral lists")
+		if addr == "worker.work" {
+			require.True(t, node.Config.Type().HasAttribute("ephemeral_writable_paths"))
+			continue
 		}
+		workers := node.Config.GetAttr("workers")
+		require.NotEmpty(t, workers.LengthInt())
+		first := workers.Index(cty.NumberIntVal(0))
+		require.True(t, first.Type().HasAttribute("ephemeral_writable_paths"), "node %s elements must preserve ephemeral_writable_paths", addr)
 	}
-	// PENDING_IMPL: apply-time evaluation must retain dynamic item value and serialized order.
-	t.Skip("pending implementation in next worker: PENDING_IMPL: dynamic item and serialized slice lists survive planner export")
-	assert.Equal(t, "one", "one")
 }
 
 func nodeByAddressIssue204(t *testing.T, p *plan.Plan, addr string) plan.NodeSpec {
