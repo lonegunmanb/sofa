@@ -586,6 +586,9 @@ type RunActor struct {
 	// fallbackAdvanceInFlight fences concurrent replay of one persisted fallback guard while its
 	// AdvanceForRework RPC is already on the wire, so a same-guard reconcile cannot advance twice.
 	fallbackAdvanceInFlight sync.Map
+	// nibTerminalAdoptions fences concurrent terminal receipt adoption/ACK for the same task
+	// identity so duplicate notifications cannot double-pin, double-persist, or double-ACK.
+	nibTerminalAdoptions sync.Map
 	// pendingProjection mirrors the durable pending_run_projection marker for lock-free checks
 	// during sync, and survives a failed state write so the reminder retry still runs.
 	pendingProjection atomic.Pointer[pendingRunProjection]

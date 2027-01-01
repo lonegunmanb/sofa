@@ -2866,7 +2866,7 @@ func (e *SofaWorkerExecutor) resolveTaskSidecarOpener(proxy *llmProxyInfo, rpcEn
 	container := SessionLauncher(&sandboxRPCSessionLauncher{engine: rpcEngine, useLLMProxy: proxy != nil})
 	host := SessionLauncher(&HostSessionLauncher{
 		Installer: installer,
-		BaseEnv:   func() []string { return withSidecarGitOptionalLocks(sandbox.SanitizeSofaHostBaseEnv(os.Environ())) },
+		BaseEnv:   func() []string { return withSidecarGitOptionalLocks(SanitizeHostChildBaseEnv(os.Environ())) },
 	})
 	if proxy != nil {
 		container = &llmProxySessionLauncher{inner: container, proxy: proxy}
