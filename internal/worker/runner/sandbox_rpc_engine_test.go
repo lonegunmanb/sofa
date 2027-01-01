@@ -181,7 +181,7 @@ func TestSandboxRPCEngineManagedMountsAndForwardedPorts(t *testing.T) {
 	spec.WritablePaths = []string{"output/**"}
 	spec.SystemMounts = []sandboxruntime.BindMount{{Source: "named:harness", Target: "/harness"}}
 	spec.RoleMounts = []sandboxruntime.BindMount{{Source: rpcTestDir(t, scratch, "roles", "文件"), Target: "/role"}}
-	spec.Sandbox.Mounts = []sandboxspec.MountSpec{{Source: pathAlias, Target: "/cache"}}
+	spec.Sandbox.Mounts = []sandboxspec.MountSpec{{Source: pathAlias, Target: "/cache", ReadOnly: true}}
 	spec.PublishPluginPort = true
 	spec.PluginSocketDir = rpcTestDir(t, scratch, "socket")
 	spec.ExtraPluginPorts = []int{19503, 19500, 19504, 19503}

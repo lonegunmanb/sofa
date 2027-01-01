@@ -179,10 +179,14 @@ type BindMount struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	Overlay  bool
 }
 
 // FlagValue formats the mount for `-v` / `--volume`.
 func (m BindMount) FlagValue() string {
+	if m.Overlay {
+		return m.Source + ":" + m.Target + ":O"
+	}
 	mode := "rw"
 	if m.ReadOnly {
 		mode = "ro"
@@ -194,6 +198,9 @@ func (m BindMount) FlagValue() string {
 // the colon-delimited volume grammar and falls back to Docker/Podman/nerdctl's structured
 // --mount form when a valid POSIX target (or source) contains a colon.
 func appendBindMountArg(args []string, mount BindMount) []string {
+	if mount.Overlay {
+		return append(args, "-v", mount.Source+":"+mount.Target+":O")
+	}
 	if !strings.Contains(mount.Target, ":") && !strings.Contains(mount.Source, ":") {
 		return append(args, "-v", mount.FlagValue())
 	}

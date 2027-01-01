@@ -291,6 +291,7 @@ func decodeSandboxNodeConfig(val cty.Value) (sandboxspec.SandboxConfig, bool) {
 				Source:   planStringAttr(m, "source"),
 				Target:   planStringAttr(m, "target"),
 				ReadOnly: planBoolAttr(m, "read_only"),
+				Overlay:  planBoolAttr(m, "overlay"),
 			})
 		}
 	}

@@ -38,6 +38,12 @@ func (t sandboxRPCMountTranslator) translate(mounts []sandboxruntime.BindMount) 
 }
 
 func (t sandboxRPCMountTranslator) translateOne(mount sandboxruntime.BindMount) (sb.ContainerMount, error) {
+	if mount.Overlay {
+		return sb.ContainerMount{}, fmt.Errorf(
+			"sandbox mount %q: overlay = true cannot be represented over the sandbox RPC mount wire format (container mounts only carry a read_only flag); use runtime = %q with the embedded container engine",
+			mount.Target, sandboxspec.PodmanRuntime,
+		)
+	}
 	if name, ok := t.namedMountName(mount.Source); ok {
 		if name == "" {
 			return sb.ContainerMount{}, fmt.Errorf("named host mount for %q has an empty name", mount.Source)
@@ -106,6 +112,9 @@ func moveWorkspaceGitMountLast(mounts []sb.ContainerMount) []sb.ContainerMount {
 }
 
 func managedMountSources(spec sandboxruntime.ManagedContainerSpec) ([]sandboxruntime.BindMount, error) {
+	if err := spec.Sandbox.ValidateMounts(); err != nil {
+		return nil, err
+	}
 	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMountsWithEphemeralForBrand(
 		spec.HostWorkspaceDir, spec.ReadOnlyWorkspace, spec.WritablePaths, spec.EphemeralWritablePaths, brand.DefaultSofa(),
 	)
@@ -117,7 +126,12 @@ func managedMountSources(spec sandboxruntime.ManagedContainerSpec) ([]sandboxrun
 	mounts = append(mounts, spec.SystemMounts...)
 	mounts = append(mounts, spec.RoleMounts...)
 	for _, mount := range spec.Sandbox.Mounts {
-		mounts = append(mounts, sandboxruntime.BindMount{Source: mount.Source, Target: mount.Target, ReadOnly: mount.ReadOnly})
+		mounts = append(mounts, sandboxruntime.BindMount{
+			Source:   mount.Source,
+			Target:   mount.Target,
+			ReadOnly: mount.ReadOnly,
+			Overlay:  mount.Overlay,
+		})
 	}
 	if !spec.PublishPluginPort && spec.PluginSocketDir != "" {
 		mounts = append(mounts, sandboxruntime.BindMount{
@@ -129,6 +143,9 @@ func managedMountSources(spec sandboxruntime.ManagedContainerSpec) ([]sandboxrun
 }
 
 func ephemeralMountSources(spec sandboxruntime.CommandBatchSpec) ([]sandboxruntime.BindMount, error) {
+	if err := spec.Sandbox.ValidateMounts(); err != nil {
+		return nil, err
+	}
 	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMountsWithEphemeralForBrand(
 		spec.HostWorkspaceDir, false, nil, spec.EphemeralWritablePaths, brand.DefaultSofa(),
 	)
@@ -155,7 +172,12 @@ func ephemeralMountSources(spec sandboxruntime.CommandBatchSpec) ([]sandboxrunti
 		mounts = append(mounts, sandboxruntime.BindMount{Source: spec.ArtifactsDir, Target: root + "/artifacts", ReadOnly: true})
 	}
 	for _, mount := range spec.Sandbox.Mounts {
-		mounts = append(mounts, sandboxruntime.BindMount{Source: mount.Source, Target: mount.Target, ReadOnly: mount.ReadOnly})
+		mounts = append(mounts, sandboxruntime.BindMount{
+			Source:   mount.Source,
+			Target:   mount.Target,
+			ReadOnly: mount.ReadOnly,
+			Overlay:  mount.Overlay,
+		})
 	}
 	return mounts, nil
 }

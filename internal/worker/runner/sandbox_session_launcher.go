@@ -464,6 +464,9 @@ func sandboxSidecarMounts(
 	caps sb.SandboxCapabilities,
 	opts sandboxRPCEngineOptions,
 ) ([]sb.ContainerMount, error) {
+	if err := req.Sandbox.ValidateMounts(); err != nil {
+		return nil, err
+	}
 	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMounts(layout.HostWorkspaceDir, true, nil)
 	if err != nil {
 		return nil, err
@@ -486,6 +489,7 @@ func sandboxSidecarMounts(
 			Source:   mount.Source,
 			Target:   mount.Target,
 			ReadOnly: mount.ReadOnly,
+			Overlay:  mount.Overlay,
 		})
 	}
 	return sandboxRPCMountTranslator{caps: caps, opts: opts}.translate(mounts)

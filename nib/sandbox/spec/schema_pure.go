@@ -244,6 +244,13 @@ func (c SandboxConfig) validateMounts() error {
 	return nil
 }
 
+// ValidateMounts validates only the sandbox.mount entries, independent of the sandbox image or
+// network. It is used by execution-side callers that must fail closed on invalid mount modes
+// before handing the configuration to a container engine.
+func (c SandboxConfig) ValidateMounts() error {
+	return c.validateMounts()
+}
+
 // isKnownSandboxRuntime reports whether runtimeName is part of the frozen runtime set. An unknown
 // runtime is rejected later with the canonical runtime diagnostic.
 func isKnownSandboxRuntime(runtimeName string) bool {

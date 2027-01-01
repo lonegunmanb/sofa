@@ -1427,7 +1427,9 @@ func applyDispatchStatusLocked(rec *nodeStateRecord, resp *StartOrResumeResp) {
 	case resp.Epoch != 0 && resp.Epoch < rec.CurrentEpoch:
 		return
 	case resp.Epoch > rec.CurrentEpoch:
+		prevEpoch := rec.CurrentEpoch
 		rec.CurrentEpoch = resp.Epoch
+		carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 	case rec.Status != StatusPending && rec.Status != StatusQueuedSlot:
 		return
 	}

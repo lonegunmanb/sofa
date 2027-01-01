@@ -3941,6 +3941,7 @@ func (a *RunActor) consumePendingRerunReset(
 		}
 		rec.ErrorMessage = ""
 		if rec.CurrentEpoch > prevEpoch {
+			carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 			a.invalidateAdvancedNodeEffectsLocked(rec)
 		}
 	}
@@ -8616,7 +8617,9 @@ type nodeEventDelta struct {
 // reduceNodeEventLocked applies the trap answer or status transition and snapshots the outcome.
 func (a *RunActor) reduceNodeEventLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *NodeEventNotification) (nodeEventEffects, nodeEventDelta, *OnNodeEventResp, error) {
 	if notice.Epoch > rec.CurrentEpoch {
+		prevEpoch := rec.CurrentEpoch
 		rec.CurrentEpoch = notice.Epoch
+		carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 	}
 	applyNodeDecisionCardLocked(rec, notice.DecisionCard)
 	prevStatus := st.Status
@@ -9413,7 +9416,9 @@ func (a *RunActor) completeFallbackAdvance(
 		return
 	}
 	if reportedEpoch > targetRec.CurrentEpoch {
+		prevEpoch := targetRec.CurrentEpoch
 		targetRec.CurrentEpoch = reportedEpoch
+		carryWritablePathGrantsAcrossEpoch(targetRec, prevEpoch, targetRec.CurrentEpoch)
 		a.invalidateAdvancedNodeEffectsLocked(targetRec)
 	}
 	targetRec.Status = StatusPending
@@ -10640,9 +10645,10 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 		convergeNodeLeftWaitingHumanLocked(&cur, rec, a.opts.Clock(), false)
 		rec.Status = StatusPaused
 		advanceNibTaskGenerationForRework(rec)
+		prevEpoch := rec.CurrentEpoch
 		rec.CurrentEpoch++
+		carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 		a.invalidateAdvancedNodeEffectsLocked(rec)
-		resetWritablePathState(rec)
 		rec.ErrorMessage = ""
 		if cur.ManualPaused {
 			a.settlePausedRunLocked(&cur)
@@ -11727,9 +11733,10 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	// the fresh generation is submitted. The run event below still announces QUEUED_SLOT so the
 	// dashboard updates immediately.
 	rec.Status = StatusPending
+	prevEpoch := rec.CurrentEpoch
 	rec.CurrentEpoch++
+	carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 	a.invalidateAdvancedNodeEffectsLocked(rec)
-	resetWritablePathState(rec)
 	rec.ErrorMessage = ""
 	rec.ResumeGeneration = nibNodeGeneration(rec)
 	rec.ResumeCheckpointSeq = checkpoint.Seq
@@ -12293,9 +12300,6 @@ func (a *RunActor) prepareRerunStateLocked(
 	st.PausedAt = time.Time{}
 	st.ErrorMessage = ""
 	st.Outputs = make(map[string]EvaluatedOutput)
-	for _, target := range resetNodes {
-		resetWritablePathState(st.Nodes[target.Addr])
-	}
 	if !a.isAsyncMode() {
 		return
 	}
@@ -12424,9 +12428,10 @@ func advancePendingRerunEpochsLocked(st *persistedRunState, pending *pendingReru
 	}
 	for _, action := range pending.ResetNodes {
 		if rec := st.Nodes[action.NodeAddr]; rec != nil {
+			prevEpoch := rec.CurrentEpoch
 			rec.CurrentEpoch++
 			rec.RerunEventFloor = rec.CurrentEpoch
-			resetWritablePathState(rec)
+			carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 		}
 	}
 }
@@ -12563,8 +12568,10 @@ func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, ta
 	case "worker":
 		reset := resetWorkerForRerun(st, rec, addr, targetAddr, forceClearBase)
 		if a.opts.NodeController == nil && !a.isAsyncMode() && rec.Generation > rec.CurrentEpoch {
+			prevEpoch := rec.CurrentEpoch
 			rec.CurrentEpoch = rec.Generation
 			rec.RerunEventFloor = rec.CurrentEpoch
+			carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 		}
 		return nil, reset
 	}
@@ -12591,7 +12598,9 @@ func cancelMergeForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targ
 func resetWorkerForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targetAddr string, forceClearBase map[string]bool) []rerunResetTarget {
 	target := captureNibRerunResetTarget(st.RunID, addr, rec)
 	clearBase := addr != targetAddr || forceClearBase[addr]
+	grants, grantEpoch := captureActiveWritablePathGrants(rec)
 	resetWorkerRecordForCascade(rec, clearBase)
+	restoreWritablePathGrants(rec, grants, grantEpoch)
 	if addr != targetAddr {
 		// Later slices must forget their published pair: reconcile re-dispatches them
 		// serially from the predecessor's NEW output.
@@ -14074,7 +14083,9 @@ func (a *RunActor) updateNodeEpochFromRPC(ctx context.Context, canonAddr string,
 	}
 	if rec := cur.Nodes[canonAddr]; rec != nil {
 		if epoch > rec.CurrentEpoch {
+			prevEpoch := rec.CurrentEpoch
 			rec.CurrentEpoch = epoch
+			carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 			a.invalidateAdvancedNodeEffectsLocked(rec)
 		}
 		if status != "" {
@@ -15933,14 +15944,11 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 	if mountsVal := getCtyAttr(val, "mounts"); mountsVal != cty.NilVal && !mountsVal.IsNull() && mountsVal.IsKnown() && mountsVal.CanIterateElements() {
 		for it := mountsVal.ElementIterator(); it.Next(); {
 			_, m := it.Element()
-			ro := false
-			if roVal := getCtyAttr(m, "read_only"); roVal != cty.NilVal && !roVal.IsNull() && roVal.IsKnown() && roVal.Type().Equals(cty.Bool) {
-				ro = roVal.True()
-			}
 			cfg.Mounts = append(cfg.Mounts, sandboxspec.MountSpec{
 				Source:   readCtyStringAttr(m, "source"),
 				Target:   readCtyStringAttr(m, "target"),
-				ReadOnly: ro,
+				ReadOnly: readCtyBoolAttr(m, "read_only"),
+				Overlay:  readCtyBoolAttr(m, "overlay"),
 			})
 		}
 	}
@@ -16450,6 +16458,19 @@ func readCtyStringAttr(val cty.Value, attr string) string {
 	return strings.TrimSpace(unmarked.AsString())
 }
 
+// readCtyBoolAttr reads a known boolean attribute, defaulting to false.
+func readCtyBoolAttr(val cty.Value, attr string) bool {
+	v := getCtyAttr(val, attr)
+	if v == cty.NilVal {
+		return false
+	}
+	unmarked, _ := v.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().Equals(cty.Bool) {
+		return false
+	}
+	return unmarked.True()
+}
+
 func readOptionalCtyStringPtr(val cty.Value, attr string) *string {
 	s := readCtyStringAttr(val, attr)
 	if s == "" {
@@ -16783,7 +16804,6 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 		return act
 	}
 	// Caller rework: drop the whole resolved chain so the re-run resolves it again.
-	resetWritablePathState(rec)
 	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
@@ -16811,7 +16831,9 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 		// In nib-only mode there is no legacy NodeActor to bump the epoch or emit
 		// AdvanceForRework. Advance the business generation and reset locally so the normal
 		// dispatch path submits a fresh task generation.
+		prevEpoch := rec.CurrentEpoch
 		rec.CurrentEpoch = expectedEpoch
+		carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 		rec.FallbackAdvancing = nil
 		act.sourceEpoch = sourceEpoch
 		act.reconcile = !st.ManualPaused
@@ -16866,7 +16888,6 @@ func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, re
 		return act
 	}
 	resetActs, cancelMerges := resetTrapCascadeRecords(st, downstream, "trap-rework:"+rework.name)
-	resetWritablePathState(targetRec)
 	bumpNibTaskGenerationIfOwned(targetRec)
 	targetRec.Status = StatusPending
 	targetRec.Result = nil
@@ -16881,15 +16902,19 @@ func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, re
 	if nibOnly {
 		// Reset locally without an AdvanceForRework RPC: every reset downstream record will be
 		// re-planned and resubmitted through nib under its bumped generation.
+		targetPrevEpoch := targetRec.CurrentEpoch
 		targetRec.CurrentEpoch = expectedEpoch
+		carryWritablePathGrantsAcrossEpoch(targetRec, targetPrevEpoch, targetRec.CurrentEpoch)
 		rec.FallbackAdvancing = nil
 		for _, addr := range resetActs {
 			if resetRec := st.Nodes[addr]; resetRec != nil {
+				resetPrevEpoch := resetRec.CurrentEpoch
 				if resetRec.CurrentEpoch == 0 {
 					resetRec.CurrentEpoch = 1
 				} else {
 					resetRec.CurrentEpoch++
 				}
+				carryWritablePathGrantsAcrossEpoch(resetRec, resetPrevEpoch, resetRec.CurrentEpoch)
 			}
 		}
 		act.resetActs = resetActs
@@ -16967,7 +16992,9 @@ func resetTrapCascadeRecords(st *persistedRunState, downstream []string, cancelR
 		case "module":
 			resetModuleRecordForCascade(dsRec)
 		case "worker":
+			grants, grantEpoch := captureActiveWritablePathGrants(dsRec)
 			resetWorkerRecordForCascade(dsRec, false)
+			restoreWritablePathGrants(dsRec, grants, grantEpoch)
 			if dsRec.ParentDynamicAddr != "" {
 				if dyn := st.Nodes[dsRec.ParentDynamicAddr]; dyn != nil {
 					updateDynamicAggregateStatus(st, dyn)
@@ -17320,7 +17347,6 @@ func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, ca
 	reason := fmt.Sprintf(
 		"GitHub PR %s closed without merge; human requested another rework round", prLabel,
 	)
-	resetWritablePathState(rec)
 	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
@@ -17353,7 +17379,9 @@ func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, ca
 		// Nib-only runs have no legacy NodeActor to receive AdvanceForRework or reset
 		// suffix epochs. Advance the caller locally and let normal reconciliation submit a
 		// fresh task generation without arming a fallback guard.
+		prevEpoch := rec.CurrentEpoch
 		rec.CurrentEpoch = expectedEpoch
+		carryWritablePathGrantsAcrossEpoch(rec, prevEpoch, rec.CurrentEpoch)
 		rec.FallbackAdvancing = nil
 		act.sourceEpoch = card.Epoch
 		act.reconcile = !st.ManualPaused
@@ -17423,7 +17451,9 @@ func resetSerializedSuffix(st *persistedRunState, suffix []string) {
 		if inst == nil || inst.Kind != "worker" {
 			continue
 		}
+		grants, grantEpoch := captureActiveWritablePathGrants(inst)
 		resetWorkerRecordForCascade(inst, true)
+		restoreWritablePathGrants(inst, grants, grantEpoch)
 		inst.WorkBranch = ""
 	}
 }
@@ -17743,9 +17773,28 @@ func resetWritablePathState(rec *nodeStateRecord) {
 	rec.WritablePathsRefreshNeeded = false
 }
 
+// captureActiveWritablePathGrants snapshots grants owned by the record's current epoch so a
+// cascade reset can hand them to the re-entry epoch bump (Issue #209).
+func captureActiveWritablePathGrants(rec *nodeStateRecord) ([]string, uint64) {
+	if rec == nil || len(rec.GrantedWritablePaths) == 0 || rec.GrantedWritablePathsEpoch != rec.CurrentEpoch {
+		return nil, 0
+	}
+	return slices.Clone(rec.GrantedWritablePaths), rec.GrantedWritablePathsEpoch
+}
+
+// restoreWritablePathGrants restores a snapshot captured before a cascade reset.
+func restoreWritablePathGrants(rec *nodeStateRecord, paths []string, grantEpoch uint64) {
+	if rec == nil || len(paths) == 0 || grantEpoch == 0 {
+		return
+	}
+	rec.GrantedWritablePaths = paths
+	rec.GrantedWritablePathsEpoch = grantEpoch
+}
+
 // carryWritablePathGrantsAcrossEpoch keeps grants that were active in previousEpoch alive by
-// re-owning them to nextEpoch during a merge-rework epoch advance (Issue #208). Grants that were
-// already stale for previousEpoch are dropped rather than revived.
+// re-owning them to nextEpoch during any re-entry epoch advance: MergeRework, TrapRework, Resume
+// and Diverge/Rerun (Issue #208, Issue #209). Grants that were already stale for previousEpoch are
+// dropped rather than revived.
 func carryWritablePathGrantsAcrossEpoch(rec *nodeStateRecord, previousEpoch, nextEpoch uint64) {
 	if rec == nil {
 		return

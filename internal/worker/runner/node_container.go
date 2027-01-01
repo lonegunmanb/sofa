@@ -118,6 +118,9 @@ const nodeReapTimeout = 30 * time.Second
 // startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
 // execution and returns the target every later session appends to its launch request.
 func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
+	if err := p.Sandbox.ValidateMounts(); err != nil {
+		return nil, fmt.Errorf("worker runner: validate shared node container mounts: %w", err)
+	}
 	workHarnessDir, qcHarnessDir, err := prepareNodeHarnessDirs(ctx, p)
 	if err != nil {
 		return nil, err
