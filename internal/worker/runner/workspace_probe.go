@@ -36,6 +36,7 @@ type GitWorkspaceProbeConfig struct {
 	ArtifactsDir      string
 	BaseSHA           string
 	WritablePaths     []string
+	EphemeralPaths    []string
 	ForbiddenPrefixes []string
 }
 
@@ -49,6 +50,7 @@ type GitWorkspaceProbe struct {
 // cannot change fingerprint eligibility mid-session.
 func NewGitWorkspaceProbe(cfg GitWorkspaceProbeConfig) *GitWorkspaceProbe {
 	cfg.WritablePaths = cloneProbeStrings(cfg.WritablePaths)
+	cfg.EphemeralPaths = cloneProbeStrings(cfg.EphemeralPaths)
 	cfg.ForbiddenPrefixes = cloneProbeStrings(cfg.ForbiddenPrefixes)
 	return &GitWorkspaceProbe{cfg: cfg}
 }
@@ -129,6 +131,11 @@ func collectWorktreeEntries(ctx context.Context, cfg GitWorkspaceProbeConfig) (h
 			return "", nil, nil, statusErr
 		}
 		return "", nil, nil, errProbeWorkspaceUnavailable
+	}
+	if len(cfg.EphemeralPaths) > 0 {
+		if err := validateSofaEphemeralRoots(cfg.WorkDir, cfg.EphemeralPaths); err != nil {
+			return "", nil, nil, err
+		}
 	}
 	parsed, parseErr := parseProbeStatus(statusOut)
 	if parseErr != nil {
@@ -220,7 +227,7 @@ func isEligibleWorkspacePath(rel string, cfg GitWorkspaceProbeConfig) bool {
 	if rel == ".sofa" || strings.HasPrefix(rel, ".sofa/") {
 		return false
 	}
-	unauthorized := git.FindUnauthorizedPathsWithForbidden([]git.ChangedPath{{Path: rel}}, cfg.WritablePaths, cfg.ForbiddenPrefixes)
+	unauthorized := git.FindUnauthorizedPathsWithForbiddenAndEphemeral([]git.ChangedPath{{Path: rel}}, cfg.WritablePaths, cfg.ForbiddenPrefixes, cfg.EphemeralPaths)
 	return len(unauthorized) == 0
 }
 

@@ -24,6 +24,11 @@ import (
 )
 
 func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
+	if len(s.req.Worker.EphemeralWritablePaths) > 0 {
+		if err := validateSofaEphemeralRoots(s.workWorkspaceDir, s.req.Worker.EphemeralWritablePaths); err != nil {
+			return nil, err
+		}
+	}
 	effectiveSysPrompt, turnPrompt := s.workTurnPrompts()
 	stageRoot, containerRoot := s.workSkillsRoots()
 	skills, err := prepareSessionSkills(sessionSkillsInput{
@@ -86,26 +91,27 @@ func (s *runState) workSkillsRoots() (string, string) {
 
 func (s *runState) workMountLayout(skills preparedSessionSkills) sandboxruntime.SessionMountLayout {
 	return sandboxruntime.SessionMountLayout{
-		Brand:             brand.DefaultSofa(),
-		Sandbox:           s.cfg.workSandbox,
-		HostOS:            s.cfg.hostOS,
-		ContainerRoot:     brand.DefaultSofa().ContainerRootDir,
-		ForAgentSession:   true,
-		Entrypoint:        "/.sofa/harness/sofa-harness-" + s.cfg.workHarness.Name,
-		WorkingDir:        ".",
-		HostWorkspaceDir:  s.workWorkspaceDir,
-		ReadOnlyWorkspace: false,
-		WritablePaths:     append([]string(nil), s.req.Worker.WritablePaths...),
-		BundleDir:         s.req.BundleDir,
-		SkillsDir:         skills.HostSkillsDir,
-		ImportsDir:        s.roots.importsDir,
-		ArtifactsDir:      s.roots.artifactsDir,
-		ReadOnlyArtifacts: false,
-		ToolsDir:          s.roots.workToolsDir,
-		SessionStoreDir:   s.roots.workStoreDir,
-		ToolIPCDir:        s.roots.workToolIPCDir,
-		ExtraMounts:       qcReprosExtraMountsFor(s.roots.qcReprosDir, true, s.usesDualRootNodeContainer()),
-		AllocatedDevices:  s.req.AllocatedDevices,
+		Brand:                  brand.DefaultSofa(),
+		Sandbox:                s.cfg.workSandbox,
+		HostOS:                 s.cfg.hostOS,
+		ContainerRoot:          brand.DefaultSofa().ContainerRootDir,
+		ForAgentSession:        true,
+		Entrypoint:             "/.sofa/harness/sofa-harness-" + s.cfg.workHarness.Name,
+		WorkingDir:             ".",
+		HostWorkspaceDir:       s.workWorkspaceDir,
+		ReadOnlyWorkspace:      false,
+		WritablePaths:          append([]string(nil), s.req.Worker.WritablePaths...),
+		EphemeralWritablePaths: append([]string(nil), s.req.Worker.EphemeralWritablePaths...),
+		BundleDir:              s.req.BundleDir,
+		SkillsDir:              skills.HostSkillsDir,
+		ImportsDir:             s.roots.importsDir,
+		ArtifactsDir:           s.roots.artifactsDir,
+		ReadOnlyArtifacts:      false,
+		ToolsDir:               s.roots.workToolsDir,
+		SessionStoreDir:        s.roots.workStoreDir,
+		ToolIPCDir:             s.roots.workToolIPCDir,
+		ExtraMounts:            qcReprosExtraMountsFor(s.roots.qcReprosDir, true, s.usesDualRootNodeContainer()),
+		AllocatedDevices:       s.req.AllocatedDevices,
 	}
 }
 
@@ -325,6 +331,7 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 			syncVerdictState:    p.SyncVerdictState,
 			recoverUnauthorized: p.RecoverUnauthorized,
 			writablePaths:       p.Req.Worker.WritablePaths,
+			ephemeralPaths:      p.Req.Worker.EphemeralWritablePaths,
 			forbiddenPrefixes:   p.ForbiddenPrefixes,
 			onCheckpoint:        p.CheckpointFn,
 		},

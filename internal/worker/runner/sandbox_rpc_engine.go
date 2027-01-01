@@ -465,6 +465,11 @@ func (e *sandboxRPCEngine) RunCommands(
 	ctx context.Context,
 	spec sandboxruntime.CommandBatchSpec,
 ) (*sandboxruntime.CommandFailure, error) {
+	if len(spec.EphemeralWritablePaths) > 0 && strings.TrimSpace(spec.HostWorkspaceDir) != "" {
+		if err := validateSofaEphemeralRoots(spec.HostWorkspaceDir, spec.EphemeralWritablePaths); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case spec.ContainerName != "":
 		return e.runCommandsLongLived(ctx, spec)
@@ -812,10 +817,11 @@ type rpcWorktreeEntry struct {
 }
 
 type rpcWorktreeGuard struct {
-	git       sandboxruntime.GitAdapter
-	workspace string
-	pre       map[string]rpcWorktreeEntry
-	preDirs   map[string]struct{}
+	git            sandboxruntime.GitAdapter
+	workspace      string
+	ephemeralPaths []string
+	pre            map[string]rpcWorktreeEntry
+	preDirs        map[string]struct{}
 }
 
 func (e *sandboxRPCEngine) newCommandGuard(
@@ -827,30 +833,46 @@ func (e *sandboxRPCEngine) newCommandGuard(
 	if !honor || !cmd.RequireCleanWorktree {
 		return nil, nil
 	}
-	return newRPCWorktreeGuard(ctx, e.gitAdapter, spec.HostWorkspaceDir)
+	return newRPCWorktreeGuardWithEphemeral(ctx, e.gitAdapter, spec.HostWorkspaceDir, spec.EphemeralWritablePaths)
 }
 
 func newRPCWorktreeGuard(ctx context.Context, git sandboxruntime.GitAdapter, workspace string) (*rpcWorktreeGuard, error) {
+	return newRPCWorktreeGuardWithEphemeral(ctx, git, workspace, nil)
+}
+
+func newRPCWorktreeGuardWithEphemeral(
+	ctx context.Context,
+	git sandboxruntime.GitAdapter,
+	workspace string,
+	ephemeralGlobs []string,
+) (*rpcWorktreeGuard, error) {
 	if git == nil {
 		return nil, errors.New("require_clean_worktree requires a git adapter")
 	}
 	if strings.TrimSpace(workspace) == "" {
 		return nil, errors.New("require_clean_worktree requires a host workspace directory")
 	}
+	if len(ephemeralGlobs) > 0 {
+		if err := validateSofaEphemeralRoots(workspace, ephemeralGlobs); err != nil {
+			return nil, err
+		}
+	}
 	changed, err := git.StatusPaths(ctx, workspace)
 	if err != nil {
 		return nil, err
 	}
+	changed = filterSofaEphemeralChangedPaths(changed, ephemeralGlobs)
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root %q: %w", workspace, err)
 	}
 	defer func() { _ = root.Close() }()
 	guard := &rpcWorktreeGuard{
-		git:       git,
-		workspace: workspace,
-		pre:       make(map[string]rpcWorktreeEntry, len(changed)),
-		preDirs:   make(map[string]struct{}),
+		git:            git,
+		workspace:      workspace,
+		ephemeralPaths: append([]string(nil), ephemeralGlobs...),
+		pre:            make(map[string]rpcWorktreeEntry, len(changed)),
+		preDirs:        make(map[string]struct{}),
 	}
 	for _, changedPath := range changed {
 		if err := guard.captureEntry(root, changedPath.Path); err != nil {
@@ -988,6 +1010,7 @@ func (g *rpcWorktreeGuard) finish(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	changed = filterSofaEphemeralChangedPaths(changed, g.ephemeralPaths)
 	dirty := make(map[string]struct{}, len(g.pre))
 	restore, err := g.changedPreEntries(dirty)
 	if err != nil {

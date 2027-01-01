@@ -88,7 +88,7 @@ func (r *WorkerRunner) runWorkPhase(ctx context.Context, st *runState) (NodeOutc
 }
 
 func (r *WorkerRunner) handleWorkAttemptError(ctx context.Context, st *runState, workErr error) (NodeOutcome, loopAction, error) {
-	if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
+	if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.req.Worker.EphemeralWritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
 		outcome, failErr := failedOutcome(rbErr)
 		return outcome, loopReturn, failErr
 	}
@@ -150,7 +150,7 @@ func (r *WorkerRunner) handleSpecialWorkOutcome(ctx context.Context, st *runStat
 		if !found {
 			return NodeOutcome{Status: StatusFailed, FailureReason: "agent escalated without matching fallback"}, true, nil
 		}
-		if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
+		if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.req.Worker.EphemeralWritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
 			outcome, failErr := failedOutcome(rbErr)
 			return outcome, true, failErr
 		}
@@ -180,13 +180,19 @@ func (r *WorkerRunner) verifyWorkFreeze(ctx context.Context, st *runState) (Node
 		outcome, failErr := failedOutcome(syncErr)
 		return outcome, loopReturn, failErr
 	}
+	if len(st.req.Worker.EphemeralWritablePaths) > 0 {
+		if err := validateSofaEphemeralRoots(st.roots.workspaceDir, st.req.Worker.EphemeralWritablePaths); err != nil {
+			outcome, failErr := failedOutcome(err)
+			return outcome, loopReturn, failErr
+		}
+	}
 	changed, err := r.deps.GitAdapter.StatusPaths(ctx, st.roots.workspaceDir)
 	if err != nil {
 		outcome, failErr := failedOutcome(err)
 		return outcome, loopReturn, failErr
 	}
 	unauth := git.FilterTrustedGitignore(
-		git.FindUnauthorizedPathsWithForbidden(changed, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes),
+		git.FindUnauthorizedPathsWithForbiddenAndEphemeral(changed, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes, st.req.Worker.EphemeralWritablePaths),
 		st.roots.workspaceDir)
 	if len(unauth) == 0 {
 		return NodeOutcome{}, loopNext, nil
@@ -263,7 +269,7 @@ func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (No
 	}
 	st.gatekeeperAttempt++
 	st.emitGatekeeper(harnessruntime.EventVerifierStart, st.gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(qc.Gatekeepers)))
-	testedTree := r.captureGatekeeperTestedTree(ctx, st.qcWorkspaceDir)
+	testedTree := r.captureGatekeeperTestedTreeExcluding(ctx, st.qcWorkspaceDir, st.req.Worker.EphemeralWritablePaths)
 	results, gkFail, gkErr, phaseErr := r.executeGatekeepers(ctx, st)
 	if phaseErr != nil {
 		outcome, failErr := failedOutcome(phaseErr)
@@ -292,17 +298,18 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 			return nil, nil, nil, reprosGuardErr
 		}
 		gkFail, gkErr = RunGatekeepers(ctx, r.sandboxEngine(), GatekeeperRunSpec{
-			Sandbox:               st.cfg.qcSandbox,
-			HostWorkspaceDir:      st.qcWorkspaceDir,
-			BundleDir:             st.req.BundleDir,
-			ImportsDir:            st.qcImportsDir,
-			ArtifactsDir:          st.qcArtifactsDir,
-			HostOS:                st.cfg.hostOS,
-			NestingStorageVolume:  "",
-			NestingEnv:            nestingEnv,
-			ExistingContainerName: nodeContainerName(st.nodeContainer),
-			AllocatedDevices:      st.req.AllocatedDevices,
-			Results:               &roundResults,
+			Sandbox:                st.cfg.qcSandbox,
+			HostWorkspaceDir:       st.qcWorkspaceDir,
+			BundleDir:              st.req.BundleDir,
+			ImportsDir:             st.qcImportsDir,
+			ArtifactsDir:           st.qcArtifactsDir,
+			HostOS:                 st.cfg.hostOS,
+			NestingStorageVolume:   "",
+			NestingEnv:             nestingEnv,
+			ExistingContainerName:  nodeContainerName(st.nodeContainer),
+			AllocatedDevices:       st.req.AllocatedDevices,
+			EphemeralWritablePaths: st.req.Worker.EphemeralWritablePaths,
+			Results:                &roundResults,
 		}, []workerspec.GatekeeperConfig{gatekeeper})
 		if st.nodeContainer != nil {
 			r.reapNodeContainerProcesses(st.req)

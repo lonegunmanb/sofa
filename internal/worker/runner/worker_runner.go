@@ -885,6 +885,7 @@ type workerControlHooks struct {
 	gitAdapter        git.Adapter
 	workspaceDir      string
 	writablePaths     []string
+	ephemeralPaths    []string
 	forbiddenPrefixes []string
 	onCheckpoint      func(context.Context, session.DiaryInput) (checkpoint.CheckpointRecord, error)
 	// syncVerdictState mirrors the untrusted Work worktree into workspaceDir before a verdict is
@@ -945,6 +946,11 @@ func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([
 			return nil, err
 		}
 	}
+	if len(h.ephemeralPaths) > 0 {
+		if err := validateSofaEphemeralRoots(h.workspaceDir, h.ephemeralPaths); err != nil {
+			return nil, err
+		}
+	}
 	// Both sofa_checkpoint and sofa_complete_work pass through here, so the pre-stage limits are
 	// enforced on the same trusted state a checkpoint would commit. The guard runs before
 	// StatusPaths so an oversized workspace is reported as a remediable, typed error.
@@ -958,7 +964,7 @@ func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([
 		return nil, err
 	}
 	unauth := git.FilterTrustedGitignore(
-		git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes),
+		git.FindUnauthorizedPathsWithForbiddenAndEphemeral(changed, h.writablePaths, h.forbiddenPrefixes, h.ephemeralPaths),
 		h.workspaceDir)
 	if len(unauth) > 0 && h.recoverUnauthorized != nil {
 		// Rejecting the tool call alone would leave the mirrored write in the trusted repo; the two
@@ -997,22 +1003,27 @@ func (r *WorkerRunner) resolvePhasePlatforms(ctx context.Context, req NodeExecut
 // paths. With nesting it first mirrors the untrusted work tree into the trusted repo, then re-applies
 // the authorization gate there and reverts every offending path in BOTH trees; a privileged
 // container must not be able to leave a rejected write behind in either directory.
-func (r *WorkerRunner) rollbackUnauthorizedState(ctx context.Context, n *nestingWorkspace, workspaceDir string, writablePaths []string, forbiddenPrefixes []string) error {
+func (r *WorkerRunner) rollbackUnauthorizedState(ctx context.Context, n *nestingWorkspace, workspaceDir string, writablePaths, ephemeralPaths []string, forbiddenPrefixes []string) error {
 	if err := n.SyncWorktree(ctx); err != nil {
 		return err
 	}
-	if writablePaths == nil && len(forbiddenPrefixes) == 0 {
-		return nil
-	}
 	if _, err := os.Stat(workspaceDir); err != nil {
 		return nil //nolint:nilerr // a missing workspace has no unauthorized state to roll back
+	}
+	if len(ephemeralPaths) > 0 {
+		if err := validateSofaEphemeralRoots(workspaceDir, ephemeralPaths); err != nil {
+			return err
+		}
+	}
+	if writablePaths == nil && len(forbiddenPrefixes) == 0 {
+		return nil
 	}
 	changed, err := r.deps.GitAdapter.StatusPaths(ctx, workspaceDir)
 	if err != nil {
 		return err
 	}
 	unauth := git.FilterTrustedGitignore(
-		git.FindUnauthorizedPathsWithForbidden(changed, writablePaths, forbiddenPrefixes),
+		git.FindUnauthorizedPathsWithForbiddenAndEphemeral(changed, writablePaths, forbiddenPrefixes, ephemeralPaths),
 		workspaceDir)
 	if len(unauth) == 0 {
 		return nil

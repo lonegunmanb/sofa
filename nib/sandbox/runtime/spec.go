@@ -228,15 +228,19 @@ type SessionMountLayout struct {
 	HostWorkspaceDir  string
 	ReadOnlyWorkspace bool
 	WritablePaths     []string
-	BundleDir         string
-	SkillsDir         string
-	ImportsDir        string
-	ArtifactsDir      string
-	ReadOnlyArtifacts bool
-	ToolsDir          string
-	HarnessDir        string
-	SessionStoreDir   string
-	PluginSocketDir   string
+	// EphemeralWritablePaths are workspace-relative write grants for attempt-local artifacts
+	// (caches, dependency trees) that are mounted writable but excluded from persistent Git
+	// staging, unauthorized checks, and require_clean_worktree snapshots.
+	EphemeralWritablePaths []string
+	BundleDir              string
+	SkillsDir              string
+	ImportsDir             string
+	ArtifactsDir           string
+	ReadOnlyArtifacts      bool
+	ToolsDir               string
+	HarnessDir             string
+	SessionStoreDir        string
+	PluginSocketDir        string
 	// LLMProxySocketPath, LLMProxyToken, and LLMProxyUpstreamHost configure the optional
 	// per-Attempt host UDS model egress gateway. All three are set together or all three
 	// are empty; the socket is mounted read-only at ContainerLLMProxySocketPath.
@@ -432,10 +436,12 @@ type ManagedContainerSpec struct {
 	Entrypoint        string // empty defaults to "/bin/sh"
 	ReadOnlyWorkspace bool
 	WritablePaths     []string
-	ContainerRoot     string // empty defaults to DefaultContainerRoot ("/.nib"); sofa passes "/.sofa"
-	HomeDir           string // empty defaults to DefaultContainerHomeDir ("/tmp/nib-home")
-	PluginSocketDir   string // used on non-isolated Linux containers when !PublishPluginPort
-	SystemMounts      []BindMount
+	// EphemeralWritablePaths are mounted writable under /workspace but never persisted.
+	EphemeralWritablePaths []string
+	ContainerRoot          string // empty defaults to DefaultContainerRoot ("/.nib"); sofa passes "/.sofa"
+	HomeDir                string // empty defaults to DefaultContainerHomeDir ("/tmp/nib-home")
+	PluginSocketDir        string // used on non-isolated Linux containers when !PublishPluginPort
+	SystemMounts           []BindMount
 	// DualRootLayout explicitly selects the dual security-domain root layout. When true,
 	// SystemMounts must include one read-only mount at <ContainerRoot>/ro and one read-write mount
 	// at <ContainerRoot>/rw; the generic path never infers this mode from bind targets.
@@ -700,9 +706,12 @@ type CommandSpec struct {
 
 // CommandBatchSpec configures the container environment and mounts for RunCommands.
 type CommandBatchSpec struct {
-	Sandbox          sandboxspec.SandboxConfig
-	Commands         []CommandSpec
-	HostWorkspaceDir string
+	Sandbox sandboxspec.SandboxConfig
+	// EphemeralWritablePaths are workspace-relative write grants excluded from
+	// require_clean_worktree snapshots and persistent staging.
+	EphemeralWritablePaths []string
+	Commands               []CommandSpec
+	HostWorkspaceDir       string
 	// ContainerName, when non-empty, makes RunCommands execute every command inside the
 	// already-running node container instead of starting one short-lived container per command.
 	ContainerName string
@@ -805,6 +814,44 @@ type VolumeManager interface {
 //     top-level directories (auto-creating missing directories safely) and existing root files;
 //     falls back to /workspace:rw + /workspace/.git:ro for root-level wildcards or missing root files.
 func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writablePaths []string) ([]BindMount, error) {
+	return ComputeWorkspaceMountsWithEphemeral(hostWorkspace, readOnlyWorkspace, writablePaths, nil)
+}
+
+// ComputeWorkspaceMountsWithEphemeral calculates workspace mounts while keeping persistent
+// writable_paths and ephemeral_writable_paths as independent scopes. Each ephemeral glob is
+// narrowed to its deepest literal root (for example web/node_modules/** mounts only
+// /workspace/web/node_modules:rw), leaving the workspace and sibling directories read-only.
+// Ephemeral roots are validated fail-closed against traversal and symlink escapes.
+func ComputeWorkspaceMountsWithEphemeral(
+	hostWorkspace string,
+	readOnlyWorkspace bool,
+	writablePaths, ephemeralPaths []string,
+) ([]BindMount, error) {
+	return ComputeWorkspaceMountsWithEphemeralWithControlDirs(
+		hostWorkspace, readOnlyWorkspace, writablePaths, ephemeralPaths, ReservedControlDirNames(brand.Config{}),
+	)
+}
+
+// ComputeWorkspaceMountsWithEphemeralForBrand is ComputeWorkspaceMountsWithEphemeral using the
+// active brand's reserved control directories.
+func ComputeWorkspaceMountsWithEphemeralForBrand(
+	hostWorkspace string,
+	readOnlyWorkspace bool,
+	writablePaths, ephemeralPaths []string,
+	cfg brand.Config,
+) ([]BindMount, error) {
+	return ComputeWorkspaceMountsWithEphemeralWithControlDirs(
+		hostWorkspace, readOnlyWorkspace, writablePaths, ephemeralPaths, ReservedControlDirNames(cfg),
+	)
+}
+
+// ComputeWorkspaceMountsWithEphemeralWithControlDirs is ComputeWorkspaceMountsWithEphemeral with
+// an explicit reserved control-directory deny-list.
+func ComputeWorkspaceMountsWithEphemeralWithControlDirs(
+	hostWorkspace string,
+	readOnlyWorkspace bool,
+	writablePaths, ephemeralPaths, controlDirs []string,
+) ([]BindMount, error) {
 	absWorkspace, err := resolveWorkspaceMountRoot(hostWorkspace)
 	if err != nil {
 		return nil, err
@@ -813,8 +860,21 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 	if err != nil {
 		return nil, err
 	}
-
+	normalizedEphemeral, err := validateAndNormalizeEphemeralWritablePathsWithControlDirs(ephemeralPaths, controlDirs)
+	if err != nil {
+		return nil, err
+	}
 	if readOnlyWorkspace {
+		if len(normalizedEphemeral) > 0 {
+			root, err := os.OpenRoot(absWorkspace)
+			if err != nil {
+				return nil, fmt.Errorf("open workspace root %q: %w", absWorkspace, err)
+			}
+			defer func() { _ = root.Close() }()
+			if err := validateExistingEphemeralRoots(root, normalizedEphemeral); err != nil {
+				return nil, err
+			}
+		}
 		return []BindMount{{
 			Source:   absWorkspace,
 			Target:   DefaultContainerWorkingDir,
@@ -827,14 +887,45 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 		return nil, err
 	}
 	if writablePaths == nil {
+		if len(normalizedEphemeral) > 0 {
+			root, err := os.OpenRoot(absWorkspace)
+			if err != nil {
+				return nil, fmt.Errorf("open workspace root %q: %w", absWorkspace, err)
+			}
+			defer func() { _ = root.Close() }()
+			if err := validateExistingEphemeralRoots(root, normalizedEphemeral); err != nil {
+				return nil, err
+			}
+		}
 		return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
 	}
 	if len(normalizedGlobs) == 0 {
-		return []BindMount{{
+		if len(normalizedEphemeral) == 0 {
+			return []BindMount{{
+				Source:   absWorkspace,
+				Target:   DefaultContainerWorkingDir,
+				ReadOnly: true,
+			}}, nil
+		}
+		root, err := os.OpenRoot(absWorkspace)
+		if err != nil {
+			return nil, fmt.Errorf("open workspace root %q: %w", absWorkspace, err)
+		}
+		defer func() { _ = root.Close() }()
+		ephemeralSubMounts, fallbackFull, err := computeEphemeralSubMounts(root, absWorkspace, normalizedEphemeral)
+		if err != nil {
+			return nil, err
+		}
+		if fallbackFull {
+			return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
+		}
+		mounts := []BindMount{{
 			Source:   absWorkspace,
 			Target:   DefaultContainerWorkingDir,
 			ReadOnly: true,
-		}}, nil
+		}}
+		mounts = append(mounts, ephemeralSubMounts...)
+		return mounts, nil
 	}
 
 	root, err := os.OpenRoot(absWorkspace)
@@ -842,22 +933,32 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 		return nil, fmt.Errorf("open workspace root %q: %w", absWorkspace, err)
 	}
 	defer func() { _ = root.Close() }()
-
 	subMounts, fallbackFull, err := computeWorkspaceSubMounts(root, absWorkspace, normalizedGlobs)
 	if err != nil {
 		return nil, err
 	}
 	if fallbackFull {
+		if err := validateExistingEphemeralRoots(root, normalizedEphemeral); err != nil {
+			return nil, err
+		}
+		return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
+	}
+	ephemeralSubMounts, ephemeralFallback, err := computeEphemeralSubMounts(root, absWorkspace, normalizedEphemeral)
+	if err != nil {
+		return nil, err
+	}
+	if ephemeralFallback {
 		return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
 	}
 
-	mounts := make([]BindMount, 0, 2+len(subMounts))
+	mounts := make([]BindMount, 0, 2+len(subMounts)+len(ephemeralSubMounts))
 	mounts = append(mounts, BindMount{
 		Source:   absWorkspace,
 		Target:   DefaultContainerWorkingDir,
 		ReadOnly: true,
 	})
 	mounts = append(mounts, subMounts...)
+	mounts = appendDeduplicatedMounts(mounts, ephemeralSubMounts)
 	if gitExists {
 		mounts = append(mounts, BindMount{
 			Source:   gitPath,
@@ -866,6 +967,24 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 		})
 	}
 	return mounts, nil
+}
+
+func appendDeduplicatedMounts(base, extra []BindMount) []BindMount {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]struct{}, len(base))
+	for _, mount := range base {
+		seen[mount.Target] = struct{}{}
+	}
+	for _, mount := range extra {
+		if _, duplicate := seen[mount.Target]; duplicate {
+			continue
+		}
+		seen[mount.Target] = struct{}{}
+		base = append(base, mount)
+	}
+	return base
 }
 
 func resolveWorkspaceMountRoot(hostWorkspace string) (string, error) {
@@ -1131,7 +1250,13 @@ func prepareRunArgsContext(
 		return ContainerBackend{}, "", nil, err
 	}
 
-	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	workspaceMounts, err := ComputeWorkspaceMountsWithEphemeralForBrand(
+		layout.HostWorkspaceDir,
+		layout.ReadOnlyWorkspace,
+		layout.WritablePaths,
+		layout.EphemeralWritablePaths,
+		layout.Brand,
+	)
 	if err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
@@ -1617,6 +1742,233 @@ func validateAndNormalizeWritablePaths(writablePaths []string) ([]string, error)
 		out = append(out, cleaned)
 	}
 	return out, nil
+}
+
+func validateAndNormalizeEphemeralWritablePaths(ephemeralPaths []string) ([]string, error) {
+	return validateAndNormalizeEphemeralWritablePathsWithControlDirs(
+		ephemeralPaths, ReservedControlDirNames(brand.Config{}),
+	)
+}
+
+func validateAndNormalizeEphemeralWritablePathsForBrand(ephemeralPaths []string, cfg brand.Config) ([]string, error) {
+	return validateAndNormalizeEphemeralWritablePathsWithControlDirs(
+		ephemeralPaths, ReservedControlDirNames(cfg),
+	)
+}
+
+func validateAndNormalizeEphemeralWritablePathsWithControlDirs(ephemeralPaths, controlDirs []string) ([]string, error) {
+	if ephemeralPaths == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(ephemeralPaths))
+	for _, raw := range ephemeralPaths {
+		if strings.TrimSpace(raw) == "" {
+			return nil, errors.New("ephemeral_writable_paths entry must not be empty")
+		}
+		if strings.ContainsRune(raw, 0) {
+			return nil, fmt.Errorf("ephemeral_writable_paths entry %q must not contain NUL", raw)
+		}
+		for _, r := range raw {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("ephemeral_writable_paths entry %q must not contain control characters", raw)
+			}
+		}
+		if strings.Contains(raw, `\`) {
+			return nil, fmt.Errorf("ephemeral_writable_paths entry %q must use '/' separators", raw)
+		}
+		if strings.HasPrefix(raw, "/") || (len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':') {
+			return nil, fmt.Errorf("ephemeral_writable_paths entry %q must be relative to workspace", raw)
+		}
+		for _, segment := range strings.Split(raw, "/") {
+			if segment == ".." {
+				return nil, fmt.Errorf("ephemeral_writable_paths entry %q must not contain '..' traversal", raw)
+			}
+		}
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasSuffix(trimmed, "/") {
+			trimmed += "**"
+		}
+		cleaned := path.Clean(trimmed)
+		cleaned = strings.TrimPrefix(cleaned, "./")
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+			return nil, fmt.Errorf("ephemeral_writable_paths entry %q must stay inside workspace", raw)
+		}
+		for _, segment := range strings.Split(cleaned, "/") {
+			if pathTouchesControlDir(segment, controlDirs) {
+				return nil, fmt.Errorf("ephemeral_writable_paths entry %q must not target reserved control paths", raw)
+			}
+		}
+		out = append(out, cleaned)
+	}
+	return out, nil
+}
+
+func ephemeralLiteralRoot(pattern string) (literal string, mustBeDir, rootWildcard bool) {
+	segments := strings.Split(pattern, "/")
+	literalSegments := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		if hasGlobMeta(segment) {
+			if len(literalSegments) == 0 {
+				return "", false, true
+			}
+			return strings.Join(literalSegments, "/"), true, false
+		}
+		literalSegments = append(literalSegments, segment)
+	}
+	return strings.Join(literalSegments, "/"), false, false
+}
+
+func computeEphemeralSubMounts(
+	root *os.Root,
+	absWorkspace string,
+	patterns []string,
+) ([]BindMount, bool, error) {
+	if len(patterns) == 0 {
+		return nil, false, nil
+	}
+	builder := &workspaceSubMountBuilder{
+		root:    root,
+		absRoot: absWorkspace,
+		seen:    make(map[string]struct{}),
+	}
+	for _, pattern := range patterns {
+		literal, mustBeDir, rootWildcard := ephemeralLiteralRoot(pattern)
+		if rootWildcard {
+			return nil, true, nil
+		}
+		hostRel, err := prepareEphemeralMountRoot(root, literal, mustBeDir)
+		if err != nil {
+			return nil, false, err
+		}
+		builder.add(hostRel)
+	}
+	return builder.mounts, false, nil
+}
+
+func validateExistingEphemeralRoots(root *os.Root, patterns []string) error {
+	for _, pattern := range patterns {
+		literal, mustBeDir, rootWildcard := ephemeralLiteralRoot(pattern)
+		if rootWildcard {
+			continue
+		}
+		if err := inspectEphemeralRoot(root, literal, mustBeDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateEphemeralRoots validates ephemeral_writable_paths against hostWorkspace and fails
+// closed when any existing literal root, existing prefix, or parent component is a symlink or a
+// non-directory. Missing roots are allowed because the mount planner creates the literal directory.
+// It is shared by host/Podman require_clean_worktree guards and RPC worktree guards so a symlink
+// escape can never be silently treated as an ephemeral write.
+func ValidateEphemeralRoots(hostWorkspace string, ephemeralPaths []string) error {
+	return ValidateEphemeralRootsWithControlDirs(
+		hostWorkspace, ephemeralPaths, ReservedControlDirNames(brand.Config{}),
+	)
+}
+
+// ValidateEphemeralRootsForBrand validates ephemeral_writable_paths using the active brand's
+// reserved control directories.
+func ValidateEphemeralRootsForBrand(hostWorkspace string, ephemeralPaths []string, cfg brand.Config) error {
+	return ValidateEphemeralRootsWithControlDirs(hostWorkspace, ephemeralPaths, ReservedControlDirNames(cfg))
+}
+
+// ValidateEphemeralRootsWithControlDirs validates ephemeral_writable_paths using an explicit
+// reserved control-directory deny-list.
+func ValidateEphemeralRootsWithControlDirs(hostWorkspace string, ephemeralPaths, controlDirs []string) error {
+	absWorkspace, err := resolveWorkspaceMountRoot(hostWorkspace)
+	if err != nil {
+		return err
+	}
+	normalized, err := validateAndNormalizeEphemeralWritablePathsWithControlDirs(ephemeralPaths, controlDirs)
+	if err != nil {
+		return err
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(absWorkspace)
+	if err != nil {
+		return fmt.Errorf("open workspace root %q: %w", absWorkspace, err)
+	}
+	defer func() { _ = root.Close() }()
+	return validateExistingEphemeralRoots(root, normalized)
+}
+
+func inspectEphemeralRoot(root *os.Root, literal string, mustBeDir bool) error {
+	parts := strings.Split(literal, "/")
+	for index := range parts {
+		prefix := strings.Join(parts[:index+1], "/")
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("inspect ephemeral_writable_paths root %q: %w", prefix, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("ephemeral_writable_paths root %q must not be a symlink", prefix)
+		}
+		if index < len(parts)-1 && !info.IsDir() {
+			return fmt.Errorf("ephemeral_writable_paths prefix %q is not a directory", prefix)
+		}
+		if index == len(parts)-1 && mustBeDir && !info.IsDir() {
+			return fmt.Errorf("ephemeral_writable_paths root %q must be a directory", prefix)
+		}
+	}
+	return nil
+}
+
+func prepareEphemeralMountRoot(root *os.Root, literal string, mustBeDir bool) (string, error) {
+	parts := strings.Split(literal, "/")
+	existingPrefix := ""
+	for index := range parts {
+		prefix := strings.Join(parts[:index+1], "/")
+		info, err := root.Lstat(prefix)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("ephemeral_writable_paths root %q must not be a symlink", prefix)
+			}
+			if index < len(parts)-1 {
+				if !info.IsDir() {
+					return "", fmt.Errorf("ephemeral_writable_paths prefix %q is not a directory", prefix)
+				}
+				existingPrefix = prefix
+				continue
+			}
+			if mustBeDir && !info.IsDir() {
+				return "", fmt.Errorf("ephemeral_writable_paths root %q must be a directory", prefix)
+			}
+			return literal, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect ephemeral_writable_paths root %q: %w", prefix, err)
+		}
+		if mustBeDir {
+			if mkErr := root.MkdirAll(literal, 0o755); mkErr != nil {
+				return "", fmt.Errorf("create ephemeral_writable_paths root %q: %w", literal, mkErr)
+			}
+			return literal, nil
+		}
+		if existingPrefix != "" {
+			return existingPrefix, nil
+		}
+		first := parts[0]
+		if mkErr := root.MkdirAll(first, 0o755); mkErr != nil {
+			return "", fmt.Errorf("create ephemeral_writable_paths prefix %q: %w", first, mkErr)
+		}
+		firstInfo, statErr := root.Lstat(first)
+		if statErr != nil {
+			return "", fmt.Errorf("inspect ephemeral_writable_paths prefix %q: %w", first, statErr)
+		}
+		if firstInfo.Mode()&os.ModeSymlink != 0 || !firstInfo.IsDir() {
+			return "", fmt.Errorf("ephemeral_writable_paths prefix %q must be a real directory", first)
+		}
+		return first, nil
+	}
+	return literal, nil
 }
 
 func hasGlobMeta(seg string) bool {

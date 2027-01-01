@@ -414,6 +414,7 @@ worker "implement" {
   sandbox        = sandbox.go_env            # Root 单例时可省略；>=2 个时必填
   harness        = harness.antigravity       # Root 单例时可省略；>=2 个时必填（不可为 null）
   writable_paths = ["cmd/**", "internal/**", "go.mod", "go.sum"]
+  ephemeral_writable_paths = ["web/node_modules/**", ".cache/gcl/**"] # 可选：可写但不进入 Git/checkpoint 的临时路径
 
   model_provider          = model_provider.openrouter # Root 单例时可省略；显式写 null 可豁免继承、走 harness 原生认证
   model                   = var.model
@@ -513,6 +514,12 @@ worker "implement" {
 ```
 
 `checkpoint_every_tool_calls` 是跨回合累计的业务工具调用阈值，默认 `50`，必须是正整数；`checkpoint_interval` 是距上次成功 `sofa_checkpoint` 的墙钟时间阈值，默认 `"20m"`，必须是正时长。两者先到先得，任一触发后锁住非 `sofa_checkpoint` 工具；成功写入日记后两个阈值同时重置。`checkpoint_every_rounds` 仅为存量配置向后兼容保留：仅当上述两个新阈值都为零时，才回退到旧的回合/单回合工具调用逻辑。
+
+`ephemeral_writable_paths`（可选，`list(string)`，同样适用于 `dynamic_worker` / `serialized_worker` 元素对象）声明**尝试内临时可写**的工作区相对路径，用于依赖缓存、构建产物等不应提交的内容。它与 `writable_paths` 相互独立：省略时保持持久写作用域不变；声明后这些路径在 Work 沙箱中可写（deepest-literal-root 挂载），但严格排除在以下边界之外：
+
+- **Git 提交与 checkpoint 暂存**：`CommitAllAndPush` / `CommitAllAndPushExcluding` 只暂存持久路径，既有已跟踪的临时路径修改与新生成的临时文件都不会进入 commit tree 或 `sofa/ckpt/*`、`sofa/work/*` 分支；基线无持久变更时 checkpoint 仍返回未提交。
+- **未授权路径检查与 `require_clean_worktree`**：`post-freeze`、`ValidateWorkspaceForHandoff`、rollback、workspace probe、gatekeeper 与 gatekeeper `require_clean_worktree = true` 快照都会忽略 `ephemeral_writable_paths` 命中项，但普通越界改动仍会被拒绝并回滚。
+- **入口安全（fail closed）**：条目必须是工作区相对 POSIX 路径，拒绝空值、NUL/控制字符、反斜杠、绝对路径、`..` 穿越以及 `.git` / `.sofa` / `.nib` 控制目录；沙箱挂载与会话写入前会逐级 `Lstat` 校验，任何已存在组件为符号链接或父级不是真实目录都会立即报错，绝不跟随到工作区之外。只读角色（`qc` / `qc-negotiation` / Sidecar Ask）不获得临时写权限。
 
 `worker`（含 `dynamic_worker` / `serialized_worker` 元素对象，字段与顶层 `worker` 1:1 对齐）新增三个可选的上下文窗口与只读预算属性；三项均须为正整数，省略或显式 `null` 时计划值为 `0`（表示未显式覆盖、由运行时按平台默认策略决定），显式 `0`、负数、小数或非数字在 Plan/Apply 解码期报错 `<attr> must be a positive integer`：
 

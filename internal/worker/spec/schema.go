@@ -58,55 +58,60 @@ func (u ToolUse) Clone() ToolUse {
 }
 
 type Config struct {
-	Upstream              cty.Value
-	UpstreamExpr          string
-	UpstreamURL           string
-	UpstreamRef           string
-	UpstreamSHA           string
-	SourceURL             string
-	Sandbox               cty.Value
-	Harness               cty.Value
-	ModelProvider         cty.Value
-	Model                 string
-	Profile               string
-	ReasoningEffort       string
-	SystemPrompt          cty.Value
-	Prompt                cty.Value
-	WritablePaths         []string
-	Tolerations           []string
-	ContextWindow         int64
-	AutoCompactTokenLimit int64
-	ReadOnlyCallCap       int
-	CheckpointRounds      int
-	CheckpointToolCalls   int
-	CheckpointInterval    time.Duration
-	Permission            string
-	MaxProtocolAttempts   int
-	Timeout               *time.Duration
-	TimeoutRaw            string
-	Retry                 provider.RetryOverride
-	ToolIDs               []string
-	MCPToolIDs            []string
-	MCPResourceIDs        []string
-	TerminateToolID       string
-	ToolCallQuota         map[string]int
-	AllowedTools          []string
-	DisallowedTools       []string
-	SkillDirectories      []string
-	Skills                []string
-	DisabledSkills        []string
-	ToolUses              []ToolUse
-	Artifacts             map[string]Artifact
-	Imports               map[string]ImportArtifact
-	QC                    *QCConfig
-	Fallbacks             []FallbackConfig
-	DeferredExpression    string
-	After                 cty.Value
+	Upstream        cty.Value
+	UpstreamExpr    string
+	UpstreamURL     string
+	UpstreamRef     string
+	UpstreamSHA     string
+	SourceURL       string
+	Sandbox         cty.Value
+	Harness         cty.Value
+	ModelProvider   cty.Value
+	Model           string
+	Profile         string
+	ReasoningEffort string
+	SystemPrompt    cty.Value
+	Prompt          cty.Value
+	WritablePaths   []string
+	// EphemeralWritablePaths are workspace-relative write grants for attempt-local artifacts
+	// that are writable at runtime but excluded from persistent Git staging, unauthorized
+	// path checks, and require_clean_worktree snapshots.
+	EphemeralWritablePaths []string
+	Tolerations            []string
+	ContextWindow          int64
+	AutoCompactTokenLimit  int64
+	ReadOnlyCallCap        int
+	CheckpointRounds       int
+	CheckpointToolCalls    int
+	CheckpointInterval     time.Duration
+	Permission             string
+	MaxProtocolAttempts    int
+	Timeout                *time.Duration
+	TimeoutRaw             string
+	Retry                  provider.RetryOverride
+	ToolIDs                []string
+	MCPToolIDs             []string
+	MCPResourceIDs         []string
+	TerminateToolID        string
+	ToolCallQuota          map[string]int
+	AllowedTools           []string
+	DisallowedTools        []string
+	SkillDirectories       []string
+	Skills                 []string
+	DisabledSkills         []string
+	ToolUses               []ToolUse
+	Artifacts              map[string]Artifact
+	Imports                map[string]ImportArtifact
+	QC                     *QCConfig
+	Fallbacks              []FallbackConfig
+	DeferredExpression     string
+	After                  cty.Value
 }
 
 func (c Config) Clone() Config {
 	cloned := c //nolint:tmgocheck // slice fields are deep-cloned via element Clone; remaining pointer and cty fields are immutable plan handles
 	cloned.WritablePaths = slices.Clone(c.WritablePaths)
+	cloned.EphemeralWritablePaths = slices.Clone(c.EphemeralWritablePaths)
 	cloned.Tolerations = slices.Clone(c.Tolerations)
 	if c.Timeout != nil {
 		d := *c.Timeout
@@ -165,6 +170,7 @@ var (
 		"system_prompt":               {},
 		"prompt":                      {},
 		"writable_paths":              {},
+		"ephemeral_writable_paths":    {},
 		"tolerations":                 {},
 		"context_window":              {},
 		"auto_compact_token_limit":    {},
@@ -1110,6 +1116,14 @@ func (w *WorkerBlock) decodeCoreExecution(block *golden.HclBlock, ctx *hcl.EvalC
 	}
 	for _, candidate := range w.planned.WritablePaths {
 		if err := validateWorkspaceRelativePath(candidate, "writable_paths entry", true); err != nil {
+			return err
+		}
+	}
+	if w.planned.EphemeralWritablePaths, err = optionalKnownStringList(block, ctx, "ephemeral_writable_paths", scope, true); err != nil {
+		return err
+	}
+	for _, candidate := range w.planned.EphemeralWritablePaths {
+		if err := ValidateEphemeralWritablePath(candidate, "ephemeral_writable_paths entry"); err != nil {
 			return err
 		}
 	}

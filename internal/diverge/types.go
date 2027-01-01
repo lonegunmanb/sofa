@@ -58,6 +58,7 @@ var selfAttributeNames = []string{
 	"system_prompt",
 	"prompt",
 	"writable_paths",
+	"ephemeral_writable_paths",
 	"tolerations",
 	"tool_ids",
 	"mcp_tool_ids",

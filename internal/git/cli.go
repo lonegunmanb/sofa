@@ -780,6 +780,56 @@ func (a *CLIAdapter) stageAllPreservingExecutableModes(ctx context.Context, work
 	return err
 }
 
+func (a *CLIAdapter) stagePathsPreservingExecutableModes(
+	ctx context.Context,
+	workspaceDir string,
+	paths []string,
+	env, secrets []string,
+) error {
+	return a.stagePathsPreservingExecutableModesWithEphemeral(ctx, workspaceDir, paths, env, secrets, nil)
+}
+
+func (a *CLIAdapter) stagePathsPreservingExecutableModesWithEphemeral(
+	ctx context.Context,
+	workspaceDir string,
+	paths []string,
+	env, secrets, ephemeralGlobs []string,
+) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if err := a.validateWorkspaceLimits(ctx, workspaceDir, ephemeralGlobs); err != nil {
+		return err
+	}
+	executable, err := a.indexExecutablePaths(ctx, workspaceDir, env, secrets)
+	if err != nil {
+		return err
+	}
+	args := append([]string{"add", "-A", "--"}, paths...)
+	if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, args...); err != nil {
+		return err
+	}
+	if len(executable) == 0 {
+		return nil
+	}
+	cached, err := a.indexCachedPaths(ctx, workspaceDir, env, secrets)
+	if err != nil {
+		return err
+	}
+	existing := executable[:0]
+	for _, rel := range executable {
+		if _, ok := cached[rel]; ok {
+			existing = append(existing, rel)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	updateArgs := append([]string{"update-index", "--chmod=+x", "--"}, existing...)
+	_, _, _, err = a.runGit(ctx, workspaceDir, env, secrets, updateArgs...)
+	return err
+}
+
 // indexExecutablePaths lists the index paths currently recorded with mode 100755.
 func (a *CLIAdapter) indexExecutablePaths(ctx context.Context, workspaceDir string, env, secrets []string) ([]string, error) {
 	stdout, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "-c", "core.quotepath=false", "ls-files", "--stage", "-z")
@@ -1193,6 +1243,27 @@ func pruneEmptyParentsInRoot(root *os.Root, dir string) {
 // CommitAllAndPush stages all workspace changes, commits if non-empty against HEAD, and pushes
 // HEAD to remoteBranch on repoURL. When Ledger is configured, remoteBranch must already be registered.
 func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth AuthConfig) (string, bool, error) {
+	return a.commitAllAndPush(ctx, workspaceDir, repoURL, remoteBranch, message, auth, nil)
+}
+
+// CommitAllAndPushExcluding stages and publishes ordinary workspace changes while strictly
+// excluding changes matched by ephemeralGlobs. Ephemeral paths never enter the commit, including
+// pre-existing tracked files modified in place or paths that were already staged before the call.
+func (a *CLIAdapter) CommitAllAndPushExcluding(
+	ctx context.Context,
+	workspaceDir, repoURL, remoteBranch, message string,
+	auth AuthConfig,
+	ephemeralGlobs []string,
+) (string, bool, error) {
+	return a.commitAllAndPush(ctx, workspaceDir, repoURL, remoteBranch, message, auth, ephemeralGlobs)
+}
+
+func (a *CLIAdapter) commitAllAndPush(
+	ctx context.Context,
+	workspaceDir, repoURL, remoteBranch, message string,
+	auth AuthConfig,
+	ephemeralGlobs []string,
+) (string, bool, error) {
 	if strings.TrimSpace(workspaceDir) == "" {
 		return "", false, errors.New("workspace directory is required")
 	}
@@ -1216,7 +1287,11 @@ func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL
 	}
 	defer cleanup()
 
-	if err := a.stageAllPreservingExecutableModes(ctx, workspaceDir, env, secrets); err != nil {
+	if len(ephemeralGlobs) == 0 {
+		if err := a.stageAllPreservingExecutableModes(ctx, workspaceDir, env, secrets); err != nil {
+			return "", false, err
+		}
+	} else if err := a.stagePersistentChangesExcludingEphemeral(ctx, workspaceDir, env, secrets, ephemeralGlobs); err != nil {
 		return "", false, err
 	}
 
@@ -1252,6 +1327,100 @@ func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL
 		return "", false, err
 	}
 	return newSHA, committed, nil
+}
+
+func (a *CLIAdapter) stagePersistentChangesExcludingEphemeral(
+	ctx context.Context,
+	workspaceDir string,
+	env, secrets, ephemeralGlobs []string,
+) error {
+	changed, err := a.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return err
+	}
+	safeGlobs, err := validateSafeEphemeralGlobs(ephemeralGlobs)
+	if err != nil {
+		return err
+	}
+	if len(safeGlobs) == 0 {
+		return a.stageAllPreservingExecutableModes(ctx, workspaceDir, env, secrets)
+	}
+	stageSet := make(map[string]struct{}, len(changed))
+	excludedSet := make(map[string]struct{}, len(changed))
+	for _, entry := range changed {
+		for _, raw := range []string{entry.Path, entry.OldPath} {
+			cleaned := cleanRelPOSIXPath(raw)
+			if cleaned == "" {
+				continue
+			}
+			if matchesAnyGlob(cleaned, safeGlobs) {
+				excludedSet[cleaned] = struct{}{}
+				continue
+			}
+			stageSet[cleaned] = struct{}{}
+		}
+	}
+	if err := a.stagePathsPreservingExecutableModesWithEphemeral(ctx, workspaceDir, sortedPathSet(stageSet), env, secrets, safeGlobs); err != nil {
+		return err
+	}
+	return a.unstageExcludedPaths(ctx, workspaceDir, env, secrets, sortedPathSet(excludedSet))
+}
+
+func sortedPathSet(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(set))
+	for p := range set {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func (a *CLIAdapter) unstageExcludedPaths(
+	ctx context.Context,
+	workspaceDir string,
+	env, secrets, excluded []string,
+) error {
+	if len(excluded) == 0 {
+		return nil
+	}
+	cached, err := a.indexCachedPaths(ctx, workspaceDir, env, secrets)
+	if err != nil {
+		return err
+	}
+	headPaths := make(map[string]struct{})
+	if stdout, _, _, headErr := a.runGit(ctx, workspaceDir, env, secrets, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "-z", "HEAD"); headErr == nil {
+		for _, rel := range strings.Split(stdout, "\x00") {
+			if rel != "" {
+				headPaths[rel] = struct{}{}
+			}
+		}
+	}
+	var resetPaths, removePaths []string
+	for _, rel := range excluded {
+		if _, inHead := headPaths[rel]; inHead {
+			resetPaths = append(resetPaths, rel)
+			continue
+		}
+		if _, inIndex := cached[rel]; inIndex {
+			removePaths = append(removePaths, rel)
+		}
+	}
+	if len(resetPaths) > 0 {
+		args := append([]string{"reset", "-q", "HEAD", "--"}, resetPaths...)
+		if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, args...); err != nil {
+			return err
+		}
+	}
+	if len(removePaths) > 0 {
+		args := append([]string{"rm", "--cached", "-q", "--ignore-unmatch", "--"}, removePaths...)
+		if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PushCommit pushes commitSHA from workspaceDir to remoteBranch on repoURL.
@@ -1689,13 +1858,26 @@ func (a *CLIAdapter) CommitTreeSHA(ctx context.Context, workspaceDir, commitSHA 
 // index is never mutated, and preserves executable bits recorded in the real index the same way a
 // checkpoint commit does.
 func (a *CLIAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (string, error) {
+	return a.worktreeTreeSHA(ctx, workspaceDir, nil)
+}
+
+// WorktreeTreeSHAExcluding mirrors a checkpoint commit that omits ephemeral_writable_paths.
+func (a *CLIAdapter) WorktreeTreeSHAExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) (string, error) {
+	safeGlobs, err := validateSafeEphemeralGlobs(ephemeralGlobs)
+	if err != nil {
+		return "", err
+	}
+	return a.worktreeTreeSHA(ctx, workspaceDir, safeGlobs)
+}
+
+func (a *CLIAdapter) worktreeTreeSHA(ctx context.Context, workspaceDir string, ephemeralGlobs []string) (string, error) {
 	if strings.TrimSpace(workspaceDir) == "" {
 		return "", errors.New("workspace directory is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := a.ValidateWorkspaceLimits(ctx, workspaceDir); err != nil {
+	if err := a.validateWorkspaceLimits(ctx, workspaceDir, ephemeralGlobs); err != nil {
 		return "", err
 	}
 	executable, err := a.indexExecutablePaths(ctx, workspaceDir, nil, nil)
@@ -1712,8 +1894,33 @@ func (a *CLIAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (
 	if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "read-tree", "HEAD"); err != nil {
 		return "", fmt.Errorf("worktree tree hash: read HEAD: %w", err)
 	}
-	if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "add", "-A"); err != nil {
-		return "", fmt.Errorf("worktree tree hash: stage worktree: %w", err)
+	if len(ephemeralGlobs) == 0 {
+		if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, "add", "-A"); err != nil {
+			return "", fmt.Errorf("worktree tree hash: stage worktree: %w", err)
+		}
+	} else {
+		changed, err := a.StatusPaths(ctx, workspaceDir)
+		if err != nil {
+			return "", fmt.Errorf("worktree tree hash: status workspace: %w", err)
+		}
+		stageSet := make(map[string]struct{}, len(changed))
+		addStagePath := func(raw string) {
+			cleaned := cleanRelPOSIXPath(raw)
+			if cleaned == "" || matchesAnyGlob(cleaned, ephemeralGlobs) {
+				return
+			}
+			stageSet[cleaned] = struct{}{}
+		}
+		for _, entry := range changed {
+			addStagePath(entry.Path)
+			addStagePath(entry.OldPath)
+		}
+		if stagePaths := sortedPathSet(stageSet); len(stagePaths) > 0 {
+			args := append([]string{"add", "-A", "--"}, stagePaths...)
+			if _, _, _, err := a.runGit(ctx, workspaceDir, env, nil, args...); err != nil {
+				return "", fmt.Errorf("worktree tree hash: stage persistent worktree: %w", err)
+			}
+		}
 	}
 	if len(executable) > 0 {
 		cached, err := a.indexCachedPaths(ctx, workspaceDir, env, nil)
@@ -1722,6 +1929,9 @@ func (a *CLIAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (
 		}
 		existing := make([]string, 0, len(executable))
 		for _, rel := range executable {
+			if len(ephemeralGlobs) > 0 && matchesAnyGlob(cleanRelPOSIXPath(rel), ephemeralGlobs) {
+				continue
+			}
 			if _, ok := cached[rel]; ok {
 				existing = append(existing, rel)
 			}

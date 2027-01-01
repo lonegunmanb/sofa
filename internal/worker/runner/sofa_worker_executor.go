@@ -40,6 +40,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	nibsandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -1162,8 +1163,9 @@ func pauseFlag(channel <-chan struct{}) func() bool {
 
 // attemptScopedGitAdapter rewrites every managed branch to the current attempt scope.
 type attemptScopedGitAdapter struct {
-	inner git.Adapter
-	scope attemptScope
+	inner          git.Adapter
+	scope          attemptScope
+	ephemeralPaths []string
 }
 
 var (
@@ -1172,7 +1174,9 @@ var (
 	_ git.QCWorkspaceRestorer         = (*attemptScopedGitAdapter)(nil)
 	_ git.MigrationStarter            = (*attemptScopedGitAdapter)(nil)
 	_ git.WorkspaceLimiter            = (*attemptScopedGitAdapter)(nil)
+	_ git.EphemeralWorkspaceLimiter   = (*attemptScopedGitAdapter)(nil)
 	_ git.TreeHasher                  = (*attemptScopedGitAdapter)(nil)
+	_ git.EphemeralTreeHasher         = (*attemptScopedGitAdapter)(nil)
 	_ session.GitExecutableModeSetter = (*attemptScopedGitAdapter)(nil)
 	_ session.GitignoreHost           = (*attemptScopedGitAdapter)(nil)
 	_ hostWorkspaceGit                = (*attemptScopedGitAdapter)(nil)
@@ -1180,6 +1184,21 @@ var (
 )
 
 func (a *attemptScopedGitAdapter) WorktreeTreeSHA(ctx context.Context, workspaceDir string) (string, error) {
+	if hasher, ok := a.inner.(git.EphemeralTreeHasher); ok && hasher != nil {
+		return hasher.WorktreeTreeSHAExcluding(ctx, workspaceDir, a.ephemeralPaths)
+	}
+	hasher, ok := a.inner.(git.TreeHasher)
+	if !ok || hasher == nil {
+		return "", fmt.Errorf("worker runner: git adapter %T does not support tree hashing", a.inner)
+	}
+	return hasher.WorktreeTreeSHA(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) WorktreeTreeSHAExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) (string, error) {
+	combined := append(append([]string(nil), a.ephemeralPaths...), ephemeralGlobs...)
+	if hasher, ok := a.inner.(git.EphemeralTreeHasher); ok && hasher != nil {
+		return hasher.WorktreeTreeSHAExcluding(ctx, workspaceDir, combined)
+	}
 	hasher, ok := a.inner.(git.TreeHasher)
 	if !ok || hasher == nil {
 		return "", fmt.Errorf("worker runner: git adapter %T does not support tree hashing", a.inner)
@@ -1212,7 +1231,14 @@ func (a *attemptScopedGitAdapter) HeadSHA(ctx context.Context, workspaceDir stri
 }
 
 func (a *attemptScopedGitAdapter) StatusPaths(ctx context.Context, workspaceDir string) ([]corespec.ChangedPath, error) {
-	return a.inner.StatusPaths(ctx, workspaceDir)
+	changed, err := a.inner.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	if len(a.ephemeralPaths) == 0 {
+		return changed, nil
+	}
+	return filterSofaEphemeralChangedPaths(changed, a.ephemeralPaths), nil
 }
 
 func (a *attemptScopedGitAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths []string) error {
@@ -1220,11 +1246,27 @@ func (a *attemptScopedGitAdapter) RevertPaths(ctx context.Context, workspaceDir 
 }
 
 func (a *attemptScopedGitAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth git.AuthConfig) (string, bool, error) {
+	if len(a.ephemeralPaths) > 0 {
+		return a.CommitAllAndPushExcluding(ctx, workspaceDir, repoURL, remoteBranch, message, auth, nil)
+	}
 	branch, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, remoteBranch)
 	if err != nil {
 		return "", false, err
 	}
 	return a.inner.CommitAllAndPush(ctx, workspaceDir, repoURL, branch, message, auth)
+}
+
+func (a *attemptScopedGitAdapter) CommitAllAndPushExcluding(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth git.AuthConfig, ephemeralGlobs []string) (string, bool, error) {
+	branch, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, remoteBranch)
+	if err != nil {
+		return "", false, err
+	}
+	committer, ok := a.inner.(git.EphemeralPathCommitter)
+	if !ok || committer == nil {
+		return "", false, fmt.Errorf("worker runner: git adapter %T does not support ephemeral_writable_paths exclusion", a.inner)
+	}
+	combined := append(append([]string(nil), a.ephemeralPaths...), ephemeralGlobs...)
+	return committer.CommitAllAndPushExcluding(ctx, workspaceDir, repoURL, branch, message, auth, combined)
 }
 
 func (a *attemptScopedGitAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, auth git.AuthConfig) error {
@@ -1302,8 +1344,23 @@ func (a *attemptScopedGitAdapter) RestoreWorkspaceToCommit(ctx context.Context, 
 }
 
 func (a *attemptScopedGitAdapter) ValidateWorkspaceLimits(ctx context.Context, workspaceDir string) error {
+	if limiter, ok := a.inner.(git.EphemeralWorkspaceLimiter); ok && limiter != nil {
+		return limiter.ValidateWorkspaceLimitsExcluding(ctx, workspaceDir, a.ephemeralPaths)
+	}
 	limiter, ok := a.inner.(git.WorkspaceLimiter)
 	if !ok {
+		return nil
+	}
+	return limiter.ValidateWorkspaceLimits(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) ValidateWorkspaceLimitsExcluding(ctx context.Context, workspaceDir string, ephemeralGlobs []string) error {
+	combined := append(append([]string(nil), a.ephemeralPaths...), ephemeralGlobs...)
+	if limiter, ok := a.inner.(git.EphemeralWorkspaceLimiter); ok && limiter != nil {
+		return limiter.ValidateWorkspaceLimitsExcluding(ctx, workspaceDir, combined)
+	}
+	limiter, ok := a.inner.(git.WorkspaceLimiter)
+	if !ok || limiter == nil {
 		return nil
 	}
 	return limiter.ValidateWorkspaceLimits(ctx, workspaceDir)
@@ -2234,7 +2291,7 @@ func validateEffectiveWritablePathMountBudget(payload SofaWorkerTaskPayload) err
 	sandbox, err := lookupSandbox(payload.Sandboxes, payload.Worker.Sandbox, "worker sandbox")
 	if err == nil {
 		opts := payloadWorkerMountBudgetOptions(payload.Worker, sandbox)
-		if budgetErr := sandboxspec.ValidateDualRootNerdctlMountBudgetForDriver(sandbox.Runtime, sandbox.Driver, sandbox.Mounts, payload.Worker.WritablePaths, 0, opts); budgetErr != nil {
+		if budgetErr := nibsandboxspec.ValidateDualRootNerdctlMountBudgetForDriverWithEphemeral(sandbox.Runtime, sandbox.Driver, sandbox.Mounts, payload.Worker.WritablePaths, payload.Worker.EphemeralWritablePaths, 0, opts); budgetErr != nil {
 			return fmt.Errorf("sofa executor: effective writable_paths exceed the node container mount budget: %w", budgetErr)
 		}
 	}
@@ -2261,6 +2318,7 @@ func payloadWorkerMountBudgetOptions(worker workerspec.Config, sandbox sandboxsp
 	return sandboxspec.DualRootMountBudgetOptions{
 		DistinctHarnesses:   distinct,
 		HasContainerNesting: sandbox.ContainerNesting != nil,
+		ContainerRoot:       brand.DefaultSofa().ContainerRootDir,
 	}
 }
 
@@ -2299,7 +2357,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		providerRefs: providerRefs,
 		override:     e.LookupEnv,
 	}
-	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
+	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt), payload.Worker.EphemeralWritablePaths)
 	assignedCheckpointSeq := task.CheckpointSeq
 	inheritedResumeCheckpoint := task.CheckpointSeq == 0 && payload.ResumeCheckpointSeq != 0
 	task = applyResumeCheckpointFallback(task, payload)
@@ -2352,6 +2410,11 @@ func (e *SofaWorkerExecutor) prepareRunPayload(task nibworker.AssignedTask, payl
 		return rpcRunPreparation{}, err
 	}
 	payload.Worker.WritablePaths = effectivePaths
+	ephemeralPaths, err := session.ValidateEphemeralWritablePathGrant(payload.Worker.EphemeralWritablePaths)
+	if err != nil {
+		return rpcRunPreparation{}, err
+	}
+	payload.Worker.EphemeralWritablePaths = ephemeralPaths
 	if err := validateEffectiveWritablePathMountBudget(*payload); err != nil {
 		return rpcRunPreparation{}, err
 	}
@@ -2490,12 +2553,17 @@ func (e *SofaWorkerExecutor) resolveGitAdapter(
 	lookup func(string) (string, bool),
 	scope attemptScope,
 	prepareAuth func(context.Context, string, git.AuthConfig) ([]string, error),
+	ephemeralPaths ...[]string,
 ) git.Adapter {
 	base := e.GitAdapter
 	if base == nil {
 		base = git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookup, PrepareAuth: prepareAuth})
 	}
-	return &attemptScopedGitAdapter{inner: base, scope: scope}
+	var ephemeral []string
+	if len(ephemeralPaths) > 0 {
+		ephemeral = append([]string(nil), ephemeralPaths[0]...)
+	}
+	return &attemptScopedGitAdapter{inner: base, scope: scope, ephemeralPaths: ephemeral}
 }
 
 func runtimePrepareGitAuth(rt nibworker.Runtime) func(context.Context, string, git.AuthConfig) ([]string, error) {

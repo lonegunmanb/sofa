@@ -512,7 +512,10 @@ func captureHostCommandSnapshot(
 	if ga == nil {
 		return nil, fmt.Errorf("command %q requires a git adapter for require_clean_worktree", command.Name)
 	}
-	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+	snap, err := captureWorkspaceSnapshotWithEphemeral(
+		ctx, ga, spec.HostWorkspaceDir, spec.EphemeralWritablePaths,
+		ReservedControlDirNamesForRoot(spec.ContainerRoot),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot pre-command workspace for %q: %w", command.Name, err)
 	}

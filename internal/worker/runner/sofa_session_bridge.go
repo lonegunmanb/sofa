@@ -12,6 +12,7 @@ func newWorkWorkspaceProbe(p workAttemptParams) *GitWorkspaceProbe {
 		ArtifactsDir:      p.ArtifactsDir,
 		BaseSHA:           p.Req.BaseSHA,
 		WritablePaths:     p.Req.Worker.WritablePaths,
+		EphemeralPaths:    p.Req.Worker.EphemeralWritablePaths,
 		ForbiddenPrefixes: p.ForbiddenPrefixes,
 	})
 }
@@ -24,6 +25,7 @@ func newQCWorkspaceProbe(req NodeExecutionRequest, p qcRoundParams) *GitWorkspac
 		ArtifactsDir:      p.ArtifactsDir,
 		BaseSHA:           req.BaseSHA,
 		WritablePaths:     req.Worker.WritablePaths,
+		EphemeralPaths:    req.Worker.EphemeralWritablePaths,
 		ForbiddenPrefixes: forbiddenPrefixesForPhases(sandboxspec.HostRuntime == p.QCSandbox.Runtime),
 	})
 }

@@ -1668,7 +1668,10 @@ func capturePodmanCommandSnapshot(
 	if !command.RequireCleanWorktree {
 		return nil, nil
 	}
-	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+	snap, err := captureWorkspaceSnapshotWithEphemeral(
+		ctx, ga, spec.HostWorkspaceDir, spec.EphemeralWritablePaths,
+		ReservedControlDirNamesForRoot(spec.ContainerRoot),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot pre-command workspace for %q: %w", command.Name, err)
 	}
@@ -1785,16 +1788,37 @@ type capturedEntry struct {
 }
 
 type workspaceSnapshot struct {
-	workspaceDir string
-	backupDir    string
-	entries      map[string]capturedEntry
+	workspaceDir   string
+	backupDir      string
+	ephemeralPaths []string
+	controlDirs    []string
+	entries        map[string]capturedEntry
 }
 
 func captureWorkspaceSnapshot(ctx context.Context, ga GitAdapter, workspaceDir string) (*workspaceSnapshot, error) {
+	return captureWorkspaceSnapshotWithEphemeral(ctx, ga, workspaceDir, nil, nil)
+}
+
+func captureWorkspaceSnapshotWithEphemeral(
+	ctx context.Context,
+	ga GitAdapter,
+	workspaceDir string,
+	ephemeralGlobs []string,
+	controlDirs []string,
+) (*workspaceSnapshot, error) {
+	if len(controlDirs) == 0 {
+		controlDirs = ReservedControlDirNames(brand.Config{})
+	}
+	if len(ephemeralGlobs) > 0 {
+		if err := ValidateEphemeralRootsWithControlDirs(workspaceDir, ephemeralGlobs, controlDirs); err != nil {
+			return nil, err
+		}
+	}
 	changed, err := ga.StatusPaths(ctx, workspaceDir)
 	if err != nil {
 		return nil, err
 	}
+	changed = FilterChangedPathsExcludingEphemeralWithControlDirs(changed, ephemeralGlobs, controlDirs)
 
 	backupDir, err := os.MkdirTemp("", "nib-cmd-snap-*")
 	if err != nil {
@@ -1802,9 +1826,11 @@ func captureWorkspaceSnapshot(ctx context.Context, ga GitAdapter, workspaceDir s
 	}
 
 	snap := &workspaceSnapshot{
-		workspaceDir: workspaceDir,
-		backupDir:    backupDir,
-		entries:      make(map[string]capturedEntry),
+		workspaceDir:   workspaceDir,
+		backupDir:      backupDir,
+		ephemeralPaths: append([]string(nil), ephemeralGlobs...),
+		controlDirs:    append([]string(nil), controlDirs...),
+		entries:        make(map[string]capturedEntry),
 	}
 
 	root, err := os.OpenRoot(workspaceDir)
@@ -1875,6 +1901,7 @@ func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga GitAdapt
 	if err != nil {
 		return nil, err
 	}
+	postChanged = FilterChangedPathsExcludingEphemeralWithControlDirs(postChanged, s.ephemeralPaths, s.controlDirs)
 
 	root, err := os.OpenRoot(s.workspaceDir)
 	if err != nil {
@@ -2224,28 +2251,29 @@ func ManagedContainerLayout(spec ManagedContainerSpec) (SessionMountLayout, erro
 		return SessionMountLayout{}, err
 	}
 	layout := SessionMountLayout{
-		Brand:                spec.Brand,
-		Sandbox:              spec.Sandbox,
-		HostOS:               hostOS,
-		ContainerName:        spec.ContainerName,
-		Detached:             true,
-		SharedNodeContainer:  true,
-		Entrypoint:           entrypoint,
-		WorkingDir:           spec.WorkingDir,
-		Args:                 []string{"-c", NodeContainerBlockingScript},
-		NestingEnv:           spec.NestingEnv,
-		HostWorkspaceDir:     spec.HostWorkspaceDir,
-		ReadOnlyWorkspace:    spec.ReadOnlyWorkspace,
-		WritablePaths:        spec.WritablePaths,
-		ContainerRoot:        containerRoot,
-		HomeDir:              homeDir,
-		NestingStorageVolume: spec.NestingStorageVolume,
-		LLMProxySocketPath:   spec.LLMProxySocketPath,
-		LLMProxyToken:        spec.LLMProxyToken,
-		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
-		RoleMounts:           roleMounts,
-		ExtraSymlinks:        spec.ExtraSymlinks,
-		AllocatedDevices:     spec.AllocatedDevices,
+		Brand:                  spec.Brand,
+		Sandbox:                spec.Sandbox,
+		HostOS:                 hostOS,
+		ContainerName:          spec.ContainerName,
+		Detached:               true,
+		SharedNodeContainer:    true,
+		Entrypoint:             entrypoint,
+		WorkingDir:             spec.WorkingDir,
+		Args:                   []string{"-c", NodeContainerBlockingScript},
+		NestingEnv:             spec.NestingEnv,
+		HostWorkspaceDir:       spec.HostWorkspaceDir,
+		ReadOnlyWorkspace:      spec.ReadOnlyWorkspace,
+		WritablePaths:          spec.WritablePaths,
+		EphemeralWritablePaths: spec.EphemeralWritablePaths,
+		ContainerRoot:          containerRoot,
+		HomeDir:                homeDir,
+		NestingStorageVolume:   spec.NestingStorageVolume,
+		LLMProxySocketPath:     spec.LLMProxySocketPath,
+		LLMProxyToken:          spec.LLMProxyToken,
+		LLMProxyUpstreamHost:   spec.LLMProxyUpstreamHost,
+		RoleMounts:             roleMounts,
+		ExtraSymlinks:          spec.ExtraSymlinks,
+		AllocatedDevices:       spec.AllocatedDevices,
 	}
 	if err := applyManagedSystemMounts(&layout, spec.SystemMounts, spec.DualRootLayout, spec.ExtraSymlinks, strings.TrimSpace(spec.ContainerRoot) == ""); err != nil {
 		return SessionMountLayout{}, err

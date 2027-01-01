@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
@@ -105,7 +106,9 @@ func moveWorkspaceGitMountLast(mounts []sb.ContainerMount) []sb.ContainerMount {
 }
 
 func managedMountSources(spec sandboxruntime.ManagedContainerSpec) ([]sandboxruntime.BindMount, error) {
-	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMounts(spec.HostWorkspaceDir, spec.ReadOnlyWorkspace, spec.WritablePaths)
+	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMountsWithEphemeralForBrand(
+		spec.HostWorkspaceDir, spec.ReadOnlyWorkspace, spec.WritablePaths, spec.EphemeralWritablePaths, brand.DefaultSofa(),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +129,9 @@ func managedMountSources(spec sandboxruntime.ManagedContainerSpec) ([]sandboxrun
 }
 
 func ephemeralMountSources(spec sandboxruntime.CommandBatchSpec) ([]sandboxruntime.BindMount, error) {
-	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMounts(spec.HostWorkspaceDir, false, nil)
+	workspaceMounts, err := sandboxruntime.ComputeWorkspaceMountsWithEphemeralForBrand(
+		spec.HostWorkspaceDir, false, nil, spec.EphemeralWritablePaths, brand.DefaultSofa(),
+	)
 	if err != nil {
 		return nil, err
 	}
