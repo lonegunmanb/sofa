@@ -7614,6 +7614,7 @@ func applyMergeSourceEpochAdvancedLocked(
 	track.State = transition.NextState
 	setMergeCandidateState(mergeRec, source, track)
 
+	previousEpoch := srcRec.CurrentEpoch
 	if reportedEpoch > srcRec.CurrentEpoch {
 		srcRec.CurrentEpoch = reportedEpoch
 	}
@@ -7621,7 +7622,7 @@ func applyMergeSourceEpochAdvancedLocked(
 		srcRec.CurrentEpoch = targetEpoch
 	}
 	srcRec.Status = StatusPending
-	resetWritablePathState(srcRec)
+	carryWritablePathGrantsAcrossEpoch(srcRec, previousEpoch, srcRec.CurrentEpoch)
 	if track.ReworkBasedSource != "" {
 		srcRec.BasedSource = track.ReworkBasedSource
 	}
@@ -7733,6 +7734,9 @@ func applySerializedMergeReworkLocked(
 	}
 	track.State = transition.NextState
 	setMergeCandidateState(mergeRec, plan.source, track)
+	previousEpoch := inst.CurrentEpoch
+	grants := slices.Clone(inst.GrantedWritablePaths)
+	grantEpoch := inst.GrantedWritablePathsEpoch
 	if reportedEpoch > inst.CurrentEpoch {
 		inst.CurrentEpoch = reportedEpoch
 	}
@@ -7742,6 +7746,9 @@ func applySerializedMergeReworkLocked(
 		srcRec.CurrentEpoch = plan.targetEpoch
 	}
 	resetWorkerRecordForCascade(inst, true)
+	inst.GrantedWritablePaths = grants
+	inst.GrantedWritablePathsEpoch = grantEpoch
+	carryWritablePathGrantsAcrossEpoch(inst, previousEpoch, inst.CurrentEpoch)
 	inst.WorkBranch = ""
 	updateDynamicAggregateStatus(st, srcRec)
 	return true
@@ -17734,6 +17741,22 @@ func resetWritablePathState(rec *nodeStateRecord) {
 	rec.GrantedWritablePaths = nil
 	rec.GrantedWritablePathsEpoch = 0
 	rec.WritablePathsRefreshNeeded = false
+}
+
+// carryWritablePathGrantsAcrossEpoch keeps grants that were active in previousEpoch alive by
+// re-owning them to nextEpoch during a merge-rework epoch advance (Issue #208). Grants that were
+// already stale for previousEpoch are dropped rather than revived.
+func carryWritablePathGrantsAcrossEpoch(rec *nodeStateRecord, previousEpoch, nextEpoch uint64) {
+	if rec == nil {
+		return
+	}
+	rec.WritablePathsRefreshNeeded = false
+	if len(rec.GrantedWritablePaths) == 0 || nextEpoch == 0 || rec.GrantedWritablePathsEpoch != previousEpoch {
+		rec.GrantedWritablePaths = nil
+		rec.GrantedWritablePathsEpoch = 0
+		return
+	}
+	rec.GrantedWritablePathsEpoch = nextEpoch
 }
 
 type writablePathsRefreshTarget struct {

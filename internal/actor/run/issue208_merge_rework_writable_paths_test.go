@@ -54,8 +54,7 @@ func TestIssue208MergeReworkWritablePathsAdversarial(t *testing.T) {
 		f.complete(t, "worker.b", shaW2)
 		f.rework(t, "worker.b", 1, shaW2, shaMerge)
 
-		// PENDING_IMPL: Issue #208 must carry B's accumulated grant through epoch 2.
-		t.Skip("pending implementation in next worker")
+		// Issue #208 must carry B's accumulated grant through epoch 2.
 		got := f.payload(t, "worker.b", 2)
 		require.Equal(t, []string{"src/"}, got.Worker.WritablePaths)
 		require.Equal(t, []string{"docs/"}, got.GrantedWritablePaths)
@@ -70,8 +69,7 @@ func TestIssue208MergeReworkWritablePathsAdversarial(t *testing.T) {
 		f.complete(t, "worker.b", shaW2)
 		f.rework(t, "worker.c", 1, shaW3, shaMerge)
 
-		// PENDING_IMPL: the C epoch-2 dispatch must not inherit B's grants.
-		t.Skip("pending implementation in next worker")
+		// The C epoch-2 dispatch must not inherit B's grants.
 		got := f.payload(t, "worker.c", 2)
 		require.Equal(t, []string{"tests/"}, got.Worker.WritablePaths)
 		require.Empty(t, got.GrantedWritablePaths)
@@ -88,8 +86,7 @@ func TestIssue208MergeReworkWritablePathsAdversarial(t *testing.T) {
 		f.completeEpoch(t, "worker.b", 2, shaRew)
 		f.rework(t, "worker.b", 2, shaRew, shaMerge2)
 
-		// PENDING_IMPL: epoch 3 must contain the ordered union of epoch-1 and epoch-2 grants.
-		t.Skip("pending implementation in next worker")
+		// Epoch 3 must contain the ordered union of epoch-1 and epoch-2 grants.
 		got := f.payload(t, "worker.b", 3)
 		require.Equal(t, []string{"src/"}, got.Worker.WritablePaths)
 		require.Equal(t, []string{"docs/", "generated/"}, got.GrantedWritablePaths)
@@ -99,6 +96,27 @@ func TestIssue208MergeReworkWritablePathsAdversarial(t *testing.T) {
 }
 
 type issue208Fixture struct{ issue194Fixture }
+
+// node returns the persisted node record with JSON-decoded string arrays restored to []string so
+// assertions compare the exact persisted slice values rather than their []any wrappers.
+func (f issue208Fixture) node(t *testing.T, addr string) map[string]any {
+	t.Helper()
+	rec := f.issue194Fixture.node(t, addr)
+	for _, key := range []string{"initial_writable_paths", "granted_writable_paths"} {
+		values, ok := rec[key].([]any)
+		if !ok {
+			continue
+		}
+		typed := make([]string, len(values))
+		for i, value := range values {
+			text, ok := value.(string)
+			require.True(t, ok, "%s[%d] must be a string", key, i)
+			typed[i] = text
+		}
+		rec[key] = typed
+	}
+	return rec
+}
 
 func newIssue208Fixture(t *testing.T) issue208Fixture {
 	t.Helper()
