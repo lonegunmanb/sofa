@@ -517,8 +517,8 @@ func buildDeliveredBundlerModule(t *testing.T) string {
 	require.NoError(t, err)
 	// Relative replace paths no longer resolve from a temp copy; rewrite the nib SDK path to the absolute root.
 	goMod = []byte(strings.Replace(string(goMod),
-		"replace github.com/lonegunmanb/nib/sdk/go => ../../nib/sdk/go",
-		"replace github.com/lonegunmanb/nib/sdk/go => "+filepath.ToSlash(filepath.Join(root, "nib", "sdk", "go")), 1))
+		"replace github.com/lonegunmanb/sofa/nib/sdk/go => ../../nib/sdk/go",
+		"replace github.com/lonegunmanb/sofa/nib/sdk/go => "+filepath.ToSlash(filepath.Join(root, "nib", "sdk", "go")), 1))
 	// Compatibility with the legacy parent-module replace used before slice 249.
 	goMod = []byte(strings.Replace(string(goMod),
 		"replace github.com/lonegunmanb/sofa => ../..",

@@ -19,7 +19,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

@@ -471,7 +471,11 @@ func standaloneFixtureGoMod(rootGoMod, root string) (string, bool) {
 	rootAbs := goModPathLiteral(root)
 	lines := strings.Split(goMod, "\n")
 	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "replace github.com/lonegunmanb/nib/sdk/go") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "replace github.com/lonegunmanb/sofa/nib/sdk/go"):
+			lines[i] = "replace github.com/lonegunmanb/sofa/nib/sdk/go => " + sdkAbs
+		case strings.HasPrefix(trimmed, "replace github.com/lonegunmanb/nib/sdk/go"):
 			lines[i] = "replace github.com/lonegunmanb/nib/sdk/go => " + sdkAbs
 		}
 	}

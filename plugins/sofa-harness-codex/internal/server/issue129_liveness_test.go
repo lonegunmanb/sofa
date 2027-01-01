@@ -9,7 +9,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 func TestIssue129AbortTurnTimeoutKillsWedgedAppServerAndReturnsUnavailable(t *testing.T) {

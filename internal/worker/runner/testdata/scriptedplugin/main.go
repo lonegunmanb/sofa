@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	sdk "github.com/lonegunmanb/nib/sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	sdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 type scriptedServer struct {

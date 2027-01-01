@@ -14,7 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/lonegunmanb/sofa/nib/redact"

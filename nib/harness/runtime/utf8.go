@@ -1,7 +1,7 @@
 package runtime
 
 import (
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 

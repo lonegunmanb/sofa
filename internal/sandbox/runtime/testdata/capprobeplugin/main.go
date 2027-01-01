@@ -6,8 +6,8 @@ package main
 import (
 	"context"
 
-	"github.com/lonegunmanb/nib/sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 type capProbeServer struct {

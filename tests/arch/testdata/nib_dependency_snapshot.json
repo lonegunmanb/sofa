@@ -263,7 +263,9 @@
         "github.com/lonegunmanb/sofa/nib/grpcutf8",
         "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/mcp",
-        "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+        "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/sdk/go",
+        "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/harness/spec": {
@@ -274,6 +276,7 @@
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/provider",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2",
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
       ]
@@ -329,6 +332,14 @@
       ]
     },
     "github.com/lonegunmanb/sofa/nib/sched": {
+      "imports": []
+    },
+    "github.com/lonegunmanb/sofa/nib/sdk/go": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2": {
       "imports": []
     },
     "github.com/lonegunmanb/sofa/nib/server": {

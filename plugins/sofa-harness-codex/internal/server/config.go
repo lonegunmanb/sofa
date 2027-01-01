@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	nibsdk "github.com/lonegunmanb/nib/sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	nibsdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // codexConfig is the rendered CODEX_HOME/config.toml for one session.

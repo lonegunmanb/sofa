@@ -15,7 +15,7 @@ import (
 
 	"google.golang.org/grpc/metadata"
 
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // fakeExecEnv marks the re-executed test binary as the fake codex app server.

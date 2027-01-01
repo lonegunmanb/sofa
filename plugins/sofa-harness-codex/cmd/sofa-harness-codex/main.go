@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/lonegunmanb/nib/sdk/go"
+	"github.com/lonegunmanb/sofa/nib/sdk/go"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/bridge"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/server"
 )

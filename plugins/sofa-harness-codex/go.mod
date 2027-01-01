@@ -2,10 +2,10 @@ module github.com/lonegunmanb/sofa-harness-codex
 
 go 1.27.3
 
-replace github.com/lonegunmanb/nib/sdk/go => ../../nib/sdk/go
+replace github.com/lonegunmanb/sofa/nib/sdk/go => ../../nib/sdk/go
 
 require (
-	github.com/lonegunmanb/nib/sdk/go v0.0.0-00010101000000-000000000000
+	github.com/lonegunmanb/sofa/nib/sdk/go v0.0.0-00010101000000-000000000000
 	golang.org/x/net v0.61.0
 	google.golang.org/grpc v1.85.0
 )

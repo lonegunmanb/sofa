@@ -123,7 +123,7 @@ func TestRuns(t *testing.T) {}
 
 func TestRuntimeContract(t *testing.T) { t.Skip("ordinary optional prerequisite") }
 `)
-	writeFixtureFile(t, checkout, "nib/sdk/go/go.mod", "module github.com/lonegunmanb/nib/sdk/go\n\ngo 1.27.3\n")
+	writeFixtureFile(t, checkout, "nib/sdk/go/go.mod", "module github.com/lonegunmanb/sofa/nib/sdk/go\n\ngo 1.27.3\n")
 	writeFixtureFile(t, checkout, "nib/sdk/go/plugin_test.go", `package sdk
 
 import "testing"
@@ -266,12 +266,12 @@ func TestSDKSkipGateEnforcement(t *testing.T) {
 	}
 	enforcePendingImpl = true
 	err := gate.fn(io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "github.com/lonegunmanb/nib/sdk/go TestSDKRuntime") {
+	if err == nil || !strings.Contains(err.Error(), "github.com/lonegunmanb/sofa/nib/sdk/go TestSDKRuntime") {
 		t.Fatalf("enforced SDK gate must reject and name TestSDKRuntime; got %v", err)
 	}
 
 	allowPath := filepath.Join(t.TempDir(), "skip-allowlist.txt")
-	if err := os.WriteFile(allowPath, []byte("github.com/lonegunmanb/nib/sdk/go TestSDKRuntime\n"), 0o600); err != nil {
+	if err := os.WriteFile(allowPath, []byte("github.com/lonegunmanb/sofa/nib/sdk/go TestSDKRuntime\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SOFA_SKIP_ALLOWLIST_FILE", allowPath)

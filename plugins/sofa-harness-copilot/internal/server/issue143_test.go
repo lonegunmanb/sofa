@@ -11,8 +11,8 @@ import (
 	"time"
 
 	sdk "github.com/github/copilot-sdk/go"
-	nibsdk "github.com/lonegunmanb/nib/sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	nibsdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

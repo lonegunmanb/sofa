@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-plugin"
-	"github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"

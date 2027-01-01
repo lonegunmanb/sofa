@@ -15,7 +15,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin/runner"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	nibruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )

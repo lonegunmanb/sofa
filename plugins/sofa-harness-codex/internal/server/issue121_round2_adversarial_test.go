@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // TestIssue121Round2Adversarial consolidates the Round-2 QC regression matrix:

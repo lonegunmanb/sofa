@@ -1,4 +1,4 @@
-module github.com/lonegunmanb/nib/sdk/go
+module github.com/lonegunmanb/sofa/nib/sdk/go
 
 go 1.27.3
 

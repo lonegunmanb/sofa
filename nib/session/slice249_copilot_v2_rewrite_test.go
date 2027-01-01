@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	"github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	nibsdk "github.com/lonegunmanb/sofa/nib/sdk/go"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
 )
 

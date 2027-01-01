@@ -37,6 +37,7 @@ import (
 const (
 	standaloneModule            = "github.com/lonegunmanb/nib"
 	standaloneSDKModule         = "github.com/lonegunmanb/nib/sdk/go"
+	monorepoSDKModule           = "github.com/lonegunmanb/sofa/nib/sdk/go"
 	relayPackagePath            = standaloneModule + "/actor/relay"
 	registryPackagePath         = standaloneModule + "/actor/registry"
 	cmdNibPackagePath           = standaloneModule + "/cmd/nib"
@@ -44,6 +45,7 @@ const (
 	monorepoNibPrefix           = "github.com/lonegunmanb/sofa/nib"
 	standaloneNibPrefix         = "github.com/lonegunmanb/nib"
 	standaloneHarnessGoPackage  = "github.com/lonegunmanb/nib/sdk/go/harnessv2;harnessv2"
+	monorepoHarnessGoPackage    = "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2;harnessv2"
 	standaloneExecutorGoPackage = "github.com/lonegunmanb/nib/pkg/nibexecutor/v1;nibexecutorv1"
 	monorepoExecutorGoPackage   = "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1;nibexecutorv1"
 	sdkReplaceLine              = "replace " + standaloneSDKModule + " => ./sdk/go"
@@ -373,24 +375,47 @@ func rewriteStandaloneGoFiles(root string) error {
 }
 
 func rewriteStandaloneProtoFiles(root string) error {
-	path := filepath.Join(root, "proto", "nib", "executor", "v1", "executor.proto")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read standalone executor.proto: %w", err)
+	rewrites := []struct {
+		rel      string
+		monorepo string
+		expected string
+	}{
+		{
+			rel:      "proto/nib/executor/v1/executor.proto",
+			monorepo: monorepoExecutorGoPackage,
+			expected: standaloneExecutorGoPackage,
+		},
+		{
+			rel:      "proto/nib/harness/v2/harness.proto",
+			monorepo: monorepoHarnessGoPackage,
+			expected: standaloneHarnessGoPackage,
+		},
+		{
+			rel:      "sdk/typescript/proto/nib/harness/v2/harness.proto",
+			monorepo: monorepoHarnessGoPackage,
+			expected: standaloneHarnessGoPackage,
+		},
 	}
-	rewritten := bytes.ReplaceAll(raw, []byte(monorepoExecutorGoPackage), []byte(standaloneExecutorGoPackage))
-	if !bytes.Contains(rewritten, []byte(standaloneExecutorGoPackage)) {
-		return fmt.Errorf("standalone executor.proto missing go_package %q", standaloneExecutorGoPackage)
-	}
-	if bytes.Equal(raw, rewritten) {
-		return nil
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, rewritten, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("rewrite standalone executor.proto: %w", err)
+	for _, rw := range rewrites {
+		path := filepath.Join(root, filepath.FromSlash(rw.rel))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read standalone %s: %w", rw.rel, err)
+		}
+		rewritten := bytes.ReplaceAll(raw, []byte(rw.monorepo), []byte(rw.expected))
+		if !bytes.Contains(rewritten, []byte(rw.expected)) {
+			return fmt.Errorf("standalone %s missing go_package %q", rw.rel, rw.expected)
+		}
+		if bytes.Equal(raw, rewritten) {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, rewritten, info.Mode().Perm()); err != nil {
+			return fmt.Errorf("rewrite standalone %s: %w", rw.rel, err)
+		}
 	}
 	return nil
 }
@@ -665,6 +690,19 @@ func writeStandaloneModuleFiles(repoRoot, tmpDir string) error {
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.sum"), rootSum, 0o644); err != nil {
 		return fmt.Errorf("write standalone go.sum: %w", err)
 	}
+	sdkModPath := filepath.Join(tmpDir, "sdk", "go", "go.mod")
+	if sdkRaw, err := os.ReadFile(sdkModPath); err == nil {
+		rewrittenSDK := bytes.ReplaceAll(sdkRaw,
+			[]byte("module "+monorepoSDKModule),
+			[]byte("module "+standaloneSDKModule))
+		if !bytes.Equal(sdkRaw, rewrittenSDK) {
+			if err := os.WriteFile(sdkModPath, rewrittenSDK, 0o644); err != nil {
+				return fmt.Errorf("rewrite standalone sdk/go/go.mod: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read standalone sdk/go/go.mod: %w", err)
+	}
 	return nil
 }
 
@@ -700,6 +738,9 @@ func buildStandaloneGoMod(rootMod string) (string, error) {
 				}
 				if module == standaloneSDKModule {
 					sdkRequired = true
+				} else if module == monorepoSDKModule {
+					line = strings.Replace(line, monorepoSDKModule, standaloneSDKModule, 1)
+					sdkRequired = true
 				}
 			}
 			out = append(out, line)
@@ -711,6 +752,9 @@ func buildStandaloneGoMod(rootMod string) (string, error) {
 					continue
 				}
 				if fields[1] == standaloneSDKModule {
+					sdkRequired = true
+				} else if fields[1] == monorepoSDKModule {
+					line = strings.Replace(line, monorepoSDKModule, standaloneSDKModule, 1)
 					sdkRequired = true
 				}
 			}
@@ -759,7 +803,7 @@ func rewriteStandaloneReplace(line string) (rewritten string, keep, isSDK bool) 
 		return line, true, false
 	}
 	oldPath := fields[1]
-	if oldPath == standaloneSDKModule {
+	if oldPath == standaloneSDKModule || oldPath == monorepoSDKModule {
 		return sdkReplaceLine, true, true
 	}
 	if isSofaOnlyModule(oldPath) {

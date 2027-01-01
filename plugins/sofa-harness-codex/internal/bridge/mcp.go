@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	nibsdk "github.com/lonegunmanb/nib/sdk/go"
+	nibsdk "github.com/lonegunmanb/sofa/nib/sdk/go"
 	"io"
 	"strings"
 )

@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // Credential modes accepted through harness_options_json.auth_mode.

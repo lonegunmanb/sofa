@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-plugin/runner"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"

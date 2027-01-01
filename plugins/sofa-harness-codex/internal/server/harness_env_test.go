@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 // readChildEnvDump parses the flat KEY=VALUE environment a fake codex child

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package nib.harness.v2;
 
-option go_package = "github.com/lonegunmanb/nib/sdk/go/harnessv2;harnessv2";
+option go_package = "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2;harnessv2";
 
 service AgentHarness {
   rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);

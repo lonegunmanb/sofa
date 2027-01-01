@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	sdk "github.com/lonegunmanb/nib/sdk/go"
+	sdk "github.com/lonegunmanb/sofa/nib/sdk/go"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"

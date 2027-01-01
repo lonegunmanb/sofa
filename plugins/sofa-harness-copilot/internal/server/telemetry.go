@@ -17,7 +17,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/google/uuid"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 )
 
 const maxCommandPreviewBytes = 4096

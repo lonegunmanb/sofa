@@ -21,8 +21,8 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
-	sdk "github.com/lonegunmanb/nib/sdk/go"
-	v2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	sdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	v2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"

@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	sdk "github.com/github/copilot-sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

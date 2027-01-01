@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	sdk "github.com/lonegunmanb/nib/sdk/go"
-	harnessv2 "github.com/lonegunmanb/nib/sdk/go/harnessv2"
+	sdk "github.com/lonegunmanb/sofa/nib/sdk/go"
+	harnessv2 "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
