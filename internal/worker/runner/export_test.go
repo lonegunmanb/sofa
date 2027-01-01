@@ -171,3 +171,12 @@ func v2TestBuiltinTools() []harnessruntime.BuiltinToolSpec {
 	}
 	return out
 }
+
+// SetHostSubprocessOpenerForTest swaps the host opener seam for tests and returns a restore function.
+func SetHostSubprocessOpenerForTest(
+	fn func(pluginPath, workspaceDir string, baseEnv []string, opts harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error),
+) func() {
+	prev := newHostSubprocessOpener
+	newHostSubprocessOpener = fn
+	return func() { newHostSubprocessOpener = prev }
+}

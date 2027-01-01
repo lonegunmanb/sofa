@@ -144,6 +144,55 @@ type nibTerminalAdoption struct {
 type nibTerminalPersistFunc func(context.Context, nibTerminalAdoption) error
 type nibTerminalAckFunc func(context.Context, string, uint64, time.Time) (*task.AckTaskTerminalResp, error)
 
+type nibTerminalAdoptionKey struct {
+	canonAddr  string
+	taskID     string
+	generation uint64
+}
+
+// withNibTerminalAdoption serializes terminal adoption and ACK for one task identity.
+// Duplicate notifications wait for the in-flight owner and then re-enter the normal
+// idempotency checks, so a settled receipt is observed without a second side effect.
+func (a *RunActor) withNibTerminalAdoption(
+	ctx context.Context,
+	check nibTerminalCheck,
+	fn func() (bool, error),
+) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := nibTerminalAdoptionKey{
+		canonAddr:  check.canonAddr,
+		taskID:     check.taskID,
+		generation: check.generation,
+	}
+	for {
+		done := make(chan struct{})
+		actual, loaded := a.nibTerminalAdoptions.LoadOrStore(key, done)
+		if loaded {
+			select {
+			case <-actual.(chan struct{}):
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		return a.runNibTerminalAdoption(key, done, fn)
+	}
+}
+
+func (a *RunActor) runNibTerminalAdoption(
+	key nibTerminalAdoptionKey,
+	done chan struct{},
+	fn func() (bool, error),
+) (bool, error) {
+	defer func() {
+		a.nibTerminalAdoptions.Delete(key)
+		close(done)
+	}()
+	return fn()
+}
+
 // nibTerminalAdopter enforces Iron Rule 6: pin artifacts, persist upper state, then ACK.
 type nibTerminalAdopter struct {
 	pinner  RunArtifactPinner
@@ -263,6 +312,12 @@ func nibTerminalCheckStatus(rec *nodeStateRecord) bool {
 
 // nibRetryPendingAck re-sends only the final ACK step after a crash past persistence.
 func (a *RunActor) nibRetryPendingAck(ctx context.Context, bridge *NibTaskBridge, check nibTerminalCheck) (bool, error) {
+	return a.withNibTerminalAdoption(ctx, check, func() (bool, error) {
+		return a.nibRetryPendingAckLocked(ctx, bridge, check)
+	})
+}
+
+func (a *RunActor) nibRetryPendingAckLocked(ctx context.Context, bridge *NibTaskBridge, check nibTerminalCheck) (bool, error) {
 	a.mu.Lock()
 	cur, ok, err := a.loadStateLocked(ctx)
 	if err != nil || !ok {
@@ -392,6 +447,12 @@ func (a *RunActor) resetNibTaskForReauthorize(ctx context.Context, check nibTerm
 }
 
 func (a *RunActor) adoptNibTerminalReceipt(ctx context.Context, bridge *NibTaskBridge, check nibTerminalCheck, resp *task.GetTaskResp) (bool, error) {
+	return a.withNibTerminalAdoption(ctx, check, func() (bool, error) {
+		return a.adoptNibTerminalReceiptLocked(ctx, bridge, check, resp)
+	})
+}
+
+func (a *RunActor) adoptNibTerminalReceiptLocked(ctx context.Context, bridge *NibTaskBridge, check nibTerminalCheck, resp *task.GetTaskResp) (bool, error) {
 	receipt := resp.Terminal
 	if receipt == nil || receipt.TaskID != check.taskID || receipt.Generation != check.generation {
 		return false, nil
