@@ -117,7 +117,12 @@ func TestApplySofaWorkerOptionsWiresHooks(t *testing.T) {
 	require.NotNil(t, opts.CheckpointMarkerValidator)
 	require.NotNil(t, opts.EventPayloadScrubber)
 	assert.Equal(t, "sofa.worker.outcome", opts.OutcomeEventType)
-	assert.ElementsMatch(t, []string{harnessQCVerdictSummaryType, qcVerdictSummaryKind}, opts.EventTypeAllowlist)
+	assert.ElementsMatch(t, []string{
+		harnessQCVerdictSummaryType,
+		qcVerdictSummaryKind,
+		"harness." + ReviseTriageResultKind,
+		ReviseTriageResultKind,
+	}, opts.EventTypeAllowlist)
 
 	task := executor.AssignedTask{
 		TaskID: "task-1", ProcessID: "proc-1",

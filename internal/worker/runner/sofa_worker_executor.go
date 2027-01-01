@@ -3768,6 +3768,8 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "compaction_completed"
 	case EventKindQCVerdictSummary:
 		return QCVerdictSummaryKind
+	case EventKindReviseTriageResult:
+		return ReviseTriageResultKind
 	default:
 		return "unspecified"
 	}

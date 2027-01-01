@@ -62,6 +62,8 @@ func ApplySofaWorkerOptions(opts *nibworker.Options, taskBlobStore SofaTaskBlobS
 	opts.EventTypeAllowlist = append(opts.EventTypeAllowlist,
 		harnessQCVerdictSummaryType,
 		qcVerdictSummaryKind,
+		"harness."+ReviseTriageResultKind,
+		ReviseTriageResultKind,
 	)
 }
 
