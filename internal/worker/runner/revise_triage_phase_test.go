@@ -607,7 +607,8 @@ func TestReviseTriagePhase_KeepBlockerNoProjectionAndReset(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, result.emitted)
 	assert.Equal(t, "revise", qcRes.Verdict.Decision)
-	assert.Empty(t, events)
+	require.Len(t, reviseTriageResultEvents(t, events), 1, "all-upheld triage must emit its structured result")
+	assert.Empty(t, qcVerdictSummaryEvents(events))
 	assert.Len(t, ledger.OpenBlockerIssuesSnapshot(), 2)
 
 	// Caller emits one normal summary on the unchanged revise path.

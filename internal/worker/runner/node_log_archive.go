@@ -102,7 +102,7 @@ func (s *nodeLogArchiveSink) Emit(_ context.Context, event executor.Event) error
 		return nil
 	}
 	eventType := strings.TrimSpace(event.Type)
-	if !strings.HasPrefix(eventType, "harness.") && eventType != QCVerdictSummaryKind {
+	if !strings.HasPrefix(eventType, "harness.") && eventType != QCVerdictSummaryKind && eventType != ReviseTriageResultKind {
 		return nil
 	}
 	record, tail, ok := s.recordForEvent(event)
@@ -213,7 +213,7 @@ func isStructuralLogRecord(record nodeLogArchiveRecord) bool {
 		"gatekeeper_start", "gatekeeper_result", "gatekeeper_failure",
 		"compaction_completed", "session_warning", "session_idle",
 		"subagent_started", "subagent_completed", "subagent_failed",
-		"human_interjection", "board_message":
+		"human_interjection", "board_message", ReviseTriageResultKind:
 		return true
 	default:
 		return false

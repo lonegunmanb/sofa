@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,9 +23,57 @@ import (
 )
 
 const (
-	reviseTriageAuditActor     = "revise_triage"
-	defaultReviseTriageTimeout = 60 * time.Second
+	reviseTriageAuditActor           = "revise_triage"
+	defaultReviseTriageTimeout       = 60 * time.Second
+	reviseTriageResultReasonMaxBytes = 512
 )
+
+// ReviseTriageResultKind is the node log event kind carrying one revise-triage summary.
+const ReviseTriageResultKind = "revise_triage_result"
+
+// EventKindReviseTriageResult is a runner-local sentinel kind mapped onto ReviseTriageResultKind.
+const EventKindReviseTriageResult = harnessruntime.EventKind(-2)
+
+const (
+	reviseTriageActionKeep      = "keep"
+	reviseTriageActionDowngrade = "downgrade"
+)
+
+// ReviseTriageDecisionSummary is the compact per-issue outcome recorded in the triage log event.
+type ReviseTriageDecisionSummary struct {
+	IssueID string `json:"issue_id"`
+	Action  string `json:"action"`
+	Reason  string `json:"reason"`
+}
+
+// ReviseTriageResultSummary is the structured JSON payload emitted on every triage run or skip.
+type ReviseTriageResultSummary struct {
+	Round           int                           `json:"round"`
+	EvaluatedCount  int                           `json:"evaluated_count"`
+	DowngradedCount int                           `json:"downgraded_count"`
+	UpheldCount     int                           `json:"upheld_count"`
+	AllPedantic     bool                          `json:"all_pedantic"`
+	DurationMs      int64                         `json:"duration_ms"`
+	Decisions       []ReviseTriageDecisionSummary `json:"decisions"`
+	Skipped         bool                          `json:"skipped,omitempty"`
+	SkipReason      string                        `json:"skip_reason,omitempty"`
+}
+
+// ParseReviseTriageResult decodes a revise_triage_result log text payload.
+func ParseReviseTriageResult(text string) (ReviseTriageResultSummary, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ReviseTriageResultSummary{}, false
+	}
+	var out ReviseTriageResultSummary
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return ReviseTriageResultSummary{}, false
+	}
+	if out.Round <= 0 && !out.Skipped {
+		return ReviseTriageResultSummary{}, false
+	}
+	return out, true
+}
 
 func formatGatekeeperPassSummary(results []GatekeeperRunResult) string {
 	if len(results) == 0 {
@@ -72,13 +121,17 @@ func (r *WorkerRunner) maybeRunReviseTriageGate(ctx context.Context, st *runStat
 		summaryChanged {
 		return r.runReviseTriageGate(ctx, st, qcRes)
 	}
+	if st.reviseTriageActiveRound() >= 2 {
+		st.emitReviseTriageSkippedResult(ctx, "no new blocker, hint update, or verdict summary change")
+	}
 	return reviseTriageGateResult{}, nil
 }
 
 type reviseTriageGateConfig struct {
-	settings workerspec.ReviseTriageSettings
-	provider provider.Config
-	timeout  time.Duration
+	settings  workerspec.ReviseTriageSettings
+	provider  provider.Config
+	timeout   time.Duration
+	startedAt time.Time
 }
 
 func (r *WorkerRunner) resolveReviseTriageGateConfig(st *runState) (reviseTriageGateConfig, bool) {
@@ -134,6 +187,7 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		}
 		return reviseTriageGateResult{}, nil
 	}
+	cfg.startedAt = time.Now()
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
 	assessment, err := r.completeReviseTriageBatches(triageCtx, st, cfg, qcRes.Verdict.Summary, blockers)
@@ -143,6 +197,16 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		}
 		if errors.Is(err, errReviseTriageInvalidAssessment) {
 			st.emitReviseTriageWarning("revise triage returned an invalid assessment, keeping blockers")
+			st.emitReviseTriageResult(ctx, buildReviseTriageResultSummary(
+				st.reviseTriageActiveRound(),
+				blockers,
+				nil,
+				nil,
+				false,
+				reviseTriageDurationMs(cfg.startedAt),
+				SecretRedactorFromContext(ctx),
+				"invalid assessment; upheld as blocker",
+			))
 		} else {
 			st.emitReviseTriageWarning("revise triage failed, keeping blockers: " + err.Error())
 		}
@@ -210,36 +274,44 @@ func (r *WorkerRunner) completeReviseTriageBatches(ctx context.Context, st *runS
 }
 
 func (r *WorkerRunner) applyReviseTriageAssessment(ctx context.Context, st *runState, qcRes *session.QCResult, cfg reviseTriageGateConfig, blockers []session.QCIssue, assessment ReviseTriageAssessment) (reviseTriageGateResult, error) {
+	redactor := SecretRedactorFromContext(ctx)
+	round := st.reviseTriageActiveRound()
+	durationMs := reviseTriageDurationMs(cfg.startedAt)
 	downgrades, valid := validateReviseTriageAssessment(assessment, blockers)
 	if !valid {
 		st.emitReviseTriageWarning("revise triage returned an invalid assessment, keeping blockers")
+		st.emitReviseTriageResult(ctx, buildReviseTriageResultSummary(round, blockers, nil, nil, false, durationMs, redactor, "invalid assessment; upheld as blocker"))
 		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
 			return reviseTriageGateResult{}, resetErr
 		}
 		return reviseTriageGateResult{}, nil
 	}
 	if len(downgrades) == 0 {
+		st.emitReviseTriageResult(ctx, buildReviseTriageResultSummary(round, blockers, assessment.Decisions, map[string]struct{}{}, false, durationMs, redactor, ""))
 		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
 			return reviseTriageGateResult{}, resetErr
 		}
 		return reviseTriageGateResult{}, nil
 	}
 	downgradedIDs := make([]string, 0, len(downgrades))
+	appliedDowngrades := make(map[string]struct{}, len(downgrades))
 	for _, decision := range downgrades {
 		if downgradeErr := st.qcLedger.DowngradeIssueToNit(decision.IssueID, reviseTriageAuditActor, decision.Rationale); downgradeErr != nil {
 			st.emitReviseTriageWarning("revise triage failed to downgrade issue, keeping blocker: " + downgradeErr.Error())
 			continue
 		}
 		downgradedIDs = append(downgradedIDs, decision.IssueID)
+		appliedDowngrades[decision.IssueID] = struct{}{}
 	}
+	remaining := st.qcLedger.OpenBlockerIssuesSnapshot()
+	allPedantic := len(remaining) == 0
+	st.emitReviseTriageResult(ctx, buildReviseTriageResultSummary(round, blockers, assessment.Decisions, appliedDowngrades, allPedantic, durationMs, redactor, ""))
 	if len(downgradedIDs) == 0 {
 		if resetErr := r.resetConsecutivePedanticQCRounds(ctx, st); resetErr != nil {
 			return reviseTriageGateResult{}, resetErr
 		}
 		return reviseTriageGateResult{}, nil
 	}
-	remaining := st.qcLedger.OpenBlockerIssuesSnapshot()
-	allPedantic := len(remaining) == 0
 	previousConsecutive := st.consecutivePedanticQCRounds
 	wasBroken := st.qcCircuitBroken
 	if allPedantic {
@@ -443,6 +515,136 @@ func (s *runState) emitReviseTriageWarning(text string) {
 		Text:              text,
 		ErrorMessage:      text,
 	})
+}
+
+func (s *runState) reviseTriageActiveRound() int {
+	if s == nil {
+		return 0
+	}
+	if round := s.effectiveQCAuditRound(); round > 0 {
+		return round
+	}
+	return s.qcRound
+}
+
+func (s *runState) emitReviseTriageSkippedResult(ctx context.Context, reason string) {
+	if s == nil {
+		return
+	}
+	s.emitReviseTriageResult(ctx, ReviseTriageResultSummary{
+		Round:      s.reviseTriageActiveRound(),
+		Decisions:  []ReviseTriageDecisionSummary{},
+		Skipped:    true,
+		SkipReason: reason,
+	})
+}
+
+func (s *runState) emitReviseTriageResult(ctx context.Context, result ReviseTriageResultSummary) {
+	if s == nil || s.req.OnEvent == nil {
+		return
+	}
+	redactor := SecretRedactorFromContext(ctx)
+	if result.Decisions == nil {
+		result.Decisions = []ReviseTriageDecisionSummary{}
+	}
+	for index := range result.Decisions {
+		result.Decisions[index].Reason = scrubReviseTriageResultReason(redactor, result.Decisions[index].Reason)
+	}
+	result.SkipReason = scrubReviseTriageResultReason(redactor, result.SkipReason)
+	if result.Round <= 0 {
+		result.Round = s.reviseTriageActiveRound()
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return
+	}
+	s.req.OnEvent(harnessruntime.Event{
+		TimestampUnixNano: time.Now().UnixNano(),
+		Kind:              EventKindReviseTriageResult,
+		SessionRole:       reviseTriageAuditActor,
+		Round:             result.Round,
+		Text:              string(encoded),
+	})
+}
+
+func reviseTriageDurationMs(startedAt time.Time) int64 {
+	if startedAt.IsZero() {
+		return 0
+	}
+	duration := time.Since(startedAt).Milliseconds()
+	if duration < 0 {
+		return 0
+	}
+	return duration
+}
+
+func scrubReviseTriageResultReason(redactor *redact.Redactor, reason string) string {
+	reason = strings.TrimSpace(reason)
+	if redactor != nil && reason != "" {
+		reason = redactor.ScrubStrict(reason)
+	}
+	return strings.TrimSpace(truncateUTF8Bytes(reason, reviseTriageResultReasonMaxBytes))
+}
+
+func buildReviseTriageResultSummary(round int, blockers []session.QCIssue, decisions []ReviseTriageDecision, applied map[string]struct{}, allPedantic bool, durationMs int64, redactor *redact.Redactor, fallbackReason string) ReviseTriageResultSummary {
+	summaries := buildReviseTriageDecisionSummaries(blockers, decisions, applied, redactor, fallbackReason)
+	downgraded := 0
+	for _, summary := range summaries {
+		if summary.Action == reviseTriageActionDowngrade {
+			downgraded++
+		}
+	}
+	return ReviseTriageResultSummary{
+		Round:           round,
+		EvaluatedCount:  len(blockers),
+		DowngradedCount: downgraded,
+		UpheldCount:     len(blockers) - downgraded,
+		AllPedantic:     allPedantic,
+		DurationMs:      durationMs,
+		Decisions:       summaries,
+	}
+}
+
+func buildReviseTriageDecisionSummaries(blockers []session.QCIssue, decisions []ReviseTriageDecision, applied map[string]struct{}, redactor *redact.Redactor, fallbackReason string) []ReviseTriageDecisionSummary {
+	byID := make(map[string]ReviseTriageDecision, len(decisions))
+	for _, decision := range decisions {
+		byID[strings.TrimSpace(decision.IssueID)] = decision
+	}
+	out := make([]ReviseTriageDecisionSummary, 0, len(blockers))
+	for _, blocker := range blockers {
+		entry := ReviseTriageDecisionSummary{
+			IssueID: blocker.ID,
+			Action:  reviseTriageActionKeep,
+			Reason:  fallbackReason,
+		}
+		decision, ok := byID[blocker.ID]
+		if !ok && fallbackReason == "" {
+			entry.Reason = "upheld as blocker"
+		}
+		if ok {
+			switch decision.Decision {
+			case ReviseTriageDecisionDowngradeToNit:
+				if _, downgraded := applied[blocker.ID]; downgraded {
+					entry.Action = reviseTriageActionDowngrade
+					entry.Reason = decision.Rationale
+				} else if fallbackReason == "" {
+					entry.Reason = "downgrade not applied; upheld as blocker"
+				}
+			case ReviseTriageDecisionKeepBlocker:
+				entry.Reason = decision.Rationale
+			}
+		}
+		entry.Reason = scrubReviseTriageResultReason(redactor, entry.Reason)
+		if entry.Reason == "" {
+			if entry.Action == reviseTriageActionDowngrade {
+				entry.Reason = "downgraded to nit"
+			} else {
+				entry.Reason = "upheld as blocker"
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 const reviseTriageGitStatMaxBytes = 8 << 10
