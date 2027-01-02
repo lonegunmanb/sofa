@@ -16,6 +16,7 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
 
 	"github.com/lonegunmanb/sofa/nib/artifact"
@@ -53,6 +54,11 @@ type serverConfig struct {
 	blobLegacyReadPrefixMap map[string][]string
 	blobGCInterval          time.Duration
 	blobGCPrefix            string
+	postgresDSN             string
+	postgresSchema          string
+	storeBackend            string
+	decisionStoreBackend    string
+	pinStoreBackend         string
 	eventJournalBackend     string
 	eventJournalMaxEvents   int
 	eventJournalMaxAge      time.Duration
@@ -70,6 +76,8 @@ type serverBase struct {
 	blobStore        blob.Store
 	blobSigningKey   []byte
 	clock            func() time.Time
+	postgresPool     *pgxpool.Pool
+	storeClosers     *serverStoreClosers
 }
 
 func newServerCommand() *cobra.Command {
@@ -105,12 +113,17 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
 	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
 	cmd.Flags().StringArrayVar(&cfg.blobLegacyReadPrefixes, "blob-legacy-read-prefix", nil, "legacy blob read prefix allowlist entry (<namespace>=<prefix>)")
-	cmd.Flags().StringVar(&cfg.eventJournalBackend, "event-journal-backend", "file", "event journal storage backend (file or dapr)")
+	cmd.Flags().StringVar(&cfg.postgresDSN, "postgres-dsn", "", "PostgreSQL connection string for external Dapr postgres stores (env: NIB_POSTGRES_DSN)")
+	cmd.Flags().StringVar(&cfg.postgresSchema, "postgres-schema", "", "PostgreSQL schema for postgres stores (env: NIB_POSTGRES_SCHEMA, default public)")
+	cmd.Flags().StringVar(&cfg.storeBackend, "store-backend", "", "default storage backend for all stores (file, dapr, or postgres)")
+	cmd.Flags().StringVar(&cfg.decisionStoreBackend, "decision-store-backend", "file", "decision store storage backend (file or postgres)")
+	cmd.Flags().StringVar(&cfg.pinStoreBackend, "pin-store-backend", "file", "artifact pin store storage backend (file or postgres)")
+	cmd.Flags().StringVar(&cfg.eventJournalBackend, "event-journal-backend", "file", "event journal storage backend (file, dapr, or postgres)")
 	cmd.Flags().IntVar(&cfg.eventJournalMaxEvents, "event-journal-max-events", server.DefaultEventJournalMaxEvents, "maximum retained event journal entries")
 	cmd.Flags().DurationVar(&cfg.eventJournalMaxAge, "event-journal-max-age", server.DefaultEventJournalMaxAge, "maximum retained event journal age")
-	cmd.Flags().StringVar(&cfg.runStoreBackend, "run-store-backend", "file", "run store storage backend (file or dapr)")
+	cmd.Flags().StringVar(&cfg.runStoreBackend, "run-store-backend", "file", "run store storage backend (file, dapr, or postgres)")
 	cmd.Flags().IntVar(&cfg.runStoreMaxRuns, "run-store-max-runs", 1000, "maximum run records retained by the Dapr run store (other backends do not evict)")
-	cmd.Flags().StringVar(&cfg.schemaStoreBackend, "schema-store-backend", "file", "schema store storage backend (file or dapr)")
+	cmd.Flags().StringVar(&cfg.schemaStoreBackend, "schema-store-backend", "file", "schema store storage backend (file, dapr, or postgres)")
 	cmd.Flags().IntVar(&cfg.schemaStoreMaxSchemas, "schema-store-max-schemas", 256, "maximum retained executor schemas")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
@@ -141,6 +154,14 @@ func startServerBlobGC(
 }
 
 func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig) error {
+	backends, err := resolveStoreBackends(cmd, cfg)
+	if err != nil {
+		return err
+	}
+	cfg = backends.applyTo(cfg)
+	if cfg.hasPostgresStore() {
+		cfg.postgresDSN, cfg.postgresSchema = resolveServerPostgresConnection(cfg)
+	}
 	if err := validateEventJournalConfig(cfg); err != nil {
 		return err
 	}
@@ -150,7 +171,6 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 	if err := validateSchemaStoreConfig(cfg); err != nil {
 		return err
 	}
-	cfg.schemaStoreBackend = strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
 	if path := strings.TrimSpace(cfg.authPrincipalsFile); path != "" {
 		principals, err := loadAuthPrincipalsFile(path)
 		if err != nil {
@@ -166,11 +186,16 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 		return fmt.Errorf("blob legacy read prefixes: %w", err)
 	}
 	cfg.blobLegacyReadPrefixMap = legacyReadPrefixes
-	stateDir, err := ensureStateDir(cfg.stateDir)
-	if err != nil {
-		return err
+	var stateDir string
+	blobDefaultDir := ""
+	if needsStateDir(cfg) {
+		stateDir, err = ensureStateDir(cfg.stateDir)
+		if err != nil {
+			return err
+		}
+		blobDefaultDir = filepath.Join(stateDir, "blobs")
 	}
-	blobStore, err := cfg.blob.open(ctx, filepath.Join(stateDir, "blobs"))
+	blobStore, err := cfg.blob.open(ctx, blobDefaultDir)
 	if err != nil {
 		return fmt.Errorf("initialize BlobStore: %w", err)
 	}
@@ -178,11 +203,13 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 		cfg.dispatcherInterval = 200 * time.Millisecond
 	}
 	base := serverBase{
-		stateDir:         stateDir,
-		nameResolutionDB: resolveNameResolutionDB(cfg.nameResolutionDB, stateDir),
-		blobStore:        blobStore,
-		blobSigningKey:   []byte(cfg.blobSigningKey),
-		clock:            func() time.Time { return time.Now().UTC() },
+		stateDir:       stateDir,
+		blobStore:      blobStore,
+		blobSigningKey: []byte(cfg.blobSigningKey),
+		clock:          func() time.Time { return time.Now().UTC() },
+	}
+	if stateDir != "" {
+		base.nameResolutionDB = resolveNameResolutionDB(cfg.nameResolutionDB, stateDir)
 	}
 	if strings.TrimSpace(cfg.daprGRPCPort) != "" {
 		return runExternalServer(ctx, cmd, cfg, base)
@@ -191,9 +218,9 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 }
 
 func validateEventJournalConfig(cfg serverConfig) error {
-	backend := strings.TrimSpace(cfg.eventJournalBackend)
-	if backend != "file" && backend != "dapr" {
-		return fmt.Errorf("event-journal-backend must be \"file\" or \"dapr\", got %q", cfg.eventJournalBackend)
+	backend := cfg.effectiveStoreBackend(cfg.eventJournalBackend)
+	if backend != "file" && backend != "dapr" && backend != "postgres" {
+		return fmt.Errorf("event-journal-backend must be \"file\", \"dapr\", or \"postgres\", got %q", cfg.eventJournalBackend)
 	}
 	if cfg.eventJournalMaxEvents <= 0 {
 		return fmt.Errorf("event-journal-max-events must be > 0, got %d", cfg.eventJournalMaxEvents)
@@ -205,9 +232,9 @@ func validateEventJournalConfig(cfg serverConfig) error {
 }
 
 func validateRunStoreConfig(cfg serverConfig) error {
-	backend := strings.TrimSpace(cfg.runStoreBackend)
-	if backend != "file" && backend != "dapr" {
-		return fmt.Errorf("run-store-backend must be \"file\" or \"dapr\", got %q", cfg.runStoreBackend)
+	backend := cfg.effectiveStoreBackend(cfg.runStoreBackend)
+	if backend != "file" && backend != "dapr" && backend != "postgres" {
+		return fmt.Errorf("run-store-backend must be \"file\", \"dapr\", or \"postgres\", got %q", cfg.runStoreBackend)
 	}
 	if cfg.runStoreMaxRuns <= 0 {
 		return fmt.Errorf("run-store-max-runs must be > 0, got %d", cfg.runStoreMaxRuns)
@@ -216,9 +243,9 @@ func validateRunStoreConfig(cfg serverConfig) error {
 }
 
 func validateSchemaStoreConfig(cfg serverConfig) error {
-	backend := strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
-	if backend != "file" && backend != "dapr" {
-		return fmt.Errorf("schema-store-backend must be \"file\" or \"dapr\", got %q", cfg.schemaStoreBackend)
+	backend := cfg.effectiveStoreBackend(cfg.schemaStoreBackend)
+	if backend != "file" && backend != "dapr" && backend != "postgres" {
+		return fmt.Errorf("schema-store-backend must be \"file\", \"dapr\", or \"postgres\", got %q", cfg.schemaStoreBackend)
 	}
 	if cfg.schemaStoreMaxSchemas <= 0 {
 		return fmt.Errorf("schema-store-max-schemas must be > 0, got %d", cfg.schemaStoreMaxSchemas)
@@ -392,10 +419,56 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 	return errors.Join(runErr, stopServer(srv, mgr, nil))
 }
 
-func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig, base serverBase) error {
+type externalServerCleanup struct {
+	stopBlobGC func()
+	srv        *server.Server
+	closers    *serverStoreClosers
+	client     daprclient.Client
+	pool       *pgxpool.Pool
+}
+
+func (c *externalServerCleanup) close() error {
+	if c == nil {
+		return nil
+	}
+	var errs []error
+	if c.stopBlobGC != nil {
+		c.stopBlobGC()
+	}
+	ctx, cancel := shutdownContext()
+	defer cancel()
+	if c.srv != nil {
+		if err := c.srv.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("stop nib server: %w", err))
+		}
+	}
+	if c.closers != nil {
+		if err := c.closers.closeAll(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.client != nil {
+		c.client.Close()
+	}
+	if c.pool != nil {
+		c.pool.Close()
+	}
+	return errors.Join(errs...)
+}
+
+func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig, base serverBase) (retErr error) {
 	internalAddr, err := ensureConcreteAddr(cfg.internalListen)
 	if err != nil {
 		return err
+	}
+	cleanup := &externalServerCleanup{}
+	if cfg.hasPostgresStore() {
+		pool, err := openAndVerifyServerPostgres(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		cleanup.pool = pool
+		base.postgresPool = pool
 	}
 	restoreEnv := setProcessEnv(map[string]string{
 		common.AppAPITokenEnvVar: cfg.appAPIToken,
@@ -403,36 +476,42 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 		"DAPR_API_TOKEN":         cfg.daprAPIToken,
 	})
 	defer restoreEnv()
+	defer func() {
+		retErr = errors.Join(retErr, cleanup.close())
+	}()
 	client, err := connectExternalDapr(cfg.daprGRPCPort)
 	if err != nil {
 		return err
 	}
+	cleanup.client = client
 	var clientRef atomic.Pointer[daprclient.Client]
 	clientRef.Store(&client)
 	base.internalAddr = internalAddr
 	base.appToken = cfg.appAPIToken
+	base.storeClosers = &serverStoreClosers{}
+	cleanup.closers = base.storeClosers
 	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, clientProvider(&clientRef), nil, func() string {
 		return cfg.daprAPIToken
 	})
 	if err != nil {
-		client.Close()
 		return err
 	}
+	cleanup.srv = srv
 	stopBlobGC, err := startServerBlobGC(ctx, base.blobStore, pinStore, cfg, cmd)
 	if err != nil {
-		return errors.Join(fmt.Errorf("initialize blob garbage collector: %w", err), stopServer(srv, nil, client))
+		return fmt.Errorf("initialize blob garbage collector: %w", err)
 	}
-	defer stopBlobGC()
-	if err := srv.StartInternal(ctx); err != nil {
-		return errors.Join(fmt.Errorf("start internal server: %w", err), stopServer(srv, nil, client))
+	cleanup.stopBlobGC = stopBlobGC
+	if err := startServerInternal(srv, ctx); err != nil {
+		return fmt.Errorf("start internal server: %w", err)
 	}
 	if err := srv.StartPublic(ctx); err != nil {
-		return errors.Join(fmt.Errorf("start public server: %w", err), stopServer(srv, nil, client))
+		return fmt.Errorf("start public server: %w", err)
 	}
 	go dispatcher.Run(ctx)
 	printServerBanner(cmd, srv)
 	<-ctx.Done()
-	return stopServer(srv, nil, client)
+	return nil
 }
 
 func newServerBundle(
@@ -442,33 +521,9 @@ func newServerBundle(
 	httpPortProvider func() int,
 	apiTokenProvider func() string,
 ) (*server.Server, *server.Dispatcher, artifact.PinStore, error) {
-	pinStore, err := artifact.NewFilePinStore(filepath.Join(base.stateDir, "artifact-pins.json"))
+	stores, err := newServerBundleStores(cfg, base, provider)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
-	}
-	var decisionStore server.DecisionStore
-	if strings.TrimSpace(base.stateDir) != "" {
-		decisionStore, err = server.NewFileDecisionStoreWithClock(filepath.Join(base.stateDir, "nib-decisions.json"), base.clock)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("initialize decision store: %w", err)
-		}
-	} else {
-		decisionStore = server.NewMemoryDecisionStore(base.clock)
-	}
-	eventJournal, err := newEventJournalStore(cfg, base, provider)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("initialize event journal: %w", err)
-	}
-	runStore, err := newRunStoreForBundle(cfg, base, provider)
-	if err != nil {
-		_ = eventJournal.Close()
-		return nil, nil, nil, fmt.Errorf("initialize run store: %w", err)
-	}
-	schemaStore, err := newSchemaStoreForBundle(cfg, base, provider)
-	if err != nil {
-		_ = eventJournal.Close()
-		_ = runStore.Close()
-		return nil, nil, nil, fmt.Errorf("initialize schema store: %w", err)
+		return nil, nil, nil, err
 	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
@@ -491,24 +546,90 @@ func newServerBundle(
 		BlobLegacyReadPrefixes: cfg.blobLegacyReadPrefixMap,
 		BlobSigningKey:         base.blobSigningKey,
 		BlobPresignTTL:         cfg.blobPresignTTL,
-		Decisions:              decisionStore,
-		EventJournal:           eventJournal,
-		Runs:                   runStore,
-		Schemas:                schemaStore,
+		Decisions:              stores.decision,
+		EventJournal:           stores.eventJournal,
+		Runs:                   stores.runStore,
+		Schemas:                stores.schemaStore,
 		Clock:                  base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,
 			SchedulerAlg:   sched.ScoringStrategy(cfg.schedulerAlg),
-			PinStore:       pinStore,
+			PinStore:       stores.pinStore,
 		},
 	})
 	if err != nil {
-		_ = eventJournal.Close()
-		_ = runStore.Close()
-		_ = schemaStore.Close()
+		stores.rollback()
 		return nil, nil, nil, fmt.Errorf("create nib server: %w", err)
 	}
-	return srv, dispatcher, pinStore, nil
+	stores.attachClosers(base.storeClosers)
+	return srv, dispatcher, stores.pinStore, nil
+}
+
+type serverBundleStores struct {
+	pinStore     artifact.PinStore
+	decision     server.DecisionStore
+	eventJournal server.EventJournalStore
+	runStore     server.RunStore
+	schemaStore  server.SchemaStore
+	closers      []io.Closer
+}
+
+func newServerBundleStores(cfg serverConfig, base serverBase, provider server.DaprClientProvider) (*serverBundleStores, error) {
+	stores := &serverBundleStores{}
+	var err error
+	if stores.pinStore, err = newPinStoreForBundle(cfg, base); err != nil {
+		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
+	stores.recordCloser(stores.pinStore)
+	if stores.decision, err = newDecisionStoreForBundle(cfg, base); err != nil {
+		stores.rollback()
+		return nil, fmt.Errorf("initialize decision store: %w", err)
+	}
+	stores.recordCloser(stores.decision)
+	if stores.eventJournal, err = newEventJournalStore(cfg, base, provider); err != nil {
+		stores.rollback()
+		return nil, fmt.Errorf("initialize event journal: %w", err)
+	}
+	if stores.runStore, err = newRunStoreForBundle(cfg, base, provider); err != nil {
+		stores.rollback()
+		return nil, fmt.Errorf("initialize run store: %w", err)
+	}
+	if stores.schemaStore, err = newSchemaStoreForBundle(cfg, base, provider); err != nil {
+		stores.rollback()
+		return nil, fmt.Errorf("initialize schema store: %w", err)
+	}
+	return stores, nil
+}
+
+func (s *serverBundleStores) recordCloser(store any) {
+	if closer, ok := store.(io.Closer); ok {
+		s.closers = append(s.closers, closer)
+	}
+}
+
+func (s *serverBundleStores) rollback() {
+	if s == nil {
+		return
+	}
+	if s.eventJournal != nil {
+		_ = s.eventJournal.Close()
+	}
+	if s.runStore != nil {
+		_ = s.runStore.Close()
+	}
+	if s.schemaStore != nil {
+		_ = s.schemaStore.Close()
+	}
+	_ = closeStoreClosersReverse(s.closers)
+}
+
+func (s *serverBundleStores) attachClosers(target *serverStoreClosers) {
+	if s == nil || target == nil {
+		return
+	}
+	for _, closer := range s.closers {
+		target.add(closer)
+	}
 }
 
 func newRunStoreForBundle(
@@ -516,10 +637,7 @@ func newRunStoreForBundle(
 	base serverBase,
 	provider server.DaprClientProvider,
 ) (server.RunStore, error) {
-	backend := strings.TrimSpace(cfg.runStoreBackend)
-	if backend == "" {
-		backend = "file"
-	}
+	backend := cfg.effectiveStoreBackend(cfg.runStoreBackend)
 	maxRuns := cfg.runStoreMaxRuns
 	if maxRuns <= 0 {
 		maxRuns = 1000
@@ -533,8 +651,10 @@ func newRunStoreForBundle(
 		return server.NewFileRunStore(filepath.Join(base.stateDir, "nib-runs.json"), storeCfg)
 	case "dapr":
 		return server.NewDaprRunStore(server.DaprStateClientAdapter{ClientProvider: provider}, storeCfg), nil
+	case "postgres":
+		return newPostgresRunStoreFromBase(base, cfg, storeCfg)
 	default:
-		return nil, fmt.Errorf("unknown run store backend %q", cfg.runStoreBackend)
+		return nil, fmt.Errorf("unknown run store backend %q", backend)
 	}
 }
 
@@ -543,10 +663,7 @@ func newSchemaStoreForBundle(
 	base serverBase,
 	provider server.DaprClientProvider,
 ) (server.SchemaStore, error) {
-	backend := strings.ToLower(strings.TrimSpace(cfg.schemaStoreBackend))
-	if backend == "" {
-		backend = "file"
-	}
+	backend := cfg.effectiveStoreBackend(cfg.schemaStoreBackend)
 	maxSchemas := cfg.schemaStoreMaxSchemas
 	if maxSchemas <= 0 {
 		maxSchemas = 256
@@ -560,8 +677,10 @@ func newSchemaStoreForBundle(
 		return server.NewFileSchemaStore(filepath.Join(base.stateDir, "nib-schemas.json"), storeCfg)
 	case "dapr":
 		return server.NewDaprSchemaStore(server.DaprStateClientAdapter{ClientProvider: provider}, storeCfg), nil
+	case "postgres":
+		return newPostgresSchemaStoreFromBase(base, cfg, storeCfg)
 	default:
-		return nil, fmt.Errorf("unknown schema store backend %q", cfg.schemaStoreBackend)
+		return nil, fmt.Errorf("unknown schema store backend %q", backend)
 	}
 }
 
@@ -575,11 +694,13 @@ func newEventJournalStore(
 		MaxAge:    cfg.eventJournalMaxAge,
 		Clock:     base.clock,
 	}
-	switch backend := strings.TrimSpace(cfg.eventJournalBackend); backend {
+	switch backend := cfg.effectiveStoreBackend(cfg.eventJournalBackend); backend {
 	case "", "file":
 		return server.NewFileEventJournalStore(filepath.Join(base.stateDir, "nib-events.jsonl"), journalCfg)
 	case "dapr":
 		return server.NewDaprEventJournalStore(server.DaprStateClientAdapter{ClientProvider: provider}, journalCfg), nil
+	case "postgres":
+		return newPostgresEventJournalStoreFromBase(base, cfg, journalCfg)
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", backend)
 	}
