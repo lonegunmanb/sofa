@@ -255,7 +255,7 @@ func (r *Runner) inspect(ctx context.Context, conn migrationConn) (SchemaStatus,
 
 func (r *Runner) metadataTableExists(ctx context.Context, conn migrationConn) (bool, error) {
 	values, err := conn.QueryRow(ctx,
-		"SELECT to_regclass(format('%I.%I', $1, 'nib_schema_migrations'))::text",
+		"SELECT to_regclass(format('%I.%I', $1::text, 'nib_schema_migrations'))::text",
 		r.schema)
 	if err != nil {
 		return false, fmt.Errorf("check postgres migration metadata table: %w", err)
