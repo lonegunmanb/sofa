@@ -4,10 +4,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type testComponentMetaItem struct {
+	Name         string `yaml:"name"`
+	Value        string `yaml:"value,omitempty"`
+	SecretKeyRef *struct {
+		Name string `yaml:"name"`
+		Key  string `yaml:"key,omitempty"`
+	} `yaml:"secretKeyRef,omitempty"`
+}
+
 type testComponentManifest struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
@@ -24,20 +35,35 @@ type testComponentManifest struct {
 		Name string `yaml:"name"`
 	} `yaml:"metadata"`
 	Spec struct {
-		Type     string `yaml:"type"`
-		Version  string `yaml:"version"`
-		Metadata []struct {
-			Name         string `yaml:"name"`
-			Value        string `yaml:"value,omitempty"`
-			SecretKeyRef *struct {
-				Name string `yaml:"name"`
-				Key  string `yaml:"key,omitempty"`
-			} `yaml:"secretKeyRef,omitempty"`
-		} `yaml:"metadata,omitempty"`
+		Type     string                  `yaml:"type"`
+		Version  string                  `yaml:"version"`
+		Metadata []testComponentMetaItem `yaml:"metadata,omitempty"`
 	} `yaml:"spec"`
 	Auth *struct {
 		SecretStore string `yaml:"secretStore"`
 	} `yaml:"auth,omitempty"`
+}
+
+func parseTestComponentManifest(t *testing.T, raw []byte) testComponentManifest {
+	t.Helper()
+	var comp testComponentManifest
+	require.NoError(t, yaml.Unmarshal(raw, &comp))
+	return comp
+}
+
+func testMetaByName(comp testComponentManifest) map[string]testComponentMetaItem {
+	meta := make(map[string]testComponentMetaItem, len(comp.Spec.Metadata))
+	for _, item := range comp.Spec.Metadata {
+		meta[item.Name] = item
+	}
+	return meta
+}
+
+func requireTestMeta(t *testing.T, meta map[string]testComponentMetaItem, name string) testComponentMetaItem {
+	t.Helper()
+	item, ok := meta[name]
+	require.True(t, ok, "manifest metadata must contain %q", name)
+	return item
 }
 
 func TestEnsureMasterKey_CreatesAndPreservesIdempotently(t *testing.T) {
@@ -493,4 +519,893 @@ func TestWriteComponentsWithOptions_RejectsInvalidPubSub(t *testing.T) {
 			require.Error(t, writeErr)
 		})
 	}
+}
+
+func TestWriteComponentsWithOptions_ZeroValueMatchesLegacySQLiteByteForByte(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	keyPath, err := EnsureMasterKey(stateDir)
+	require.NoError(t, err)
+
+	legacyDir, err := WriteComponents(stateDir, keyPath)
+	require.NoError(t, err)
+	fileNames := []string{"local-secrets.yaml", "statestore.yaml", "pubsub.yaml"}
+	legacy := make(map[string][]byte, len(fileNames))
+	for _, name := range fileNames {
+		raw, readErr := os.ReadFile(filepath.Join(legacyDir, name))
+		require.NoError(t, readErr)
+		legacy[name] = raw
+	}
+
+	zeroDir, err := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, legacyDir, zeroDir)
+	for _, name := range fileNames {
+		raw, readErr := os.ReadFile(filepath.Join(zeroDir, name))
+		require.NoError(t, readErr)
+		assert.Equal(t, legacy[name], raw, "%s must remain byte-for-byte identical for zero-value ComponentsOptions", name)
+	}
+
+	expectedState := fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+    name: sofa-statestore
+spec:
+    type: state.sqlite
+    version: v1
+    metadata:
+        - name: connectionString
+          value: file:%s
+        - name: actorStateStore
+          value: "true"
+        - name: primaryEncryptionKey
+          secretKeyRef:
+            name: masterEncryptionKey
+            key: masterEncryptionKey
+        - name: timeout
+          value: 10s
+        - name: busyTimeout
+          value: 5s
+auth:
+    secretStore: sofa-secrets
+`, filepath.ToSlash(filepath.Join(stateDir, "actor-state.db")))
+	assert.Equal(t, expectedState, string(legacy["statestore.yaml"]))
+
+	expectedPubSub := `apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+    name: sofa-pubsub
+spec:
+    type: pubsub.in-memory
+    version: v1
+`
+	assert.Equal(t, expectedPubSub, string(legacy["pubsub.yaml"]))
+
+	expectedLocal := fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+    name: sofa-secrets
+spec:
+    type: secretstores.local.file
+    version: v1
+    metadata:
+        - name: secretsFile
+          value: %s
+`, keyPath)
+	assert.Equal(t, expectedLocal, string(legacy["local-secrets.yaml"]))
+
+	explicitDir, err := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{
+		StateStore: StateStoreOptions{Type: StateStoreTypeSQLite},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, zeroDir, explicitDir)
+	explicitState, err := os.ReadFile(filepath.Join(explicitDir, "statestore.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, legacy["statestore.yaml"], explicitState)
+}
+
+func TestStateStoreOptions_SQLiteRejectsPostgresFields(t *testing.T) {
+	t.Parallel()
+
+	dsn := "postgres://sofa:s3cret-sqlite-dsn@db.internal:5432/sofa"
+	tests := []struct {
+		name   string
+		opts   StateStoreOptions
+		secret string
+	}{
+		{name: "schema", opts: StateStoreOptions{Schema: "app_ns"}},
+		{name: "table prefix", opts: StateStoreOptions{TablePrefix: "dapr_actor_"}},
+		{name: "metadata table name", opts: StateStoreOptions{MetadataTableName: "dapr_actor_metadata"}},
+		{name: "cleanup interval", opts: StateStoreOptions{CleanupInterval: "1h"}},
+		{name: "secret store", opts: StateStoreOptions{SecretStore: "sofa-secrets"}},
+		{name: "connection string", opts: StateStoreOptions{ConnectionString: dsn}, secret: "s3cret-sqlite-dsn"},
+		{name: "allow plaintext flag", opts: StateStoreOptions{AllowPlaintextConnectionString: true}},
+		{name: "connection string secret ref", opts: StateStoreOptions{ConnectionStringSecretRef: &SecretRef{Name: "pg-secret"}}},
+		{name: "primary encryption key secret ref", opts: StateStoreOptions{PrimaryEncryptionKeySecretRef: &SecretRef{Name: "pg-secret"}}},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			keyPath, err := EnsureMasterKey(stateDir)
+			require.NoError(t, err)
+			_, writeErr := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{StateStore: tt.opts})
+			require.Error(t, writeErr)
+			if tt.secret != "" {
+				assert.NotContains(t, writeErr.Error(), tt.secret)
+			}
+		})
+	}
+
+	_, err := StateStoreOptions{Type: StateStoreTypeSQLite}.normalized()
+	require.NoError(t, err)
+	_, err = StateStoreOptions{Type: "state.redis"}.normalized()
+	require.Error(t, err)
+}
+
+func TestRenderPostgresStateStoreYAML_SchemaAndSecretRefs(t *testing.T) {
+	t.Parallel()
+
+	raw, err := RenderPostgresStateStoreYAML(StateStoreOptions{
+		Schema:                        "app_ns",
+		ConnectionStringSecretRef:     &SecretRef{Name: "pg-secret", Key: "connectionString"},
+		PrimaryEncryptionKeySecretRef: &SecretRef{Name: "pg-secret", Key: "encryptionKey"},
+		SecretStore:                   "sofa-pg-secrets",
+	})
+	require.NoError(t, err)
+
+	comp := parseTestComponentManifest(t, raw)
+	assert.Equal(t, "dapr.io/v1alpha1", comp.APIVersion)
+	assert.Equal(t, "Component", comp.Kind)
+	assert.Equal(t, StateStoreComponentName, comp.Metadata.Name)
+	assert.Equal(t, StateStoreTypePostgres, comp.Spec.Type)
+	assert.Equal(t, "v2", comp.Spec.Version)
+	require.NotNil(t, comp.Auth)
+	assert.Equal(t, "sofa-pg-secrets", comp.Auth.SecretStore)
+
+	meta := testMetaByName(comp)
+	assert.Equal(t, "true", requireTestMeta(t, meta, "actorStateStore").Value)
+	assert.Equal(t, "app_ns.dapr_actor_", requireTestMeta(t, meta, "tablePrefix").Value)
+	assert.Equal(t, "app_ns.dapr_actor_metadata", requireTestMeta(t, meta, "metadataTableName").Value)
+	assert.Equal(t, "1h", requireTestMeta(t, meta, "cleanupInterval").Value)
+
+	conn := requireTestMeta(t, meta, "connectionString")
+	assert.Empty(t, conn.Value)
+	require.NotNil(t, conn.SecretKeyRef)
+	assert.Equal(t, "pg-secret", conn.SecretKeyRef.Name)
+	assert.Equal(t, "connectionString", conn.SecretKeyRef.Key)
+
+	enc := requireTestMeta(t, meta, "primaryEncryptionKey")
+	assert.Empty(t, enc.Value)
+	require.NotNil(t, enc.SecretKeyRef)
+	assert.Equal(t, "pg-secret", enc.SecretKeyRef.Name)
+	assert.Equal(t, "encryptionKey", enc.SecretKeyRef.Key)
+}
+
+func TestRenderPostgresStateStoreYAML_DefaultsAndPlaintextOptIn(t *testing.T) {
+	t.Parallel()
+
+	dsn := "postgres://sofa:p%40ss@db.internal:5432/sofa?sslmode=require"
+	raw, err := RenderPostgresStateStoreYAML(StateStoreOptions{
+		Type:                           StateStoreTypePostgres,
+		ConnectionString:               dsn,
+		AllowPlaintextConnectionString: true,
+	})
+	require.NoError(t, err)
+
+	comp := parseTestComponentManifest(t, raw)
+	assert.Equal(t, StateStoreComponentName, comp.Metadata.Name)
+	assert.Equal(t, StateStoreTypePostgres, comp.Spec.Type)
+	assert.Equal(t, "v2", comp.Spec.Version)
+	assert.Nil(t, comp.Auth)
+
+	meta := testMetaByName(comp)
+	assert.Equal(t, "true", requireTestMeta(t, meta, "actorStateStore").Value)
+	assert.Equal(t, "dapr_actor_", requireTestMeta(t, meta, "tablePrefix").Value)
+	assert.Equal(t, "dapr_actor_metadata", requireTestMeta(t, meta, "metadataTableName").Value)
+	assert.Equal(t, "1h", requireTestMeta(t, meta, "cleanupInterval").Value)
+	conn := requireTestMeta(t, meta, "connectionString")
+	assert.Equal(t, dsn, conn.Value)
+	assert.Nil(t, conn.SecretKeyRef)
+	_, hasEncryption := meta["primaryEncryptionKey"]
+	assert.False(t, hasEncryption)
+}
+
+func TestRenderPostgresStateStoreYAML_RejectsPlaintextByDefaultWithoutLeakingDSN(t *testing.T) {
+	t.Parallel()
+
+	const password = "s3cret-password-value"
+	dsn := "postgres://sofa:" + password + "@db.internal:5432/sofa?sslmode=require"
+
+	_, err := RenderPostgresStateStoreYAML(StateStoreOptions{ConnectionString: dsn})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), password)
+	assert.NotContains(t, err.Error(), dsn)
+
+	stateDir := t.TempDir()
+	_, err = WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:             StateStoreTypePostgres,
+			ConnectionString: dsn,
+		},
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), password)
+	assert.NotContains(t, err.Error(), dsn)
+
+	_, statErr := os.Stat(filepath.Join(stateDir, "components"))
+	assert.True(t, os.IsNotExist(statErr), "failed validation must not create component files")
+}
+
+func TestRenderPostgresStateStoreYAML_RejectsInvalidConnectionAndSecretStoreOptions(t *testing.T) {
+	t.Parallel()
+
+	const password = "s3cret-invalid-options"
+	dsn := "postgres://sofa:" + password + "@db.internal:5432/sofa"
+	tests := []struct {
+		name   string
+		opts   StateStoreOptions
+		secret string
+	}{
+		{name: "missing connection", opts: StateStoreOptions{}},
+		{name: "missing connection with allow flag", opts: StateStoreOptions{AllowPlaintextConnectionString: true}},
+		{name: "plaintext without opt in", opts: StateStoreOptions{ConnectionString: dsn}, secret: password},
+		{
+			name: "plaintext and secret ref",
+			opts: StateStoreOptions{
+				ConnectionString:               dsn,
+				AllowPlaintextConnectionString: true,
+				ConnectionStringSecretRef:      &SecretRef{Name: "pg-secret", Key: "connectionString"},
+				SecretStore:                    "pg-secrets",
+			},
+			secret: password,
+		},
+		{
+			name: "connection secret ref without secret store",
+			opts: StateStoreOptions{ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"}},
+		},
+		{
+			name: "primary encryption ref without secret store",
+			opts: StateStoreOptions{
+				ConnectionString:               dsn,
+				AllowPlaintextConnectionString: true,
+				PrimaryEncryptionKeySecretRef:  &SecretRef{Name: "pg-secret", Key: "encryptionKey"},
+			},
+			secret: password,
+		},
+		{
+			name:   "secret store without secret ref",
+			opts:   StateStoreOptions{ConnectionString: dsn, AllowPlaintextConnectionString: true, SecretStore: "pg-secrets"},
+			secret: password,
+		},
+		{
+			name: "connection secret ref missing name",
+			opts: StateStoreOptions{ConnectionStringSecretRef: &SecretRef{Key: "connectionString"}, SecretStore: "pg-secrets"},
+		},
+		{
+			name: "connection secret ref whitespace name",
+			opts: StateStoreOptions{ConnectionStringSecretRef: &SecretRef{Name: "   ", Key: "connectionString"}, SecretStore: "pg-secrets"},
+		},
+		{
+			name: "whitespace plaintext without connection",
+			opts: StateStoreOptions{ConnectionString: "   ", AllowPlaintextConnectionString: true},
+		},
+		{
+			name: "primary encryption ref missing name",
+			opts: StateStoreOptions{
+				ConnectionStringSecretRef:     &SecretRef{Name: "pg-secret", Key: "connectionString"},
+				PrimaryEncryptionKeySecretRef: &SecretRef{Key: "encryptionKey"},
+				SecretStore:                   "pg-secrets",
+			},
+		},
+		{name: "sqlite type rejected", opts: StateStoreOptions{Type: StateStoreTypeSQLite}},
+		{
+			name: "unsupported type rejected",
+			opts: StateStoreOptions{
+				Type:                      "state.redis",
+				ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"},
+				SecretStore:               "pg-secrets",
+			},
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := RenderPostgresStateStoreYAML(tt.opts)
+			require.Error(t, err)
+			if tt.secret != "" {
+				assert.NotContains(t, err.Error(), tt.secret)
+			}
+		})
+	}
+}
+
+func TestRenderPostgresStateStoreYAML_TableNameAndSchemaValidation(t *testing.T) {
+	t.Parallel()
+
+	maxSchema := "a" + strings.Repeat("b", 62)
+	maxPrefix := "a" + strings.Repeat("b", 57)
+	maxMeta := "a" + strings.Repeat("b", 62)
+	withSecret := func(opts StateStoreOptions) StateStoreOptions {
+		opts.ConnectionStringSecretRef = &SecretRef{Name: "pg-secret", Key: "connectionString"}
+		opts.SecretStore = "pg-secrets"
+		return opts
+	}
+
+	tests := []struct {
+		name              string
+		opts              StateStoreOptions
+		wantErr           bool
+		wantTablePrefix   string
+		wantMetadataTable string
+	}{
+		{
+			name:              "custom schema and tables",
+			opts:              withSecret(StateStoreOptions{Schema: "app_ns", TablePrefix: "sofa_actor_", MetadataTableName: "sofa_metadata"}),
+			wantTablePrefix:   "app_ns.sofa_actor_",
+			wantMetadataTable: "app_ns.sofa_metadata",
+		},
+		{
+			name:              "maximum identifier lengths",
+			opts:              withSecret(StateStoreOptions{Schema: maxSchema, TablePrefix: maxPrefix, MetadataTableName: maxMeta}),
+			wantTablePrefix:   maxSchema + "." + maxPrefix,
+			wantMetadataTable: maxSchema + "." + maxMeta,
+		},
+		{
+			name:              "defaults without schema",
+			opts:              withSecret(StateStoreOptions{}),
+			wantTablePrefix:   "dapr_actor_",
+			wantMetadataTable: "dapr_actor_metadata",
+		},
+		{name: "schema uppercase", opts: withSecret(StateStoreOptions{Schema: "App_NS"}), wantErr: true},
+		{name: "schema leading digit", opts: withSecret(StateStoreOptions{Schema: "1app"}), wantErr: true},
+		{name: "schema hyphen", opts: withSecret(StateStoreOptions{Schema: "app-ns"}), wantErr: true},
+		{name: "schema whitespace", opts: withSecret(StateStoreOptions{Schema: " app_ns"}), wantErr: true},
+		{name: "schema too long", opts: withSecret(StateStoreOptions{Schema: "a" + strings.Repeat("b", 63)}), wantErr: true},
+		{name: "table prefix uppercase", opts: withSecret(StateStoreOptions{TablePrefix: "Dapr_actor_"}), wantErr: true},
+		{name: "table prefix leading digit", opts: withSecret(StateStoreOptions{TablePrefix: "1dapr_"}), wantErr: true},
+		{name: "table prefix hyphen", opts: withSecret(StateStoreOptions{TablePrefix: "dapr-actor_"}), wantErr: true},
+		{name: "table prefix whitespace", opts: withSecret(StateStoreOptions{TablePrefix: " dapr_actor_"}), wantErr: true},
+		{name: "table prefix too long", opts: withSecret(StateStoreOptions{TablePrefix: "a" + strings.Repeat("b", 58)}), wantErr: true},
+		{name: "table prefix nib", opts: withSecret(StateStoreOptions{TablePrefix: "nib_"}), wantErr: true},
+		{name: "table prefix nib actor", opts: withSecret(StateStoreOptions{TablePrefix: "nib_actor_"}), wantErr: true},
+		{name: "metadata table nib", opts: withSecret(StateStoreOptions{MetadataTableName: "nib_actor_metadata"}), wantErr: true},
+		{name: "metadata table uppercase", opts: withSecret(StateStoreOptions{MetadataTableName: "Dapr_metadata"}), wantErr: true},
+		{name: "metadata table leading digit", opts: withSecret(StateStoreOptions{MetadataTableName: "1metadata"}), wantErr: true},
+		{name: "metadata table too long", opts: withSecret(StateStoreOptions{MetadataTableName: "a" + strings.Repeat("b", 63)}), wantErr: true},
+		{
+			name:    "effective state table and metadata collide",
+			opts:    withSecret(StateStoreOptions{TablePrefix: "dapr_", MetadataTableName: "dapr_state"}),
+			wantErr: true,
+		},
+		{
+			name:    "effective state table and metadata collide with schema",
+			opts:    withSecret(StateStoreOptions{Schema: "app_ns", TablePrefix: "dapr_", MetadataTableName: "dapr_state"}),
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := RenderPostgresStateStoreYAML(tt.opts)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			comp := parseTestComponentManifest(t, raw)
+			meta := testMetaByName(comp)
+			assert.Equal(t, tt.wantTablePrefix, requireTestMeta(t, meta, "tablePrefix").Value)
+			assert.Equal(t, tt.wantMetadataTable, requireTestMeta(t, meta, "metadataTableName").Value)
+		})
+	}
+}
+
+func TestRenderPostgresStateStoreYAML_CleanupIntervalValidation(t *testing.T) {
+	t.Parallel()
+
+	withSecret := func(opts StateStoreOptions) StateStoreOptions {
+		opts.ConnectionStringSecretRef = &SecretRef{Name: "pg-secret", Key: "connectionString"}
+		opts.SecretStore = "pg-secrets"
+		return opts
+	}
+
+	valid := []struct {
+		input string
+		want  string
+	}{
+		{input: "", want: "1h"},
+		{input: "1h", want: "1h"},
+		{input: "30m", want: "30m"},
+		{input: "-1s", want: "-1s"},
+		{input: "-1h", want: "-1h"},
+		{input: "0s", want: "0s"},
+		{input: "3600", want: "3600"},
+		{input: "0", want: "0"},
+		{input: "1h30m", want: "1h30m"},
+		{input: "0.5s", want: "0.5s"},
+		{input: "999999", want: "999999"},
+		{input: "9223372036", want: "9223372036"},
+	}
+	for _, tc := range valid {
+		tc := tc
+		t.Run("valid_"+tc.input, func(t *testing.T) {
+			t.Parallel()
+			raw, err := RenderPostgresStateStoreYAML(withSecret(StateStoreOptions{CleanupInterval: tc.input}))
+			require.NoError(t, err)
+			comp := parseTestComponentManifest(t, raw)
+			assert.Equal(t, tc.want, requireTestMeta(t, testMetaByName(comp), "cleanupInterval").Value)
+		})
+	}
+
+	invalid := []string{
+		"-1", "-5", "abc", "1.5", "+5", "1d", " ", " 1h", "1h ", "0x10", "1e3",
+		"9223372037", "9223372036854775808",
+	}
+	for _, input := range invalid {
+		input := input
+		t.Run("invalid_"+strings.TrimSpace(input), func(t *testing.T) {
+			t.Parallel()
+			_, err := RenderPostgresStateStoreYAML(withSecret(StateStoreOptions{CleanupInterval: input}))
+			require.Error(t, err)
+		})
+	}
+
+	for _, input := range []string{"9223372037", "9223372036854775808"} {
+		input := input
+		t.Run("overflow_before_manifest_"+input, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			_, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+				StateStore: withSecret(StateStoreOptions{Type: StateStoreTypePostgres, CleanupInterval: input}),
+			})
+			require.Error(t, err)
+			_, statErr := os.Stat(filepath.Join(stateDir, "components"))
+			assert.True(t, os.IsNotExist(statErr), "overflow cleanup interval must fail before emitting a manifest")
+		})
+	}
+}
+
+func TestRenderPostgresStateStoreYAML_PreservesOpaqueCredentialInputs(t *testing.T) {
+	t.Parallel()
+
+	raw, err := RenderPostgresStateStoreYAML(StateStoreOptions{
+		ConnectionStringSecretRef:     &SecretRef{Name: "pg-secret", Key: "DSN "},
+		PrimaryEncryptionKeySecretRef: &SecretRef{Name: "active key ", Key: "encryptionKey"},
+		SecretStore:                   "vault-secrets",
+	})
+	require.NoError(t, err)
+
+	comp := parseTestComponentManifest(t, raw)
+	require.NotNil(t, comp.Auth)
+	assert.Equal(t, "vault-secrets", comp.Auth.SecretStore)
+	meta := testMetaByName(comp)
+	conn := requireTestMeta(t, meta, "connectionString")
+	require.NotNil(t, conn.SecretKeyRef)
+	assert.Equal(t, "pg-secret", conn.SecretKeyRef.Name)
+	assert.Equal(t, "DSN ", conn.SecretKeyRef.Key)
+	const (
+		dsnKeyWithSpace    = "DSN "
+		dsnKeyWithoutSpace = "DSN"
+	)
+	secretEntries := make(map[string]string, 2)
+	secretEntries[dsnKeyWithSpace] = "postgres://intended.internal:5432/sofa"
+	secretEntries[dsnKeyWithoutSpace] = "postgres://wrong.internal:5432/sofa"
+	assert.Equal(t, "postgres://intended.internal:5432/sofa", secretEntries[conn.SecretKeyRef.Key])
+
+	enc := requireTestMeta(t, meta, "primaryEncryptionKey")
+	require.NotNil(t, enc.SecretKeyRef)
+	assert.Equal(t, "active key ", enc.SecretKeyRef.Name)
+	assert.Equal(t, "encryptionKey", enc.SecretKeyRef.Key)
+
+	const dsnWithTrailingSpace = "postgres://sofa@db.internal:5432/sofa?password=sample "
+	raw, err = RenderPostgresStateStoreYAML(StateStoreOptions{
+		ConnectionString:               dsnWithTrailingSpace,
+		AllowPlaintextConnectionString: true,
+	})
+	require.NoError(t, err)
+	comp = parseTestComponentManifest(t, raw)
+	conn = requireTestMeta(t, testMetaByName(comp), "connectionString")
+	assert.Equal(t, dsnWithTrailingSpace, conn.Value)
+	assert.True(t, strings.HasSuffix(conn.Value, "?password=sample "))
+
+	_, err = RenderPostgresStateStoreYAML(StateStoreOptions{ConnectionString: dsnWithTrailingSpace})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "sample")
+	assert.NotContains(t, err.Error(), dsnWithTrailingSpace)
+}
+
+func TestRenderPostgresStateStoreYAML_QuotesReservedIdentifiers(t *testing.T) {
+	t.Parallel()
+
+	withSecret := func(opts StateStoreOptions) StateStoreOptions {
+		opts.ConnectionStringSecretRef = &SecretRef{Name: "pg-secret", Key: "connectionString"}
+		opts.SecretStore = "pg-secrets"
+		return opts
+	}
+
+	tests := []struct {
+		name              string
+		opts              StateStoreOptions
+		wantTablePrefix   string
+		wantMetadataTable string
+	}{
+		{
+			name:              "reserved schema",
+			opts:              withSecret(StateStoreOptions{Schema: "user"}),
+			wantTablePrefix:   `"user".dapr_actor_`,
+			wantMetadataTable: `"user".dapr_actor_metadata`,
+		},
+		{
+			name:              "reserved metadata table",
+			opts:              withSecret(StateStoreOptions{MetadataTableName: "order"}),
+			wantTablePrefix:   "dapr_actor_",
+			wantMetadataTable: `"order"`,
+		},
+		{
+			name:              "reserved schema and metadata table",
+			opts:              withSecret(StateStoreOptions{Schema: "user", MetadataTableName: "order"}),
+			wantTablePrefix:   `"user".dapr_actor_`,
+			wantMetadataTable: `"user"."order"`,
+		},
+		{
+			name:              "type function keyword metadata table",
+			opts:              withSecret(StateStoreOptions{MetadataTableName: "join"}),
+			wantTablePrefix:   "dapr_actor_",
+			wantMetadataTable: `"join"`,
+		},
+		{
+			name:              "ordinary schema unchanged",
+			opts:              withSecret(StateStoreOptions{Schema: "app_ns"}),
+			wantTablePrefix:   "app_ns.dapr_actor_",
+			wantMetadataTable: "app_ns.dapr_actor_metadata",
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := RenderPostgresStateStoreYAML(tt.opts)
+			require.NoError(t, err)
+			meta := testMetaByName(parseTestComponentManifest(t, raw))
+			assert.Equal(t, tt.wantTablePrefix, requireTestMeta(t, meta, "tablePrefix").Value)
+			assert.Equal(t, tt.wantMetadataTable, requireTestMeta(t, meta, "metadataTableName").Value)
+		})
+	}
+
+	_, err := RenderPostgresStateStoreYAML(withSecret(StateStoreOptions{Schema: "user", TablePrefix: "nib_"}))
+	require.Error(t, err)
+	_, err = RenderPostgresStateStoreYAML(withSecret(StateStoreOptions{MetadataTableName: "nib_order"}))
+	require.Error(t, err)
+}
+
+func TestRenderPostgresStateStoreYAML_SecretRefOmitsEmptyKey(t *testing.T) {
+	t.Parallel()
+
+	raw, err := RenderPostgresStateStoreYAML(StateStoreOptions{
+		ConnectionStringSecretRef: &SecretRef{Name: "pg-secret"},
+		SecretStore:               "pg-secrets",
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "key:")
+
+	comp := parseTestComponentManifest(t, raw)
+	conn := requireTestMeta(t, testMetaByName(comp), "connectionString")
+	require.NotNil(t, conn.SecretKeyRef)
+	assert.Equal(t, "pg-secret", conn.SecretKeyRef.Name)
+	assert.Empty(t, conn.SecretKeyRef.Key)
+}
+
+func TestWriteComponentsWithOptions_PostgresSkipsLocalSecretsWithoutKeyFile(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	componentsDir, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                          StateStoreTypePostgres,
+			ConnectionStringSecretRef:     &SecretRef{Name: "pg-secret", Key: "connectionString"},
+			PrimaryEncryptionKeySecretRef: &SecretRef{Name: "pg-secret", Key: "encryptionKey"},
+			SecretStore:                   "pg-secrets",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(stateDir, "components"), componentsDir)
+
+	_, statErr := os.Stat(filepath.Join(componentsDir, "local-secrets.yaml"))
+	assert.True(t, os.IsNotExist(statErr), "postgres mode must skip local-secrets.yaml when keyFilePath is empty")
+
+	stateRaw, err := os.ReadFile(filepath.Join(componentsDir, "statestore.yaml"))
+	require.NoError(t, err)
+	stateComp := parseTestComponentManifest(t, stateRaw)
+	assert.Equal(t, StateStoreTypePostgres, stateComp.Spec.Type)
+	assert.Equal(t, "v2", stateComp.Spec.Version)
+	require.NotNil(t, stateComp.Auth)
+	assert.Equal(t, "pg-secrets", stateComp.Auth.SecretStore)
+	meta := testMetaByName(stateComp)
+	conn := requireTestMeta(t, meta, "connectionString")
+	require.NotNil(t, conn.SecretKeyRef)
+	assert.Equal(t, "pg-secret", conn.SecretKeyRef.Name)
+	assert.Equal(t, "connectionString", conn.SecretKeyRef.Key)
+	enc := requireTestMeta(t, meta, "primaryEncryptionKey")
+	require.NotNil(t, enc.SecretKeyRef)
+	assert.Equal(t, "pg-secret", enc.SecretKeyRef.Name)
+	assert.Equal(t, "encryptionKey", enc.SecretKeyRef.Key)
+
+	pubSubRaw, err := os.ReadFile(filepath.Join(componentsDir, "pubsub.yaml"))
+	require.NoError(t, err)
+	pubSubComp := parseTestComponentManifest(t, pubSubRaw)
+	assert.Equal(t, PubSubTypeInMemory, pubSubComp.Spec.Type)
+}
+
+func TestWriteComponentsWithOptions_PostgresPlaintextOptInSkipsLocalSecrets(t *testing.T) {
+	t.Parallel()
+
+	dsn := "postgres://sofa:p%40ss@db.internal:5432/sofa?sslmode=require"
+	stateDir := t.TempDir()
+	componentsDir, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                           StateStoreTypePostgres,
+			ConnectionString:               dsn,
+			AllowPlaintextConnectionString: true,
+		},
+	})
+	require.NoError(t, err)
+
+	_, statErr := os.Stat(filepath.Join(componentsDir, "local-secrets.yaml"))
+	assert.True(t, os.IsNotExist(statErr))
+
+	stateRaw, err := os.ReadFile(filepath.Join(componentsDir, "statestore.yaml"))
+	require.NoError(t, err)
+	stateComp := parseTestComponentManifest(t, stateRaw)
+	assert.Equal(t, StateStoreTypePostgres, stateComp.Spec.Type)
+	assert.Nil(t, stateComp.Auth)
+	conn := requireTestMeta(t, testMetaByName(stateComp), "connectionString")
+	assert.Equal(t, dsn, conn.Value)
+	assert.Nil(t, conn.SecretKeyRef)
+}
+
+func TestWriteComponentsWithOptions_PostgresSecretStoreNameRequiresKeyFile(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	opts := ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                      StateStoreTypePostgres,
+			ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"},
+			SecretStore:               SecretStoreComponentName,
+		},
+	}
+
+	_, err := WriteComponentsWithOptions(stateDir, "", opts)
+	require.Error(t, err)
+	_, statErr := os.Stat(filepath.Join(stateDir, "components"))
+	assert.True(t, os.IsNotExist(statErr), "invalid keyFilePath combination must not create component files")
+
+	keyPath, err := EnsureMasterKey(stateDir)
+	require.NoError(t, err)
+	componentsDir, err := WriteComponentsWithOptions(stateDir, keyPath, opts)
+	require.NoError(t, err)
+
+	secretsRaw, err := os.ReadFile(filepath.Join(componentsDir, "local-secrets.yaml"))
+	require.NoError(t, err)
+	secretsComp := parseTestComponentManifest(t, secretsRaw)
+	assert.Equal(t, "secretstores.local.file", secretsComp.Spec.Type)
+	require.Len(t, secretsComp.Spec.Metadata, 1)
+	assert.Equal(t, "secretsFile", secretsComp.Spec.Metadata[0].Name)
+	assert.Equal(t, keyPath, secretsComp.Spec.Metadata[0].Value)
+
+	stateRaw, err := os.ReadFile(filepath.Join(componentsDir, "statestore.yaml"))
+	require.NoError(t, err)
+	stateComp := parseTestComponentManifest(t, stateRaw)
+	require.NotNil(t, stateComp.Auth)
+	assert.Equal(t, SecretStoreComponentName, stateComp.Auth.SecretStore)
+}
+
+func TestWriteComponentsWithOptions_PostgresRemovesStaleLocalSecretsWithoutKeyFile(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	keyPath, err := EnsureMasterKey(stateDir)
+	require.NoError(t, err)
+
+	componentsDir, err := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                      StateStoreTypePostgres,
+			ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"},
+			SecretStore:               SecretStoreComponentName,
+		},
+	})
+	require.NoError(t, err)
+	firstStateRaw, err := os.ReadFile(filepath.Join(componentsDir, "statestore.yaml"))
+	require.NoError(t, err)
+	firstStateComp := parseTestComponentManifest(t, firstStateRaw)
+	require.NotNil(t, firstStateComp.Auth)
+	assert.Equal(t, SecretStoreComponentName, firstStateComp.Auth.SecretStore)
+	_, statErr := os.Stat(filepath.Join(componentsDir, "local-secrets.yaml"))
+	require.NoError(t, statErr, "setup must generate the owned local secrets manifest")
+
+	unrelatedPath := filepath.Join(componentsDir, "unrelated.yaml")
+	unrelatedContent := []byte("apiVersion: dapr.io/v1alpha1\nkind: Component\n")
+	require.NoError(t, os.WriteFile(unrelatedPath, unrelatedContent, 0o600))
+
+	require.NoError(t, os.Remove(keyPath))
+	componentsDir, err = WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                      StateStoreTypePostgres,
+			ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"},
+			SecretStore:               "vault-secrets",
+		},
+	})
+	require.NoError(t, err)
+
+	_, statErr = os.Stat(filepath.Join(componentsDir, "local-secrets.yaml"))
+	assert.True(t, os.IsNotExist(statErr), "regeneration without a key file must remove obsolete local-secrets.yaml")
+
+	stateRaw, err := os.ReadFile(filepath.Join(componentsDir, "statestore.yaml"))
+	require.NoError(t, err)
+	stateComp := parseTestComponentManifest(t, stateRaw)
+	require.NotNil(t, stateComp.Auth)
+	assert.Equal(t, "vault-secrets", stateComp.Auth.SecretStore)
+
+	gotUnrelated, err := os.ReadFile(unrelatedPath)
+	require.NoError(t, err)
+	assert.Equal(t, unrelatedContent, gotUnrelated, "unrelated manifests must be preserved")
+}
+
+func TestWriteComponentsWithOptions_PostgresPreservesCallerLocalSecretsManifest(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	componentsDir := filepath.Join(stateDir, "components")
+	require.NoError(t, os.MkdirAll(componentsDir, 0o700))
+
+	jsonPath := filepath.Join(stateDir, "app-secrets.json")
+	jsonContent := []byte(`{"dsn":"postgres://app@db.internal/actors"}`)
+	require.NoError(t, os.WriteFile(jsonPath, jsonContent, 0o600))
+
+	manifestPath := filepath.Join(componentsDir, "local-secrets.yaml")
+	original := []byte(fmt.Sprintf(`apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: app-secrets
+spec:
+  type: secretstores.local.file
+  version: v1
+  metadata:
+  - name: secretsFile
+    value: %q
+`, filepath.ToSlash(jsonPath)))
+	require.NoError(t, os.WriteFile(manifestPath, original, 0o600))
+
+	out, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                      StateStoreTypePostgres,
+			ConnectionStringSecretRef: &SecretRef{Name: "dsn", Key: "dsn"},
+			SecretStore:               "app-secrets",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, componentsDir, out)
+
+	gotManifest, err := os.ReadFile(manifestPath)
+	require.NoError(t, err)
+	assert.Equal(t, original, gotManifest, "caller-managed local-secrets.yaml must be preserved byte for byte")
+
+	gotJSON, err := os.ReadFile(jsonPath)
+	require.NoError(t, err)
+	assert.Equal(t, jsonContent, gotJSON, "caller-managed secret store JSON must be preserved")
+
+	stateRaw, err := os.ReadFile(filepath.Join(out, "statestore.yaml"))
+	require.NoError(t, err)
+	stateComp := parseTestComponentManifest(t, stateRaw)
+	require.NotNil(t, stateComp.Auth)
+	assert.Equal(t, "app-secrets", stateComp.Auth.SecretStore)
+	conn := requireTestMeta(t, testMetaByName(stateComp), "connectionString")
+	require.NotNil(t, conn.SecretKeyRef)
+	assert.Equal(t, "dsn", conn.SecretKeyRef.Name)
+	assert.Equal(t, "dsn", conn.SecretKeyRef.Key)
+}
+
+func TestWriteComponentsWithOptions_PostgresPreservesNonOwnedLocalSecretsShapes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		manifest string
+	}{
+		{
+			name: "custom store name",
+			manifest: `apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: sofa-other
+spec:
+  type: secretstores.local.file
+  version: v1
+  metadata:
+  - name: secretsFile
+    value: /tmp/other.json
+`,
+		},
+		{
+			name: "custom store type",
+			manifest: `apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: sofa-secrets
+spec:
+  type: secretstores.kubernetes
+  version: v1
+`,
+		},
+		{
+			name: "extra top-level field",
+			manifest: `apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: sofa-secrets
+scopes:
+- sofa
+spec:
+  type: secretstores.local.file
+  version: v1
+  metadata:
+  - name: secretsFile
+    value: /tmp/custom.json
+`,
+		},
+		{
+			name:     "malformed manifest",
+			manifest: "apiVersion: [unterminated",
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			componentsDir := filepath.Join(stateDir, "components")
+			require.NoError(t, os.MkdirAll(componentsDir, 0o700))
+			manifestPath := filepath.Join(componentsDir, "local-secrets.yaml")
+			original := []byte(tt.manifest)
+			require.NoError(t, os.WriteFile(manifestPath, original, 0o600))
+
+			_, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+				StateStore: StateStoreOptions{
+					Type:                      StateStoreTypePostgres,
+					ConnectionStringSecretRef: &SecretRef{Name: "dsn", Key: "dsn"},
+					SecretStore:               "vault-secrets",
+				},
+			})
+			require.NoError(t, err)
+
+			got, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			assert.Equal(t, original, got, "non-owned local-secrets.yaml must be preserved byte for byte")
+		})
+	}
+}
+
+func TestWriteComponentsWithOptions_PostgresReportsStaleLocalSecretsRemovalError(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	componentsDir := filepath.Join(stateDir, "components")
+	staleDir := filepath.Join(componentsDir, "local-secrets.yaml")
+	require.NoError(t, os.MkdirAll(staleDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(staleDir, "keep"), []byte("keep"), 0o600))
+
+	_, err := WriteComponentsWithOptions(stateDir, "", ComponentsOptions{
+		StateStore: StateStoreOptions{
+			Type:                      StateStoreTypePostgres,
+			ConnectionStringSecretRef: &SecretRef{Name: "pg-secret", Key: "connectionString"},
+			SecretStore:               "vault-secrets",
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "local-secrets.yaml")
 }
