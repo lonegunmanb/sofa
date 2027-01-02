@@ -192,6 +192,9 @@ type serverCommandConfig struct {
 	bf             blobStoreFlags
 	blobGCInterval time.Duration
 	blobGCPrefix   string
+	postgresDSN    string
+	postgresSchema string
+	storeBackend   string
 }
 
 type serverStartup struct {
@@ -205,6 +208,7 @@ type serverStartup struct {
 	advertiseIP      string
 	nibEndpoint      string
 	nibToken         string
+	postgres         serverPostgresConfig
 }
 
 func newServerCommand(opts Options) *cobra.Command {
@@ -247,6 +251,9 @@ func newServerCommand(opts Options) *cobra.Command {
 	bindBlobStoreFlags(cmd, &cfg.bf)
 	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
 	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
+	cmd.Flags().StringVar(&cfg.postgresDSN, "postgres-dsn", "", "PostgreSQL connection string for --store-backend=postgres (env: SOFA_POSTGRES_DSN, NIB_POSTGRES_DSN)")
+	cmd.Flags().StringVar(&cfg.postgresSchema, "postgres-schema", "", "PostgreSQL schema for --store-backend=postgres (env: SOFA_POSTGRES_SCHEMA, NIB_POSTGRES_SCHEMA, default public)")
+	cmd.Flags().StringVar(&cfg.storeBackend, "store-backend", serverStoreBackendFile, "distributed control-plane store backend (file or postgres)")
 	return cmd
 }
 
@@ -277,6 +284,10 @@ func runServerCommand(command *cobra.Command, opts Options, cfg *serverCommandCo
 
 func resolveServerStartup(command *cobra.Command, opts Options, cfg *serverCommandConfig) (*serverStartup, error) {
 	lookup := lookupEnvFunc(opts)
+	postgres, err := ResolveServerPostgresConfig(cfg.storeBackend, cfg.postgresDSN, cfg.postgresSchema, cfg.dev, lookup)
+	if err != nil {
+		return nil, err
+	}
 	advertiseIP := ""
 	if cfg.dev {
 		// The advertised IP is a worker knob: it is resolved (and can fail) only when this process
@@ -341,6 +352,7 @@ func resolveServerStartup(command *cobra.Command, opts Options, cfg *serverComma
 		advertiseIP:      advertiseIP,
 		nibEndpoint:      nibEndpoint,
 		nibToken:         nibToken,
+		postgres:         postgres,
 	}, nil
 }
 
@@ -470,6 +482,9 @@ func distributedConfigFrom(cfg *serverCommandConfig, startup *serverStartup, opt
 		MCPMaxActiveRuns:         cfg.mcpMaxActive,
 		MCPAllowInsecureWebhooks: cfg.mcpAllowHTTP,
 		SchedulerAlg:             startup.schedulerAlg,
+		StoreBackend:             startup.postgres.StoreBackend,
+		PostgresDSN:              startup.postgres.DSN,
+		PostgresSchema:           startup.postgres.Schema,
 	}
 }
 
@@ -515,8 +530,9 @@ func ResolveStallTimeout(flagValue time.Duration, flagChanged bool, lookup func(
 // runDevServerFn / runDistributedServerFn are test seams so the resolved host-sandbox policy can
 // be asserted without booting daprd or the embedded scheduler.
 var (
-	runDevServerFn         = runDevServer
-	runDistributedServerFn = runDistributedServer
+	runDevServerFn           = runDevServer
+	runDistributedServerFn   = runDistributedServer
+	startDistributedBlobGCFn = startControlPlaneBlobGC
 )
 
 const (
@@ -1941,6 +1957,9 @@ type distributedServerConfig struct {
 	BlobGCInterval time.Duration
 	BlobGCPrefix   string
 	SchedulerAlg   string
+	StoreBackend   string
+	PostgresDSN    string
+	PostgresSchema string
 }
 
 type distributedEnvironment struct {
@@ -1951,6 +1970,7 @@ type distributedEnvironment struct {
 	runtimeBin      string
 	eng             sandboxruntime.Engine
 	platform        harnessinstaller.Platform
+	postgres        *distributedPostgresResources
 }
 
 func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg distributedServerConfig) error {
@@ -1958,7 +1978,8 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	if err != nil {
 		return err
 	}
-	stopBlobGC, err := startControlPlaneBlobGC(ctx, env.blobStore, env.pinStore, cfg.BlobGCInterval, cfg.BlobGCPrefix, cmd)
+	defer func() { _ = env.Close() }()
+	stopBlobGC, err := startDistributedBlobGCFn(ctx, env.blobStore, env.pinStore, cfg.BlobGCInterval, cfg.BlobGCPrefix, cmd)
 	if err != nil {
 		return fmt.Errorf("initialize blob garbage collector: %w", err)
 	}
@@ -2027,12 +2048,32 @@ func prepareDistributedEnvironment(ctx context.Context, cfg distributedServerCon
 		RuntimeBin:  runtimeBin,
 		TLSTempRoot: tlsTempRoot,
 	})
-	pinStore, err := openArtifactPinStore(cfg.StateDir)
-	if err != nil {
-		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	var (
+		pinStore artifact.PinStore
+		postgres *distributedPostgresResources
+	)
+	if strings.ToLower(strings.TrimSpace(cfg.StoreBackend)) == serverStoreBackendPostgres {
+		pool, pgPinStore, pgErr := openDistributedPostgresFn(ctx, serverPostgresConfig{
+			StoreBackend: serverStoreBackendPostgres,
+			DSN:          cfg.PostgresDSN,
+			Schema:       cfg.PostgresSchema,
+		})
+		if pgErr != nil {
+			return nil, pgErr
+		}
+		pinStore = pgPinStore
+		postgres = &distributedPostgresResources{pool: pool, pinStore: pgPinStore}
+	} else {
+		pinStore, err = openArtifactPinStore(cfg.StateDir)
+		if err != nil {
+			return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+		}
 	}
 	artifactPinner, err := openRunArtifactPinner(cfg.StateDir, pinStore)
 	if err != nil {
+		if postgres != nil {
+			_ = postgres.close()
+		}
 		return nil, fmt.Errorf("initialize artifact pinner: %w", err)
 	}
 	return &distributedEnvironment{
@@ -2043,6 +2084,7 @@ func prepareDistributedEnvironment(ctx context.Context, cfg distributedServerCon
 		runtimeBin:      runtimeBin,
 		eng:             eng,
 		platform:        detectTargetPlatformBestEffort(ctx, eng),
+		postgres:        postgres,
 	}, nil
 }
 

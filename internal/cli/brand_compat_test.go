@@ -61,6 +61,7 @@ func assertDistributedSofaServerBrand301b(t *testing.T) {
 	}
 	env, err := prepareDistributedEnvironment(t.Context(), cfg)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = env.Close() })
 	provider := func() daprclient.Client { return nil }
 	srv, err := newDistributedServer(cfg, Options{}, env, provider, nil, nil, controlPlaneWiring{}, nil)
 	require.NoError(t, err)

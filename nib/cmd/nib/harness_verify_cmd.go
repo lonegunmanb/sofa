@@ -28,7 +28,7 @@ func newHarnessVerifyCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "verify <plugin-path>",
 		Short: "Run phase-1 static audit and phase-2 mock-LLM chaos verification",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
 			opts.PluginPath = args[0]
 			opts.ProviderType = providerType

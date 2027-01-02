@@ -103,7 +103,8 @@
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/brand",
-        "github.com/lonegunmanb/sofa/nib/model"
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/pgstore"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/blob": {
@@ -148,6 +149,8 @@
         "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover",
         "github.com/lonegunmanb/sofa/nib/harness/verify",
         "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/pgmigrate",
+        "github.com/lonegunmanb/sofa/nib/pgstore",
         "github.com/lonegunmanb/sofa/nib/plugin/installer",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/nib/sched",
@@ -296,6 +299,14 @@
     "github.com/lonegunmanb/sofa/nib/model": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/pgmigrate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/pgstore"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/pgstore": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1": {
       "imports": []
     },
@@ -358,6 +369,7 @@
         "github.com/lonegunmanb/sofa/nib/client",
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/pgstore",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/webui",
@@ -748,6 +760,8 @@
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/verify",
         "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/pgmigrate",
+        "github.com/lonegunmanb/sofa/nib/pgstore",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/nib/sched",

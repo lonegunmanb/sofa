@@ -37,7 +37,7 @@ the black-box verifier in `nib/harness/verify`. The executor plugin wire contrac
 
 | Layer | Packages | Responsibility |
 | :--- | :--- | :--- |
-| **L0 foundation** | `brand`, `model`, `protocol`, `redact`, `blob` (+ `presigned`, `s3`), `checkpoint`, `daprhost`, `actor/relay`, `actorrt`, `actorspec`, `specgen`, `sched`, `sysinfo`, `devicehealth`, `spec`, `grpcutf8`, `internal/jsoncodec` | Product prefixes, zero-dependency task/plugin/run models, cross-actor handoff protocol, secret scrubbing, content-verified local/S3/presigned blob storage, checkpoint envelopes, Dapr host management, model-driven actor runtime and codegen frontend, multidimensional/GPU/taint scheduler, hardware probing, shared spec primitives, protobuf UTF-8 sanitization |
+| **L0 foundation** | `brand`, `model`, `protocol`, `redact`, `blob` (+ `presigned`, `s3`), `checkpoint`, `daprhost`, `pgstore`, `pgmigrate`, `actor/relay`, `actorrt`, `actorspec`, `specgen`, `sched`, `sysinfo`, `devicehealth`, `spec`, `grpcutf8`, `internal/jsoncodec` | Product prefixes, zero-dependency task/plugin/run models, cross-actor handoff protocol, secret scrubbing, content-verified local/S3/presigned blob storage, checkpoint envelopes, Dapr host management (including `state.postgresql` v2 rendering/validation), PostgreSQL pool/DSN-redaction/Schema binding, advisory-lock versioned migration engine and read-only `VerifySchema` gate, model-driven actor runtime and codegen frontend, multidimensional/GPU/taint scheduler, hardware probing, shared spec primitives, protobuf UTF-8 sanitization |
 | **L1 execution & tools** | `artifact`, `sandbox/spec`, `sandbox/runtime`, `harness` (+ `installer`, `runtime`, `spec`, `verify`), `provider`, `mcp`, `tool/gotool`, `tool/runtime`, `llmproxy`, `turnrt`, `plugin/installer`, `pkg/nibexecutor/v1`, `contracts/*` | Artifact specs/pins, multi-runtime sandboxes (Podman/Docker/nerdctl/katacontainer/gvisor, dual-root mounts, RSA-4096 sidecar mTLS, Git adapter seam), AgentHarness runtime/installers/verifier, model-provider retry policy, MCP config model, Go-tool compilation/caching and out-of-band tool IPC, per-attempt LLM proxy, controlled state-machine runtime, versioned plugin trust/cache, generated executor gRPC types, and formal actor/TurnGate/WorkerState specs |
 | **L2 cluster & session** | `actor/registry` (+ `domain`), `actor/task` (+ `domain`), `actor/depgate` (+ `domain`, `runtime`), `actor/gen/{registry,task}`, `session` (+ `gen/turngate`), `worker`, `worker/executor` (+ `container`, `grpccontrol`, `process`), `worker/gen/workerstate`, `worker/daemon`, `worker/secrets`, `client` | Generated `ProcessRegistryActor` and `TaskActor` with their pure domains, dependency gate, session gate/diary/watchdog/redaction, standalone `TaskWorker`, unified `TaskExecutor` SPI, generated `TaskWorker` state machine, log archival and secret resolution, typed Go HTTP/WebSocket client |
 | **L3 control plane & entrypoints** | `server`, `webui`, `web`, `cmd/nib`, `examples/checkpoint_failover` | Standalone HTTP/WebSocket work-plane server and actor host assembly, embedded Vue 3 UI, the `nib server` / `nib worker` / `nib wait` / `nib harness verify` CLI, and the real three-process checkpoint/failover example |
@@ -296,6 +296,56 @@ task from each namespace with the corresponding `TaskSpec.Executor`. The worker 
 names and dispatches each task to the matching fixture; existing coverage for multiple advertised
 executors lives in `nib/cmd/nib/worker_cmd_schema_test.go` and `nib/worker/worker_test.go`.
 
+## External Dapr + PostgreSQL
+
+Local and managed deployments keep the embedded `daprhost` + SQLite/local-file defaults. For an
+external Dapr sidecar with PostgreSQL, all `nib` persistence surfaces (Decisions, Artifact Pins,
+Runs, Executor Schemas, Event Journal, and Dapr actor state through `state.postgresql` v2) live in
+PostgreSQL and no local `actor-state.db`, `nameresolution.db`, `nib-decisions.json`,
+`artifact-pins.json`, `nib-runs.json`, `nib-schemas.json` or `nib-events.jsonl` is created.
+
+1. Run the one-shot migration job once per database/schema (never from the server process):
+
+   ```bash
+   export NIB_POSTGRES_DSN='postgres://nib_migrator:...@db:5432/sofa?sslmode=require'
+   go run ./nib/cmd/nib db migrate --create-schema --postgres-schema=nib --json
+   go run ./nib/cmd/nib db status --postgres-schema=nib --json
+   ```
+
+   `db migrate` acquires a per-schema advisory lock, initializes an empty schema to the built-in
+   version, applies pending versions incrementally, and returns `action: "up_to_date"` on an
+   idempotent re-run. `--dry-run` reports pending versions without DDL; `db status` is read-only.
+   Both commands accept `--postgres-dsn` or `NIB_POSTGRES_DSN`, `--postgres-schema` or
+   `NIB_POSTGRES_SCHEMA` (default `public`), `--connect-timeout`, and `--json`; password material is
+   redacted from all diagnostics.
+2. Start `nib server` against the external sidecar with PostgreSQL stores:
+
+   ```bash
+   export NIB_POSTGRES_DSN='postgres://nib_runtime:...@db:5432/sofa?sslmode=require'
+   go run ./nib/cmd/nib server \
+     --dapr-grpc-port=50001 \
+     --store-backend=postgres \
+     --postgres-schema=nib \
+     --blob-dir=/var/lib/nib/blobs
+   ```
+
+   `--store-backend=postgres` selects PostgreSQL for all five stores (individual
+   `--decision-store-backend`, `--pin-store-backend`, `--run-store-backend`,
+   `--schema-store-backend`, and `--event-journal-backend` flags can override per store).
+   On startup the server performs only a read-only `VerifySchema` check and fails fast with
+   guidance to run `nib db migrate` when the schema is uninitialized, outdated, too new, corrupted,
+   or checksum-mismatched; it never executes DDL. External Dapr mode uses native discovery, so it
+   never generates `dapr-config.yaml` or `nameresolution.db`.
+3. Deploy with the three-role least-privilege model (`nib_migrator` for the migration Job,
+   `nib_runtime` with zero DDL for servers, and `dapr_state` restricted to Dapr's actor tables) and
+   the `secretKeyRef` component template under
+   [`../deploy/external-dapr-postgres`](../deploy/external-dapr-postgres). The same PostgreSQL
+   configuration and startup gate apply to the distributed `sofa server --store-backend=postgres`
+   control plane.
+   The Kubernetes reference builds a combined image from
+   `deploy/external-dapr-postgres/Dockerfile` that installs both `sofa` and `nib`; use `nib` for
+   work-plane commands and `sofa` for control-plane commands rather than a sofa-only release image.
+
 ## Minimal assembly
 
 `nib/examples/checkpoint_failover` is the canonical reference. It registers the pure-compute
@@ -320,8 +370,8 @@ binaries:
 go test ./nib/examples/checkpoint_failover/... -v -count=1
 ```
 
-The CLI entrypoints are `nib server`, `nib worker`, `nib wait <task_id>` and
-`nib harness verify <plugin>` under `nib/cmd/nib` (for example,
+The CLI entrypoints are `nib server`, `nib worker`, `nib wait <task_id>`,
+`nib db migrate|status` and `nib harness verify <plugin>` under `nib/cmd/nib` (for example,
 `go run ./nib/cmd/nib harness verify /path/to/plugin`).
 
 ## Adopting `nib` from `r42` (or `sofa`)

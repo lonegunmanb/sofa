@@ -9,6 +9,7 @@
 - **不做自定义本地 Actor 宿主抽象层**：所有编排与状态代码直接基于 `dapr/go-sdk/actor` 编写。
 - **单机模式**：自动生成指向用户指定状态文件夹的本地 Dapr 组件配置（如本地文件 / SQLite State Store + 本地 PubSub），拉起/连接本地 `daprd`（slim / standalone 模式）。
 - **分布式模式**：多机连接共享 Dapr State Store、PubSub 与 Placement 服务（不强制要求 Kubernetes）。
+- **外部 Dapr + PostgreSQL 模式**：外部 `daprd` 以 `state.postgresql` v2 作为 Actor 状态存储，`nib`/`sofa` 的全部辅助持久化面同样落库 PostgreSQL；本地/托管模式继续默认使用嵌入式 `daprhost` + SQLite + 本地文件，零破坏、零强制外部数据库依赖。
 
 ---
 
@@ -157,3 +158,43 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
 - 安全边界：`attributes` 仅透传 `os` / `arch` / `hostname` / `runtime` 与 `meta.*`，`env.*`、凭据与任意其他键一律丢弃；处理器在注册表依赖缺失时返回 `503`，未授权返回 `401`，注册表报错返回 `500`。
 - CLI `sofa workers list [--all] [--json]` 复用同一端点（`--all` 即 `include_dead=true`），表格列固定为 `PROCESS_ID / HOST/OS / STATUS / CPU (USED/ALLOC) / MEMORY (USED/ALLOC) / GPUS (USED/HEALTHY/TOTAL) / NOTES`；待处理队列非空时追加 `Pending Queue` 段与六维漏斗摘要。
 - 看板 `Workers` 视图按 5000ms 轮询并在 `document.hidden` 时暂停、恢复可见即刷新一次，**不**订阅全局 `sofa-events` WebSocket，避免无过滤的全局流进入纯只读页面。
+
+---
+
+## 8. 外部 Dapr + PostgreSQL 持久化、版本化迁移与权限契约
+
+### 8.1 外部 Dapr 持久化矩阵
+
+外部 Dapr 模式下禁止静默回退到任何本地 `.db` / `.json` / `.jsonl` 状态文件；所有持久化面均为一等 PostgreSQL 支持（纯 Go `github.com/jackc/pgx/v5`，零 CGO）：
+
+| 持久化面 | 本地/托管模式现状 | 外部 Dapr + PostgreSQL 模式 | 归属模块 |
+| :--- | :--- | :--- | :--- |
+| Dapr Actor State (`sofa-statestore`) | `state.sqlite` (`actor-state.db`) | 外部 `daprd` 挂载 `state.postgresql` v2，`tablePrefix: "dapr_actor_"`（`dapr_actor_state`）与 `metadataTableName: "dapr_actor_metadata"`（支持可选 `<schema>.` 前缀） | 外部 `daprd` / `nib/daprhost` 渲染与校验 |
+| Dapr Name Resolution | `nameresolution.sqlite` (`nameresolution.db`) | 外部 Dapr 原生服务发现（Kubernetes DNS / Consul / mDNS）；绝不生成 `dapr-config.yaml` 或 `nameresolution.db` | 外部 Dapr 控制面 |
+| `DecisionStore` | `file` (`nib-decisions.json`) / `memory` | `PostgresDecisionStore`（`nib_decisions`） | `nib/server` |
+| Artifact `PinStore` | `file` (`artifact-pins.json`) / `memory` | `PostgresPinStore`（`nib_artifact_pins` + `nib_artifact_pin_keys`） | `nib/artifact` |
+| `RunStore` | `file` (`nib-runs.json`) / `dapr` | `PostgresRunStore`（`nib_runs`） | `nib/server` |
+| `SchemaStore` | `file` (`nib-schemas.json`) / `dapr` | `PostgresSchemaStore`（`nib_executor_schemas`） | `nib/server` |
+| `EventJournalStore` | `file` (`nib-events.jsonl`) / `dapr` | `PostgresEventJournalStore`（`nib_event_journal` + `nib_event_journal_meta`） | `nib/server` |
+| `sofa` 分布式控制面 PinStore | `file` / `memory` | `--store-backend=postgres` 接入 `PostgresPinStore`（分布式 `sofa server` 不实例化 `nibserver.Server`；其余工作面 Store 由 `nib server` 独立管理） | `internal/cli` |
+
+所有 `nib_*` 业务表与 `dapr_actor_*` 表使用互不重叠的前缀；目标 PostgreSQL Schema 通过 `--postgres-schema` / `NIB_POSTGRES_SCHEMA` / `SOFA_POSTGRES_SCHEMA` 指定（默认 `public`，白名单 `^[a-z_][a-z0-9_]{0,62}$`）。`nib/pgstore.OpenPool` 通过 `search_path` 锁定目标 Schema，严禁追加 `, public` 回退；SQL 标识符一律经 `pgstore.QualifyTable` 安全限定。DSN 凭据（URL userinfo、`?password=`、KV `password='...'` 与畸形串）在所有日志、报错、CLI 输出及默认 YAML 中均由 `pgstore.RedactDSN` 脱敏。
+
+### 8.2 版本化迁移与启动只读门禁契约
+
+- **专用一次性迁移任务**：`nib db migrate` / `sofa db migrate` 通过单条独占连接上的 PostgreSQL Advisory Lock（基于 Schema 的确定性 64 位 FNV-1a 键）串行化并发迁移，在单事务内执行 `SET LOCAL search_path TO <schema>` 与版本化 DDL，并把 `version` / `name` / `checksum_sha256` 记入 `nib_schema_migrations`。
+- **状态语义**：空库视为未初始化，`db migrate` 初始化至当前内置版本；已初始化且同版本经 checksum 校验后幂等返回 `up_to_date`；旧版本按序增量升级；`dry_run` 严禁执行任何 DDL；`db status` 只读输出当前状态与待升级版本；历史断号或 checksum 篡改返回 `ErrSchemaCorrupted` / `ErrChecksumMismatch`；数据库版本高于当前二进制返回 `ErrSchemaTooNew`（绝不降级或放行）。
+- **运行时禁止 DDL**：`nib server` 与分布式 `sofa server` 启动时仅执行只读 `VerifySchema`（位于绑定公开监听端口之前）。未初始化（`ErrSchemaNotInitialized`）、过旧（`ErrSchemaOutdated`）、过新（`ErrSchemaTooNew`）、篡改/断号（`ErrChecksumMismatch` / `ErrSchemaCorrupted`）一律 Fail-Fast，并返回引导执行 `nib db migrate` / `sofa db migrate` 的脱敏错误。
+- **配置入口**：`nib server --store-backend=postgres` 同时切换 5 个 Store 至 PostgreSQL（可用逐 Store 标志覆盖）；分布式 `sofa server --store-backend=postgres` 切换其 PinStore 并强制同一只读门禁；`--dev` 与 `--store-backend=postgres` 互斥（usage error，退出码 2）；`--dev` / `file` 模式完全忽略环境中的 PostgreSQL DSN。
+
+### 8.3 生产三角色最小权限模型
+
+外部 Dapr `state.postgresql` v2 在 `daprd` 启动时会自动执行 `CREATE TABLE IF NOT EXISTS`，因此生产部署必须将迁移、运行时与 Dapr 建表拆分为三个互不越权的 PostgreSQL 角色（完整 SQL、InitContainer/Kubernetes 示例与 DBA 预建表替代方案见 [`deploy/external-dapr-postgres/README.md`](../deploy/external-dapr-postgres/README.md)，组件模板见 [`deploy/external-dapr-postgres/statestore.yaml`](../deploy/external-dapr-postgres/statestore.yaml)）：
+
+1. **`nib_migrator`**：仅用于一次性 InitContainer / pre-upgrade Job 运行 `nib db migrate` / `sofa db migrate`（含 `--create-schema`），对目标 `nib` Schema 拥有 DDL + DML 权限。
+2. **`nib_runtime`**：仅用于 `nib server` / `sofa server` 运行时 Pod，**零 DDL 权限**，只拥有目标 Schema 的 `USAGE`、`nib_*` 表的 `SELECT, INSERT, UPDATE, DELETE` 及 `nib_schema_migrations` 的只读权限。
+3. **`dapr_state`**：仅用于外部 `daprd` 的 `statestore.yaml` `secretKeyRef` 凭据，仅对独立 Dapr Schema（如 `dapr_state`）或 `dapr_actor_state` / `dapr_actor_metadata` 拥有受限 DDL + DML 权限，与 `nib_*` 业务表完全隔离。
+
+`deploy/external-dapr-postgres/statestore.yaml` 标准模板使用 `spec.type: state.postgresql`、`spec.version: v2`、`actorStateStore: "true"`、`tablePrefix: "dapr_actor_"`、`metadataTableName: "dapr_actor_metadata"` 以及 `secretKeyRef` + `auth.secretStore: kubernetes`，绝不包含明文密码。
+
+Kubernetes 部署示例使用 [`deploy/external-dapr-postgres/Dockerfile`](../deploy/external-dapr-postgres/Dockerfile) 构建的合并镜像，同时安装 `/usr/local/bin/sofa` 与 `/usr/local/bin/nib`：`sofa` 用于分布式控制面命令，`nib` 用于工作面命令，避免仅发布 `sofa` 二进制的镜像在迁移 Job 或 `nib server` Pod 启动时因缺少可执行文件而失败。
