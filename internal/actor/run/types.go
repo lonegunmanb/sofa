@@ -695,12 +695,14 @@ const (
 // Run that won durable admission before a global pause fenced its first reconcile: its archive and
 // scoped inputs are retained and it stays visibly parked until SystemResume.
 type StartRunResp struct {
-	Accepted     bool      `json:"accepted"`
-	Parked       bool      `json:"parked,omitempty"`
-	RunID        string    `json:"run_id"`
-	Status       RunStatus `json:"status"`
-	ErrorCode    string    `json:"error_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
+	Accepted     bool       `json:"accepted"`
+	Parked       bool       `json:"parked,omitempty"`
+	RunID        string     `json:"run_id"`
+	Status       RunStatus  `json:"status"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	StableCode   string     `json:"code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // ReconcileReq drives a non-blocking DAG reconciliation pass on a RunActor.
@@ -887,15 +889,19 @@ type PauseRunReq struct {
 	// Generation is the monotonic global system intent generation. Zero means an operator-local
 	// request that is not part of a global transition.
 	Generation uint64 `json:"generation,omitempty"`
+	// ExpectedRevision optionally fences the pause against a stale observed Run revision.
+	ExpectedRevision uint64 `json:"expected_revision,omitempty"`
 }
 
 // PauseRunResp reports the Run status after PauseRun.
 type PauseRunResp struct {
-	Paused       bool      `json:"paused"`
-	RunID        string    `json:"run_id"`
-	Status       RunStatus `json:"status"`
-	ErrorCode    string    `json:"error_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
+	Paused       bool       `json:"paused"`
+	RunID        string     `json:"run_id"`
+	Status       RunStatus  `json:"status"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	StableCode   string     `json:"code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta `json:"error_meta,omitempty"`
 	// PauseSource is the effective persisted provenance after the call.
 	PauseSource string `json:"pause_source,omitempty"`
 	// Skipped is true when a global pause left a manually paused Run untouched.
@@ -911,15 +917,19 @@ type ResumeRunReq struct {
 	// Generation is the monotonic global system intent generation. Zero means an operator-local
 	// request that is not part of a global transition.
 	Generation uint64 `json:"generation,omitempty"`
+	// ExpectedRevision optionally fences the resume against a stale observed Run revision.
+	ExpectedRevision uint64 `json:"expected_revision,omitempty"`
 }
 
 // ResumeRunResp reports the Run status after ResumeRun.
 type ResumeRunResp struct {
-	Resumed      bool      `json:"resumed"`
-	RunID        string    `json:"run_id"`
-	Status       RunStatus `json:"status"`
-	ErrorCode    string    `json:"error_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
+	Resumed      bool       `json:"resumed"`
+	RunID        string     `json:"run_id"`
+	Status       RunStatus  `json:"status"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	StableCode   string     `json:"code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta `json:"error_meta,omitempty"`
 	// Queued is true when the run was still PAUSING: the resume intent is persisted and applies
 	// automatically once the run reaches PAUSED.
 	Queued bool `json:"queued,omitempty"`
@@ -1116,11 +1126,16 @@ type SystemPauseReq struct {
 	Reason       string `json:"reason,omitempty"`
 	GraceSeconds *int   `json:"grace_seconds,omitempty"`
 	Immediate    bool   `json:"immediate,omitempty"`
+	// ExpectedGeneration optionally fences a control-plane request against a stale generation.
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
 }
 
 // SystemResumeReq requests the global resume that clears the global pause lock and resumes only
 // globally paused Runs.
-type SystemResumeReq struct{}
+type SystemResumeReq struct {
+	// ExpectedGeneration optionally fences a control-plane request against a stale generation.
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
+}
 
 // SystemEmergencyStopReq requests the global emergency stop. E-Stop immediately commits the
 // durable global lock with estop provenance, fences all scheduling admission leases, and asks the
@@ -1181,9 +1196,11 @@ type SystemPauseResp struct {
 	QueuedRunIDs []string `json:"queued_run_ids"`
 	QueuedCount  int      `json:"queued_count"`
 	// ResumedRunIDs lists resume transition targets whose resume actually applied (confirmed).
-	ResumedRunIDs []string `json:"resumed_run_ids"`
-	ErrorCode     string   `json:"error_code,omitempty"`
-	ErrorMessage  string   `json:"error_message,omitempty"`
+	ResumedRunIDs []string   `json:"resumed_run_ids"`
+	ErrorCode     string     `json:"error_code,omitempty"`
+	StableCode    string     `json:"code,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+	ErrorMeta     *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // MarshalJSON keeps collection fields as JSON arrays/objects even when unset so REST and MCP
@@ -1228,10 +1245,12 @@ type RerunNodeReq struct {
 
 // RerunNodeResp reports rerun acceptance or structured 409/404 domain errors.
 type RerunNodeResp struct {
-	Accepted     bool      `json:"accepted"`
-	RunStatus    RunStatus `json:"run_status"`
-	ErrorCode    string    `json:"error_code,omitempty"`
-	ErrorMessage string    `json:"error_message,omitempty"`
+	Accepted     bool       `json:"accepted"`
+	RunStatus    RunStatus  `json:"run_status"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	StableCode   string     `json:"code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // ResumeFailedNodeReq resumes one FAILED worker node from its latest persisted checkpoint
@@ -1251,6 +1270,8 @@ type ResumeFailedNodeReq struct {
 	// resumed worker so it restores conversation context and timeline identity.
 	BoardConversation    []session.ConversationEntry `json:"board_conversation,omitempty"`
 	BoardNextTimelineSeq uint64                      `json:"board_next_timeline_seq,omitempty"`
+	// ExpectedGeneration optionally fences the resume against a stale observed node generation.
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
 }
 
 // ResumeFailedNodeResp reports the accepted resume decision or a structured 409/404 domain error.
@@ -1265,7 +1286,9 @@ type ResumeFailedNodeResp struct {
 	CheckpointRef string     `json:"checkpoint_ref,omitempty"`
 	RunStatus     RunStatus  `json:"run_status,omitempty"`
 	ErrorCode     string     `json:"error_code,omitempty"`
+	StableCode    string     `json:"code,omitempty"`
 	ErrorMessage  string     `json:"error_message,omitempty"`
+	ErrorMeta     *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // ForceSucceedNodeReq force-accepts one FAILED worker node's latest valid checkpoint commit as
@@ -1278,6 +1301,8 @@ type ForceSucceedNodeReq struct {
 	// a differing selected checkpoint is rejected as a conflict rather than promoting another one.
 	ExpectedCheckpointSHA string               `json:"expected_checkpoint_sha,omitempty"`
 	Source                session.CallerSource `json:"source,omitempty"`
+	// ExpectedGeneration optionally fences the mutation against a stale observed node generation.
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
 }
 
 // ForceSucceedNodeResp reports the force-succeed promotion outcome or a structured domain error.
@@ -1297,30 +1322,9 @@ type ForceSucceedNodeResp struct {
 	CheckpointSHA      string     `json:"checkpoint_sha,omitempty"`
 	GatekeeperVerified bool       `json:"gatekeeper_verified,omitempty"`
 	ErrorCode          string     `json:"error_code,omitempty"`
+	StableCode         string     `json:"code,omitempty"`
 	ErrorMessage       string     `json:"error_message,omitempty"`
-}
-
-// DecodeForceSucceedNodeError translates ForceSucceedNodeResp domain codes back into sentinel errors.
-func DecodeForceSucceedNodeError(resp *ForceSucceedNodeResp, err error) error {
-	if err != nil {
-		return err
-	}
-	if resp == nil {
-		return errors.New("run: nil ForceSucceedNode response")
-	}
-	if resp.ErrorCode != "" {
-		if resp.ErrorCode == ErrCodeInvalidInput {
-			if resp.ErrorMessage != "" {
-				return fmt.Errorf("%w: %s", ErrInvalidInput, resp.ErrorMessage)
-			}
-			return ErrInvalidInput
-		}
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
-	}
-	if !resp.Succeeded && !resp.Pending {
-		return ErrRunConflict
-	}
-	return nil
+	ErrorMeta          *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // WakeFailedNodeReq wakes a single FAILED node without resurrecting its failed siblings.
@@ -1341,7 +1345,9 @@ type WakeFailedNodeResp struct {
 	NodeStatus   NodeStatus `json:"node_status,omitempty"`
 	Epoch        uint64     `json:"epoch,omitempty"`
 	ErrorCode    string     `json:"error_code,omitempty"`
+	StableCode   string     `json:"code,omitempty"`
 	ErrorMessage string     `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta `json:"error_meta,omitempty"`
 }
 
 // NotifyNodeEventReq forwards one NodeEventNotification to the Run state machine.
@@ -1362,7 +1368,9 @@ type DeleteRunResp struct {
 	DeletedBranches []gitx.BranchTarget `json:"deleted_branches,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	Status          RunStatus           `json:"status"`
 	ErrorCode       string              `json:"error_code,omitempty"`
+	StableCode      string              `json:"code,omitempty"`
 	ErrorMessage    string              `json:"error_message,omitempty"`
+	ErrorMeta       *ErrorMeta          `json:"error_meta,omitempty"`
 	// Warning reports a degraded acknowledgement: the delete is running but one supporting
 	// mechanism (such as the durable retry reminder) could not be armed. It is never an error
 	// because the requested cleanup is still in progress.
@@ -1390,6 +1398,8 @@ type GetRunStateResp struct {
 	CreatedAt    time.Time                  `json:"created_at"`
 	UpdatedAt    time.Time                  `json:"updated_at"`
 	ErrorCode    string                     `json:"error_code,omitempty"`
+	StableCode   string                     `json:"code,omitempty"`
+	ErrorMeta    *ErrorMeta                 `json:"error_meta,omitempty"`
 	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
 	// (merge hosts), so the decision center can list every pending gate from one projection.
 	TrapDecisions []DecisionCard `json:"trap_decisions,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -1441,7 +1451,28 @@ type SubmitTrapDecisionResp struct {
 	TrapAnswer   *TrapAnswer  `json:"trap_answer,omitempty"`
 	RunStatus    RunStatus    `json:"run_status,omitempty"`
 	ErrorCode    string       `json:"error_code,omitempty"`
+	StableCode   string       `json:"code,omitempty"`
 	ErrorMessage string       `json:"error_message,omitempty"`
+	ErrorMeta    *ErrorMeta   `json:"error_meta,omitempty"`
+}
+
+// DecodeStartRunError translates StartRunResp domain codes back into Go sentinel errors.
+func DecodeStartRunError(resp *StartRunResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil StartRun response")
+	}
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		return DecodeRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
+	}
+	return nil
 }
 
 // DecodeResumeFailedNodeError translates ResumeFailedNodeResp domain codes back into Go sentinel errors.
@@ -1452,8 +1483,17 @@ func DecodeResumeFailedNodeError(resp *ResumeFailedNodeResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil ResumeFailedNode response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		meta.NodeAddr = firstNonEmpty(meta.NodeAddr, resp.NodeAddr)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		if meta.ActualGeneration == nil && resp.Generation != 0 {
+			meta.ActualGeneration = uint64Ptr(resp.Generation)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	if !resp.Accepted {
 		return ErrRunConflict
@@ -1469,8 +1509,12 @@ func DecodeRerunNodeError(resp *RerunNodeResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil RerunNode response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.RunStatus)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	if !resp.Accepted {
 		return ErrRunConflict
@@ -1486,8 +1530,13 @@ func DecodeRunStateError(resp *GetRunStateResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil GetRunState response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		return DecodeRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	return nil
 }
@@ -1502,16 +1551,21 @@ func DecodeSubmitTrapDecisionError(resp *SubmitTrapDecisionResp, err error) erro
 	if resp == nil {
 		return errors.New("run: nil SubmitTrapDecision response")
 	}
-	if resp.ErrorCode == "" {
+	if resp.ErrorCode == "" && resp.StableCode == "" {
 		return nil
 	}
-	if resp.ErrorCode == ErrCodeInvalidInput {
+	if resp.ErrorCode == ErrCodeInvalidInput || resp.StableCode == ErrCodeInvalidInput {
+		var cause error = ErrInvalidDecision
 		if resp.ErrorMessage != "" {
-			return fmt.Errorf("%w: %s", ErrInvalidDecision, resp.ErrorMessage)
+			cause = fmt.Errorf("%w: %s", ErrInvalidDecision, resp.ErrorMessage)
 		}
-		return ErrInvalidDecision
+		return NewRunCodedError(ErrCodeInvalidInput, resp.ErrorCode, false, errorMetaFrom(resp.ErrorMeta), cause)
 	}
-	return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	meta := errorMetaFrom(resp.ErrorMeta)
+	if meta.ActualStatus == "" {
+		meta.ActualStatus = string(resp.RunStatus)
+	}
+	return DecodeRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 }
 
 // DecodePauseRunError translates PauseRunResp error fields into Go sentinel errors.
@@ -1522,8 +1576,17 @@ func DecodePauseRunError(resp *PauseRunResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil PauseRun response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		if meta.ActualRevision == nil && resp.Revision != 0 {
+			meta.ActualRevision = uint64Ptr(resp.Revision)
+		}
+		meta.ExpectedStatus = firstNonEmpty(meta.ExpectedStatus, "")
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	return nil
 }
@@ -1536,8 +1599,16 @@ func DecodeResumeRunError(resp *ResumeRunResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil ResumeRun response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		if meta.ActualRevision == nil && resp.Revision != 0 {
+			meta.ActualRevision = uint64Ptr(resp.Revision)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	return nil
 }
@@ -1550,10 +1621,97 @@ func DecodeDeleteRunError(resp *DeleteRunResp, err error) error {
 	if resp == nil {
 		return errors.New("run: nil DeleteRun response")
 	}
-	if resp.ErrorCode != "" {
-		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		return DecodeRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
 	return nil
+}
+
+// DecodeForceSucceedNodeError translates ForceSucceedNodeResp domain codes back into sentinel errors.
+func DecodeForceSucceedNodeError(resp *ForceSucceedNodeResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil ForceSucceedNode response")
+	}
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		meta.NodeAddr = firstNonEmpty(meta.NodeAddr, resp.NodeAddr)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.Status)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
+	}
+	if !resp.Succeeded && !resp.Pending {
+		return ErrRunConflict
+	}
+	return nil
+}
+
+// DecodeWakeFailedNodeError translates WakeFailedNodeResp domain codes back into sentinel errors.
+func DecodeWakeFailedNodeError(resp *WakeFailedNodeResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil WakeFailedNode response")
+	}
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		if meta.ActualStatus == "" {
+			meta.ActualStatus = string(resp.NodeStatus)
+		}
+		if meta.ActualGeneration == nil && resp.Epoch != 0 {
+			meta.ActualGeneration = uint64Ptr(resp.Epoch)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
+	}
+	if !resp.Accepted {
+		return ErrRunConflict
+	}
+	return nil
+}
+
+func errorMetaFrom(meta *ErrorMeta) ErrorMeta {
+	if meta == nil {
+		return ErrorMeta{}
+	}
+	return *meta
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func firstNonEmptyUint64Ptr(a, b *uint64) *uint64 {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func decodeResponseRunError(stableCode, legacyCode, msg string, meta ErrorMeta) error {
+	resolvedStable := strings.TrimSpace(stableCode)
+	if resolvedStable == "" {
+		resolvedStable = StableCodeForLegacy(legacyCode)
+	}
+	if errors.Is(DecodeRunError(resolvedStable, legacyCode, msg, meta), ErrRunNotFound) && meta.NodeAddr != "" {
+		// Preserve the historical node-not-found sentinel when the response names a node.
+		if msg != "" {
+			return NewRunCodedError(resolvedStable, legacyCode, false, meta, fmt.Errorf("%w: %s", ErrNodeNotFound, msg))
+		}
+		return NewRunCodedError(resolvedStable, legacyCode, false, meta, ErrNodeNotFound)
+	}
+	return DecodeRunError(resolvedStable, legacyCode, msg, meta)
 }
 
 func mapRunErrorCode(code, msg string) error {
@@ -1564,35 +1722,14 @@ func mapRunErrorCode(code, msg string) error {
 		return sentinel
 	}
 	switch code {
-	case ErrCodeNotFound:
-		if strings.Contains(strings.ToLower(msg), "node") {
-			return wrap(ErrNodeNotFound)
-		}
-		return wrap(ErrRunNotFound)
-	case ErrCodeConflict:
-		return wrap(ErrRunConflict)
-	case ErrCodeSystemPaused:
-		return wrap(ErrSystemPaused)
 	case ErrCodeProtectedSourceBranch:
 		return wrap(gitx.ErrProtectedSourceBranch)
 	case ErrCodeBranchOwnershipConflict:
 		return wrap(gitx.ErrBranchOwnershipConflict)
 	case ErrCodeInvalidBaseSHA:
 		return wrap(gitx.ErrInvalidBaseSHA)
-	case ErrCodeNoCheckpoint:
-		return wrap(ErrNoCheckpoint)
-	case ErrCodeGatekeeperUnverified:
-		return wrap(ErrGatekeeperUnverified)
-	case ErrCodeResumeTransient:
-		return wrap(ErrResumeLookupTransient)
-	case ErrCodeForceSucceedTransient:
-		return wrap(ErrForceSucceedLookupTransient)
-	default:
-		if msg != "" {
-			return errors.New(msg)
-		}
-		return fmt.Errorf("run: error %s", code)
 	}
+	return DecodeRunError("", code, msg, ErrorMeta{})
 }
 
 // NodeController dispatches and controls per-node NodeActors.
@@ -1846,8 +1983,8 @@ func (c *directRunClient) StartRun(ctx context.Context, req *StartRunReq) (*Star
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && resp.ErrorCode != "" {
-		return resp, mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if decErr := DecodeStartRunError(resp, nil); decErr != nil {
+		return resp, decErr
 	}
 	return resp, nil
 }
@@ -1947,8 +2084,8 @@ func (c *daprRunClient) StartRun(ctx context.Context, req *StartRunReq) (*StartR
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && resp.ErrorCode != "" {
-		return resp, mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	if decErr := DecodeStartRunError(resp, nil); decErr != nil {
+		return resp, decErr
 	}
 	return resp, nil
 }

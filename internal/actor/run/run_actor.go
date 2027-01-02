@@ -2471,7 +2471,22 @@ func (a *RunActor) existingStartRunState(ctx context.Context, req *StartRunReq, 
 			RunID:        existing.RunID,
 			Status:       existing.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeRunAlreadyExists,
 			ErrorMessage: fmt.Sprintf("cannot start run in state %s", existing.Status),
+			ErrorMeta:    &ErrorMeta{RunID: existing.RunID, ActualStatus: string(existing.Status)},
+		}, true, nil
+	}
+	existingSHA := strings.TrimSpace(existing.PlanSHA256)
+	requestSHA := strings.TrimSpace(req.PlanSHA256)
+	if existingSHA != "" && requestSHA != "" && !strings.EqualFold(existingSHA, requestSHA) {
+		return &StartRunResp{
+			Accepted:     false,
+			RunID:        existing.RunID,
+			Status:       existing.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeIdempotencyConflict,
+			ErrorMessage: fmt.Sprintf("run %q already exists with a different plan digest", existing.RunID),
+			ErrorMeta:    &ErrorMeta{RunID: existing.RunID, ActualStatus: string(existing.Status)},
 		}, true, nil
 	}
 	// A pre-allocated run_id (upload ticket) is single-use: once its Run is initialized the
@@ -2492,7 +2507,9 @@ func spentUploadTicketResp(st persistedRunState) *StartRunResp {
 		RunID:        st.RunID,
 		Status:       st.Status,
 		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeIdempotencyConflict,
 		ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", st.RunID),
+		ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status)},
 	}
 }
 
@@ -9935,6 +9952,23 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		a.mu.Unlock()
+		return &PauseRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
+			ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+			ErrorMeta: &ErrorMeta{
+				RunID:            st.RunID,
+				ExpectedRevision: &expected,
+				ActualRevision:   &actual,
+				ActualStatus:     string(st.Status),
+			},
+		}, nil
+	}
 	skipResp, freshGen, prepErr := a.prepareGlobalPauseLocked(ctx, &st, source, req.Generation)
 	if prepErr != nil {
 		a.mu.Unlock()
@@ -10121,12 +10155,14 @@ func validatePauseRequest(req *PauseRunReq) *PauseRunResp {
 	if req.Immediate && req.GraceSeconds != nil {
 		return &PauseRunResp{
 			ErrorCode:    ErrCodeInvalidInput,
+			StableCode:   ErrCodeInvalidInput,
 			ErrorMessage: "immediate and grace_seconds are mutually exclusive",
 		}
 	}
 	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
 		return &PauseRunResp{
 			ErrorCode:    ErrCodeInvalidInput,
+			StableCode:   ErrCodeInvalidInput,
 			ErrorMessage: fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *req.GraceSeconds),
 		}
 	}
@@ -10147,7 +10183,9 @@ func (a *RunActor) loadPauseStateLocked(ctx context.Context) (persistedRunState,
 			RunID:        st.RunID,
 			Status:       st.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: "cannot pause a run that is being deleted",
+			ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status)},
 		}, nil
 	}
 	if isTerminalRunStatus(st.Status) {
@@ -10155,7 +10193,9 @@ func (a *RunActor) loadPauseStateLocked(ctx context.Context) (persistedRunState,
 			RunID:        st.RunID,
 			Status:       st.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf("cannot pause run in terminal state %s", st.Status),
+			ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status)},
 		}, nil
 	}
 	return st, nil, nil
@@ -10810,6 +10850,23 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		a.mu.Unlock()
+		return &ResumeRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
+			ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+			ErrorMeta: &ErrorMeta{
+				RunID:            st.RunID,
+				ExpectedRevision: &expected,
+				ActualRevision:   &actual,
+				ActualStatus:     string(st.Status),
+			},
+		}, nil
+	}
 	skipResp, globalGen, prepErr := a.prepareGlobalResumeLocked(ctx, &st, source, req.Generation)
 	if prepErr != nil {
 		a.mu.Unlock()
@@ -11040,7 +11097,9 @@ func (a *RunActor) loadResumeStateLocked(ctx context.Context) (persistedRunState
 			RunID:        st.RunID,
 			Status:       st.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf("cannot resume run in state %s", st.Status),
+			ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status)},
 		}, nil
 	}
 	return st, nil, nil
@@ -11654,6 +11713,28 @@ func (a *RunActor) loadResumeFailedNodePrior(ctx context.Context, addr string, r
 	if badResp := resumeFailedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
 		return resumeFailedNodePrior{}, badResp, nil
 	}
+	actualGeneration := nibNodeGeneration(rec)
+	if req.ExpectedGeneration != 0 && req.ExpectedGeneration != actualGeneration {
+		expected := req.ExpectedGeneration
+		return resumeFailedNodePrior{}, &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      st.RunID,
+			NodeAddr:   addr,
+			RunStatus:  st.Status,
+			Status:     rec.Status,
+			Generation: actualGeneration,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeStaleGeneration,
+			ErrorMeta: &ErrorMeta{
+				RunID:              st.RunID,
+				NodeAddr:           addr,
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actualGeneration,
+				ActualStatus:       string(rec.Status),
+			},
+			ErrorMessage: fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actualGeneration),
+		}, nil
+	}
 	return resumeFailedNodePrior{
 		taskID:            rec.TaskID,
 		generation:        nibNodeGeneration(rec),
@@ -11710,7 +11791,24 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 		return persistedRunState{}, nil, badResp, nil
 	}
 	if rec.TaskID != prior.taskID || nibNodeGeneration(rec) != prior.generation {
-		return persistedRunState{}, nil, &ResumeFailedNodeResp{Accepted: false, RunStatus: cur.Status, Status: rec.Status, ErrorCode: ErrCodeConflict, ErrorMessage: "node state changed while preparing resume"}, nil
+		expected, actualGeneration := prior.generation, nibNodeGeneration(rec)
+		return persistedRunState{}, nil, &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      cur.RunID,
+			NodeAddr:   addr,
+			RunStatus:  cur.Status,
+			Status:     rec.Status,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeStaleGeneration,
+			ErrorMeta: &ErrorMeta{
+				RunID:              cur.RunID,
+				NodeAddr:           addr,
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actualGeneration,
+				ActualStatus:       string(rec.Status),
+			},
+			ErrorMessage: "node state changed while preparing resume",
+		}, nil
 	}
 	baseBudget := checkpoint.BaseQCRoundBudget
 	if baseBudget <= 0 {
@@ -11785,7 +11883,9 @@ func resumeFailedStateConflictResp(status RunStatus) *ResumeFailedNodeResp {
 		Accepted:     false,
 		RunStatus:    status,
 		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeInvalidState,
 		ErrorMessage: fmt.Sprintf("cannot resume a node of a run in state %s", status),
+		ErrorMeta:    &ErrorMeta{ActualStatus: string(status)},
 	}
 }
 
@@ -11799,7 +11899,9 @@ func resumeFailedNodeGuardResp(addr string, rec *nodeStateRecord, runStatus RunS
 			RunStatus:    runStatus,
 			Status:       rec.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: "run is manually paused; resume it before resuming a failed node",
+			ErrorMeta:    &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status)},
 		}
 	}
 	if rec.Status != StatusFailed {
@@ -11808,7 +11910,9 @@ func resumeFailedNodeGuardResp(addr string, rec *nodeStateRecord, runStatus RunS
 			RunStatus:    runStatus,
 			Status:       rec.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be resumed", addr, rec.Status),
+			ErrorMeta:    &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status), ExpectedStatus: string(StatusFailed)},
 		}
 	}
 	if !isResumableWorkerKind(rec.Kind) {
@@ -11817,7 +11921,9 @@ func resumeFailedNodeGuardResp(addr string, rec *nodeStateRecord, runStatus RunS
 			RunStatus:    runStatus,
 			Status:       rec.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf("node %s of kind %s is not a worker node", addr, rec.Kind),
+			ErrorMeta:    &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status)},
 		}
 	}
 	return nil
@@ -11865,7 +11971,9 @@ func (a *RunActor) validateResumeCheckpoint(ctx context.Context, prior resumeFai
 			RunStatus:    RunStatusFailed,
 			Status:       prior.status,
 			ErrorCode:    ErrCodeNoCheckpoint,
+			StableCode:   ErrCodeCheckpointUnavailable,
 			ErrorMessage: msg,
+			ErrorMeta:    &ErrorMeta{NodeAddr: addr, ActualStatus: string(prior.status)},
 		}
 	}
 	bridge := a.nibBridge()
@@ -12264,7 +12372,9 @@ func rerunStateConflictResp(status RunStatus) *RerunNodeResp {
 		Accepted:     false,
 		RunStatus:    status,
 		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeInvalidState,
 		ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
+		ErrorMeta:    &ErrorMeta{ActualStatus: string(status)},
 	}
 }
 
@@ -12276,7 +12386,9 @@ func (a *RunActor) pendingRerunConflictResp(st persistedRunState) *RerunNodeResp
 		Accepted:     false,
 		RunStatus:    st.Status,
 		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeInvalidState,
 		ErrorMessage: "a previous node rerun is still being recovered",
+		ErrorMeta:    &ErrorMeta{ActualStatus: string(st.Status)},
 	}
 }
 
@@ -12490,7 +12602,9 @@ func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.Lo
 			Accepted:     false,
 			RunStatus:    st.Status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: msg,
+			ErrorMeta:    &ErrorMeta{ActualStatus: string(st.Status)},
 		}
 	}
 
@@ -12841,7 +12955,9 @@ func (a *RunActor) loadWakeFailedStateLocked(ctx context.Context, req *WakeFaile
 			Accepted:     false,
 			RunStatus:    status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf("cannot wake a node of a run in state %s", status),
+			ErrorMeta:    &ErrorMeta{ActualStatus: string(status)},
 		}, nil
 	}
 	rec, ok := st.Nodes[addr]
@@ -12849,6 +12965,7 @@ func (a *RunActor) loadWakeFailedStateLocked(ctx context.Context, req *WakeFaile
 		return st, nil, &WakeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: "node not found"}, nil
 	}
 	if req.Epoch != 0 && req.Epoch != rec.CurrentEpoch {
+		expected, actual := req.Epoch, rec.CurrentEpoch
 		return st, rec, &WakeFailedNodeResp{
 			Accepted:     false,
 			StaleEpoch:   true,
@@ -12856,7 +12973,13 @@ func (a *RunActor) loadWakeFailedStateLocked(ctx context.Context, req *WakeFaile
 			NodeStatus:   rec.Status,
 			Epoch:        rec.CurrentEpoch,
 			ErrorCode:    ErrCodeStaleEpoch,
+			StableCode:   ErrCodeStaleGeneration,
 			ErrorMessage: "stale node epoch",
+			ErrorMeta: &ErrorMeta{
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actual,
+				ActualStatus:       string(rec.Status),
+			},
 		}, nil
 	}
 	if st.ManualPaused {
@@ -13414,6 +13537,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 				Deleted:         false,
 				Status:          status,
 				ErrorCode:       ErrCodeConflict,
+				StableCode:      ErrCodeInvalidState,
 				ErrorMessage:    err.Error(),
 				DeletedBranches: deletedBranches,
 			}, nil
@@ -13429,6 +13553,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 					Deleted:         false,
 					Status:          status,
 					ErrorCode:       ErrCodeConflict,
+					StableCode:      ErrCodeInvalidState,
 					ErrorMessage:    fmt.Sprintf("list remote branches in %s: %v", group.repoURL, listErr),
 					DeletedBranches: deletedBranches,
 				}, nil
@@ -13446,6 +13571,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 				Deleted:         false,
 				Status:          status,
 				ErrorCode:       ErrCodeConflict,
+				StableCode:      ErrCodeInvalidState,
 				ErrorMessage:    fmt.Sprintf("prune deleted branches in %s: %v", group.repoURL, pruneErr),
 				DeletedBranches: deletedBranches,
 			}, nil
@@ -13455,6 +13581,7 @@ func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteClea
 				Deleted:         false,
 				Status:          status,
 				ErrorCode:       ErrCodeConflict,
+				StableCode:      ErrCodeInvalidState,
 				ErrorMessage:    fmt.Sprintf("delete remote branches in %s: %v", group.repoURL, deleteErr),
 				DeletedBranches: deletedBranches,
 			}, nil
@@ -17131,7 +17258,9 @@ func submitTrapDecisionDeletingResp(status RunStatus) *SubmitTrapDecisionResp {
 	return &SubmitTrapDecisionResp{
 		RunStatus:    status,
 		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeInvalidState,
 		ErrorMessage: fmt.Sprintf("cannot answer a trap decision of a run in state %s", status),
+		ErrorMeta:    &ErrorMeta{ActualStatus: string(status)},
 	}
 }
 
@@ -17183,7 +17312,9 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 		return &SubmitTrapDecisionResp{
 			RunStatus:    status,
 			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
 			ErrorMessage: "trap decision has been superseded by a newer rerun epoch",
+			ErrorMeta:    &ErrorMeta{ActualStatus: string(status)},
 		}, nil
 	}
 	answer := TrapAnswer{

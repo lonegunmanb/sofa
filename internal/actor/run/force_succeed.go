@@ -139,6 +139,21 @@ func (a *RunActor) ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeRe
 	if err != nil {
 		return nil, err
 	}
+	if earlyResp == nil && req.ExpectedGeneration != 0 && req.ExpectedGeneration != prior.generation {
+		expected, actual := req.ExpectedGeneration, prior.generation
+		return &ForceSucceedNodeResp{
+			Succeeded:          false,
+			RunID:              prior.runID,
+			NodeAddr:           addr,
+			Status:             prior.status,
+			RunStatus:          prior.runStatus,
+			ErrorCode:          ErrCodeConflict,
+			StableCode:         ErrCodeStaleGeneration,
+			ErrorMessage:       fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actual),
+			ErrorMeta:          &ErrorMeta{RunID: prior.runID, NodeAddr: addr, ExpectedGeneration: &expected, ActualGeneration: &actual, ActualStatus: string(prior.status)},
+			AwakenedDownstream: []string{},
+		}, nil
+	}
 	if earlyResp != nil {
 		return a.replyForceSucceedReplay(ctx, addr, earlyResp), nil
 	}
@@ -267,9 +282,16 @@ func forceSucceedPrecheckNode(st persistedRunState, addr, expectedSHA, taskID st
 		return nil, nil, badResp
 	}
 	if checkTaskIdentity && (rec.TaskID != taskID || nibNodeGeneration(rec) != generation) {
+		expected, actual := generation, nibNodeGeneration(rec)
 		return nil, nil, &ForceSucceedNodeResp{
 			RunID: st.RunID, NodeAddr: addr, Status: rec.Status, RunStatus: st.Status,
-			ErrorCode: ErrCodeConflict, ErrorMessage: "node state changed while preparing force-succeed",
+			ErrorCode: ErrCodeConflict, StableCode: ErrCodeStaleGeneration,
+			ErrorMessage: "node state changed while preparing force-succeed",
+			ErrorMeta: &ErrorMeta{
+				RunID: st.RunID, NodeAddr: addr,
+				ExpectedGeneration: &expected, ActualGeneration: &actual,
+				ActualStatus: string(rec.Status),
+			},
 			AwakenedDownstream: []string{},
 		}
 	}
@@ -296,7 +318,9 @@ func forceSucceedStateConflictResp(status RunStatus) *ForceSucceedNodeResp {
 	return &ForceSucceedNodeResp{
 		RunStatus:          status,
 		ErrorCode:          ErrCodeConflict,
+		StableCode:         ErrCodeInvalidState,
 		ErrorMessage:       fmt.Sprintf("cannot force-succeed a node of a run in state %s", status),
+		ErrorMeta:          &ErrorMeta{ActualStatus: string(status)},
 		AwakenedDownstream: []string{},
 	}
 }
@@ -329,32 +353,40 @@ func forceSucceedNodeGuardResp(addr string, rec *nodeStateRecord, runStatus RunS
 	if manualPaused {
 		return &ForceSucceedNodeResp{
 			RunStatus: runStatus, Status: rec.Status, ErrorCode: ErrCodeConflict,
+			StableCode:         ErrCodeInvalidState,
 			ErrorMessage:       "run is manually paused; resume it before force-succeeding a failed node",
+			ErrorMeta:          &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status)},
 			AwakenedDownstream: []string{},
 		}
 	}
 	if rec.Status != StatusFailed {
 		return &ForceSucceedNodeResp{
 			RunStatus: runStatus, Status: rec.Status, ErrorCode: ErrCodeConflict,
+			StableCode:         ErrCodeInvalidState,
 			ErrorMessage:       fmt.Sprintf("node %s is %s, only FAILED nodes can be force-succeeded", addr, rec.Status),
+			ErrorMeta:          &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status), ExpectedStatus: string(StatusFailed)},
 			AwakenedDownstream: []string{},
 		}
 	}
 	if !isResumableWorkerKind(rec.Kind) {
 		return &ForceSucceedNodeResp{
 			RunStatus: runStatus, Status: rec.Status, ErrorCode: ErrCodeConflict,
+			StableCode:         ErrCodeInvalidState,
 			ErrorMessage:       fmt.Sprintf("node %s of kind %s is not a worker node", addr, rec.Kind),
+			ErrorMeta:          &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status)},
 			AwakenedDownstream: []string{},
 		}
 	}
 	if failedAfterStep := forceSucceedFailedAfterStep(rec); failedAfterStep != "" {
 		return &ForceSucceedNodeResp{
 			RunStatus: runStatus, Status: rec.Status, ErrorCode: ErrCodeConflict,
+			StableCode: ErrCodeInvalidState,
 			ErrorMessage: fmt.Sprintf(
 				"node %s failed in its after chain (%s), not in the worker phase; "+
 					"force-succeed only accepts failed worker work and cannot resolve a failed after step; "+
 					"retry or rerun the failed after step instead",
 				addr, failedAfterStep),
+			ErrorMeta:          &ErrorMeta{NodeAddr: addr, ActualStatus: string(rec.Status)},
 			AwakenedDownstream: []string{},
 		}
 	}
@@ -411,7 +443,9 @@ func (a *RunActor) validateForceSucceedCheckpoint(ctx context.Context, prior for
 		}
 		return &ForceSucceedNodeResp{
 			RunStatus: prior.runStatus, Status: prior.status, NodeAddr: addr,
-			ErrorCode: ErrCodeNoCheckpoint, ErrorMessage: msg, AwakenedDownstream: []string{},
+			ErrorCode: ErrCodeNoCheckpoint, StableCode: ErrCodeCheckpointUnavailable,
+			ErrorMessage: msg, ErrorMeta: &ErrorMeta{NodeAddr: addr, ActualStatus: string(prior.status)},
+			AwakenedDownstream: []string{},
 		}
 	}
 	if a.opts.BlobStore == nil {
@@ -464,7 +498,11 @@ func forceSucceedExpectedSHAConflictResp(runID, addr string, prior forceSucceedN
 	return &ForceSucceedNodeResp{
 		RunID: runID, NodeAddr: addr, Status: prior.status, RunStatus: prior.runStatus,
 		CheckpointSeq: cp.Ref.Seq, CheckpointSHA: cp.CommitSHA, GatekeeperVerified: cp.GatekeeperVerified,
-		ErrorCode: ErrCodeConflict,
+		ErrorCode:  ErrCodeConflict,
+		StableCode: ErrCodeStaleGeneration,
+		ErrorMeta: &ErrorMeta{
+			RunID: runID, NodeAddr: addr, ActualStatus: string(prior.status),
+		},
 		ErrorMessage: fmt.Sprintf(
 			"checkpoint selection changed since confirmation: expected commit %s but node %s now selects %s (seq %d); refresh and confirm the current checkpoint",
 			expected, addr, cp.CommitSHA, cp.Ref.Seq),

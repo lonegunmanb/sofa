@@ -488,6 +488,18 @@ func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.Resu
 	return inner.ResumeRun(ctx, runID)
 }
 
+func (c *CachingBackend) ResumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	if rb, ok := inner.(ResumeRunRequestBackend); ok {
+		return rb.ResumeRunWithReq(ctx, runID, req)
+	}
+	return inner.ResumeRun(ctx, runID)
+}
+
 // BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
 // extension; otherwise it reports the extension as unsupported so callers can fall back to the
 // durable pause status read.

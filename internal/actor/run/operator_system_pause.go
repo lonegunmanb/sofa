@@ -63,6 +63,22 @@ func (a *OperatorActor) SystemPause(ctx context.Context, req *SystemPauseReq) (*
 		a.mu.Unlock()
 		return nil, err
 	}
+	if req.ExpectedGeneration != 0 && st.SystemGeneration != req.ExpectedGeneration {
+		expected, actual := req.ExpectedGeneration, st.SystemGeneration
+		paused := st.SystemPause != nil && st.SystemPause.Paused
+		a.mu.Unlock()
+		return &SystemPauseResp{
+			Paused:       paused,
+			Generation:   st.SystemGeneration,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
+			ErrorMessage: fmt.Sprintf("stale system generation: expected %d, actual %d", expected, actual),
+			ErrorMeta: &ErrorMeta{
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actual,
+			},
+		}, nil
+	}
 	pruned := pruneExpiredSchedulingLeasesLocked(&st, now)
 	// Establish the work-plane evacuation fence before the pause becomes observable. A failed
 	// write persists a generation-scoped unsynced intent that recovery reconciles.
@@ -652,13 +668,29 @@ func mergeDeferredEstopTargetsLocked(tr *SystemPauseTransition, eligible []strin
 
 // SystemResume clears the durable global pause lock and persists a generation-fenced resume
 // transition for every globally paused Run. Manually paused Runs and FAILED Runs are excluded.
-func (a *OperatorActor) SystemResume(ctx context.Context, _ *SystemResumeReq) (*SystemPauseResp, error) {
+func (a *OperatorActor) SystemResume(ctx context.Context, req *SystemResumeReq) (*SystemPauseResp, error) {
 	now := a.opts.Clock()
 	a.mu.Lock()
 	st, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
+	}
+	if req != nil && req.ExpectedGeneration != 0 && st.SystemGeneration != req.ExpectedGeneration {
+		expected, actual := req.ExpectedGeneration, st.SystemGeneration
+		paused := st.SystemPause != nil && st.SystemPause.Paused
+		a.mu.Unlock()
+		return &SystemPauseResp{
+			Paused:       paused,
+			Generation:   st.SystemGeneration,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
+			ErrorMessage: fmt.Sprintf("stale system generation: expected %d, actual %d", expected, actual),
+			ErrorMeta: &ErrorMeta{
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actual,
+			},
+		}, nil
 	}
 	pruned := pruneExpiredSchedulingLeasesLocked(&st, now)
 	resumeGen := st.SystemGeneration
@@ -1524,12 +1556,14 @@ func validateSystemPauseRequest(req *SystemPauseReq) *SystemPauseResp {
 	if req.Immediate && req.GraceSeconds != nil {
 		return &SystemPauseResp{
 			ErrorCode:    ErrCodeInvalidInput,
+			StableCode:   ErrCodeInvalidInput,
 			ErrorMessage: "immediate and grace_seconds are mutually exclusive",
 		}
 	}
 	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
 		return &SystemPauseResp{
 			ErrorCode:    ErrCodeInvalidInput,
+			StableCode:   ErrCodeInvalidInput,
 			ErrorMessage: fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *req.GraceSeconds),
 		}
 	}
