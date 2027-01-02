@@ -27,7 +27,7 @@ func newWaitCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "wait <task_id>",
 		Short: "Wait for the server-confirmed terminal receipt of a task",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runWaitCommand(cmd, args[0], cfg)
 		},
