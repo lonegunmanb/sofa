@@ -1,0 +1,23 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: sofa-statestore
+  namespace: sofa
+spec:
+  type: state.postgresql
+  version: v2
+  metadata:
+    - name: connectionString
+      secretKeyRef:
+        name: sofa-postgres
+        key: connectionString
+    - name: actorStateStore
+      value: "true"
+    - name: tablePrefix
+      value: "dapr_actor_"
+    - name: metadataTableName
+      value: "dapr_actor_metadata"
+    - name: cleanupInterval
+      value: "1h"
+  auth:
+    secretStore: kubernetes
