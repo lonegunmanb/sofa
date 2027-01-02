@@ -491,6 +491,8 @@ type persistedRunState struct {
 	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeOperation binds a diverged Run to the idempotent operation that created it.
+	DivergeOperation *DivergeOperationOwnership `json:"diverge_operation,omitempty"`
 	// DivergeGroups persists the configured multi-candidate fan-out of worker nodes.
 	DivergeGroups map[string]DivergeGroupState `json:"diverge_groups,omitempty"`
 	// NodeOverrides persists the operator HCL overlay of every node in the diverged reset
@@ -2544,6 +2546,9 @@ func (a *RunActor) existingStartRunState(ctx context.Context, req *StartRunReq, 
 			ErrorMeta:    &ErrorMeta{RunID: existing.RunID, ActualStatus: string(existing.Status)},
 		}, true, nil
 	}
+	if conflict := divergeStartRunOwnershipConflict(existing, req); conflict != nil {
+		return conflict, true, nil
+	}
 	existingSHA := strings.TrimSpace(existing.PlanSHA256)
 	requestSHA := strings.TrimSpace(req.PlanSHA256)
 	if existingSHA != "" && requestSHA != "" && !strings.EqualFold(existingSHA, requestSHA) {
@@ -2567,6 +2572,31 @@ func (a *RunActor) existingStartRunState(ctx context.Context, req *StartRunReq, 
 	// the initialization phase instead of accepting a Run that is missing its seeded outcomes.
 	resp, err := a.resumeRunInitialization(ctx, existing)
 	return resp, true, err
+}
+
+// divergeStartRunOwnershipConflict rejects a StartRun that reuses an existing Run ID unless the
+// Run carries the exact durable ownership marker of the same idempotent diverge operation. A
+// keyless StartRun keeps the legacy resume semantics.
+func divergeStartRunOwnershipConflict(st persistedRunState, req *StartRunReq) *StartRunResp {
+	if req == nil || req.DivergeOperation == nil {
+		return nil
+	}
+	requestedIdentity := strings.TrimSpace(req.DivergeOperation.OperationIdentity)
+	requestedFingerprint := strings.TrimSpace(req.DivergeOperation.RequestFingerprint)
+	if requestedIdentity != "" && requestedFingerprint != "" && st.DivergeOperation != nil &&
+		strings.TrimSpace(st.DivergeOperation.OperationIdentity) == requestedIdentity &&
+		strings.TrimSpace(st.DivergeOperation.RequestFingerprint) == requestedFingerprint {
+		return nil
+	}
+	return &StartRunResp{
+		Accepted:     false,
+		RunID:        st.RunID,
+		Status:       st.Status,
+		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeConflict,
+		ErrorMessage: fmt.Sprintf("run %q already exists and is not owned by this diverge operation", st.RunID),
+		ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status)},
+	}
 }
 
 func spentUploadTicketResp(st persistedRunState) *StartRunResp {
@@ -2611,6 +2641,7 @@ func (a *RunActor) initializeRunState(ctx context.Context, req *StartRunReq, run
 	st := newPersistedRunState(req, runID, namespace, planKey, extractDir, sources, ledger.Snapshot(), now)
 	seedPlanNodesRecursive(&st, loaded.Plan, "")
 	st.Lineage = cloneDivergeLineage(req.Lineage)
+	st.DivergeOperation = cloneDivergeOperationOwnership(req.DivergeOperation)
 	if err := applyRunSeeds(&st, req); err != nil {
 		return persistedRunState{}, nil, &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
 			Accepted:     false,
@@ -2677,6 +2708,9 @@ func (a *RunActor) installInitialRunState(ctx context.Context, req *StartRunReq,
 	// Re-check under lock in case StartRun raced with itself.
 	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
 		a.mu.Unlock()
+		if conflict := divergeStartRunOwnershipConflict(again, req); conflict != nil {
+			return conflict, true, nil
+		}
 		if req.SingleUse && again.SeedsApplied {
 			return spentUploadTicketResp(again), true, nil
 		}
@@ -14345,6 +14379,7 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 
 		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
 		Lineage:            cloneDivergeLineage(st.Lineage),
+		DivergeOperation:   cloneDivergeOperationOwnership(st.DivergeOperation),
 		NodeOverrides:      cloneNodeOverrides(st.NodeOverrides),
 		CreatedBy:          st.CreatedBy,
 		MCPLineageDepth:    st.MCPLineageDepth,
@@ -14473,6 +14508,7 @@ func cloneGetRunStateResp(in *GetRunStateResp) *GetRunStateResp {
 	out.TrapDecisions = cloneDecisionCards(in.TrapDecisions)
 	out.PublishedArtifacts = clonePublishedArtifacts(in.PublishedArtifacts)
 	out.Lineage = cloneDivergeLineage(in.Lineage)
+	out.DivergeOperation = cloneDivergeOperationOwnership(in.DivergeOperation)
 	out.NodeOverrides = cloneNodeOverrides(in.NodeOverrides)
 	return &out
 }
@@ -14497,6 +14533,14 @@ func cloneReusedNodeOrigin(in *ReusedNodeOrigin) *ReusedNodeOrigin {
 }
 
 func cloneDivergeLineage(in *DivergeLineage) *DivergeLineage {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneDivergeOperationOwnership(in *DivergeOperationOwnership) *DivergeOperationOwnership {
 	if in == nil {
 		return nil
 	}

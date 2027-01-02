@@ -125,6 +125,18 @@ type DivergeAdmissionBackend interface {
 
 var errDivergeAdmissionUnsupported = errors.New("server: backend does not support diverge admission fences")
 
+// DivergeOperationBackend is the optional OperatorActor extension that durably records
+// idempotent diverge operation identities. The production Dapr backend delegates to the singleton
+// OperatorActor("global"), so reservations survive server restarts and serialize across replicas.
+type DivergeOperationBackend interface {
+	ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error)
+	CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error)
+	FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error)
+	GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error)
+}
+
+var errDivergeOperationUnsupported = errors.New("server: backend does not support durable diverge operations")
+
 // WritablePathGrantBackend is the optional RunActor extension that persists dynamic temporary
 // writable_paths grants for a node (Issue #167).
 type WritablePathGrantBackend interface {
@@ -271,6 +283,50 @@ func (b *daprBackend) ReleaseDivergeAdmission(ctx context.Context, runID string,
 		return nil, err
 	}
 	return client.ReleaseDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.ReserveDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).ReserveDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.CompleteDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).CompleteDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.FailDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).FailDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.GetDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).GetDivergeOperation(ctx, req)
 }
 
 func (b *daprBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {

@@ -492,9 +492,10 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, apiErr := s.DivergeNode(r.Context(), DivergeInput{
-		RunID:    runID,
-		NodeAddr: nodeAddr,
-		Body:     body,
+		RunID:          runID,
+		NodeAddr:       nodeAddr,
+		Body:           body,
+		IdempotencyKey: r.Header.Get("Idempotency-Key"),
 	})
 	if apiErr != nil {
 		writeJSON(w, apiErr.Status, apiErr.Payload)
@@ -511,7 +512,29 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	nodeAddr := strings.TrimSpace(in.NodeAddr)
 	body := in.Body
 	caller := in.Caller.Normalize()
-	mcpCaller := caller.EffectiveKind() == session.CallerKindMCP
+	mcpCaller := callerIsMCP(in)
+
+	identity, idErr := resolveDivergeOperationIdentity(in.IdempotencyKey, body)
+	if idErr != nil {
+		return nil, idErr
+	}
+	rawFingerprint := divergeRawRequestFingerprint(runID, nodeAddr, body)
+	var opBackend DivergeOperationBackend
+	if identity.hasIdentity {
+		backend, apiErr := s.requireDivergeOperationBackend()
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		opBackend = backend
+		result, handled, apiErr := s.reconcileDivergeOperationBeforeLoad(ctx, in, runID, nodeAddr, body, rawFingerprint, identity, opBackend)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		if handled {
+			return result, nil
+		}
+	}
+
 	target, apiErr := s.loadDivergeTarget(ctx, in, runID, nodeAddr, mcpCaller)
 	if apiErr != nil {
 		return nil, apiErr
@@ -529,22 +552,120 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 		return nil, apiErr
 	}
 
+	targetNS := divergeTargetNamespace(target.state, body)
+	newRunID := ""
+	ownerToken := ""
+	canonicalFingerprint := ""
+	if identity.hasIdentity {
+		canonicalFingerprint = divergeCanonicalRequestFingerprint(runID, target, targetNS, body, rawFingerprint, base, overlaySet, preflight)
+		outcome, apiErr := s.reserveDivergeOperation(ctx, opBackend, identity, canonicalFingerprint, rawFingerprint, runID, target, base, targetNS)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		if outcome.result != nil {
+			return outcome.result, nil
+		}
+		newRunID = outcome.targetRunID
+		ownerToken = outcome.ownerToken
+	} else {
+		newRunID = "run-" + uuid.NewString()
+	}
+
+	return s.executeDivergeClone(ctx, divergeCloneExecution{
+		in:                   in,
+		runID:                runID,
+		target:               target,
+		body:                 body,
+		base:                 base,
+		overlaySet:           overlaySet,
+		preflight:            preflight,
+		targetNS:             targetNS,
+		newRunID:             newRunID,
+		ownerToken:           ownerToken,
+		opBackend:            opBackend,
+		identity:             identity,
+		operationFingerprint: canonicalFingerprint,
+		caller:               caller,
+		preconditions:        preconditions,
+	})
+}
+
+type divergeCloneExecution struct {
+	in                   DivergeInput
+	runID                string
+	target               *divergeTarget
+	body                 run.DivergeRunRequest
+	base                 *divergeBaseTarget
+	overlaySet           *divergeOverlaySet
+	preflight            *divergePreflight
+	targetNS             string
+	newRunID             string
+	ownerToken           string
+	opBackend            DivergeOperationBackend
+	identity             divergeOperationIdentity
+	operationFingerprint string
+	caller               session.CallerSource
+	preconditions        run.ControlPreconditionReq
+}
+
+func (s *Server) replayCommittedDivergeRecord(
+	ctx context.Context,
+	opBackend DivergeOperationBackend,
+	record *run.DivergeOperationRecord,
+	runID string,
+	target *divergeTarget,
+	base *divergeBaseTarget,
+	targetNS string,
+) (*run.DivergeRunResponse, *apiError) {
+	if record == nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("durable diverge operation record is missing", restErrorOptions{Retryable: boolPtr(true)})}
+	}
+	if record.Result != nil {
+		return cloneDivergeResponse(record.Result), nil
+	}
+	state, err := s.reconcileExistingDivergeTarget(ctx, record.TargetRunID)
+	if err != nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("unable to reconcile committed diverge run: "+err.Error(), restErrorOptions{Retryable: boolPtr(true)}), Cause: err}
+	}
+	if !divergeTargetOwnedByOperation(state, record.OperationIdentity, record.RequestFingerprint) {
+		return nil, divergeTargetCollisionAPI(record.TargetRunID, record.OperationIdentity)
+	}
+	result := &run.DivergeRunResponse{
+		RunID:            record.TargetRunID,
+		ParentRunID:      runID,
+		DivergedFromNode: record.NodeAddr,
+		BaseMode:         base.baseMode,
+		Namespace:        targetNS,
+		Status:           state.Status,
+	}
+	if record.NodeAddr == "" && target != nil {
+		result.DivergedFromNode = target.targetAddr
+	}
+	if completeErr := s.completeDivergeOperation(ctx, opBackend, record.OperationIdentity, "", result); completeErr != nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("unable to persist reconciled diverge result: "+completeErr.Error(), restErrorOptions{Retryable: boolPtr(true)}), Cause: completeErr}
+	}
+	return result, nil
+}
+
+func (s *Server) executeDivergeClone(ctx context.Context, exec divergeCloneExecution) (*run.DivergeRunResponse, *apiError) {
 	// Guard 5: credentials. Only the target namespace, the global tier and this request's explicit
 	// Envs/Secrets may satisfy a required key: the source Run's override and secret scope is never
 	// copied, so a diverged Run cannot inherit a temporary credential.
-	targetNS, newRunID, credErr := s.resolveDivergeCredentials(ctx, target.state, body, preflight)
-	if credErr != nil {
+	if credErr := s.preflightDivergeCredentials(ctx, exec.targetNS, exec.newRunID, exec.body, exec.preflight); credErr != nil {
+		s.failDivergeOperation(ctx, exec.opBackend, exec.identity.identity, exec.ownerToken, run.ErrCodeConfigConflict, divergeAPIErrorMessage(credErr))
 		return nil, credErr
 	}
 
 	// Configuration precondition, checked only after every request guard: an unconfigured anchorer is
 	// a server-side problem, so it must never mask a 404/409/422/403 that describes the request.
 	if s.cfg.BranchAnchorer == nil {
+		s.failDivergeOperation(ctx, exec.opBackend, exec.identity.identity, exec.ownerToken, "", "branch anchoring is not configured on this server")
 		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("branch anchoring is not configured on this server")}
 	}
 
-	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
+	sensitiveValues := append(sortedMapValues(exec.body.Envs), sortedMapValues(exec.body.Secrets)...)
 	if err := ctx.Err(); err != nil {
+		s.failDivergeOperation(ctx, exec.opBackend, exec.identity.identity, exec.ownerToken, "", "diverge request canceled before commit")
 		return nil, &apiError{Status: http.StatusRequestTimeout, Payload: errorPayload("diverge request canceled before commit"), Cause: err}
 	}
 	// The request is now committed to creating the Run: detach from the caller's context so a
@@ -553,47 +674,76 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), divergeCommitTimeout)
 	defer cancelCommit()
 	clone, cloneErr := s.cloneDivergeRun(commitCtx, divergeCloneInput{
-		source:        target.state,
-		newRunID:      newRunID,
-		namespace:     targetNS,
-		targetAddr:    target.targetAddr,
-		resetSet:      overlaySet.resetSet,
-		overlays:      overlaySet.overlays,
-		merged:        preflight.merged,
-		baseMode:      base.baseMode,
-		overrideMode:  base.overrideMode,
-		workHeadSHA:   base.workHeadSHA,
-		envs:          body.Envs,
-		secrets:       body.Secrets,
-		sensitive:     sensitiveValues,
-		caller:        caller,
-		lineageDepth:  in.NextLineageDepth,
-		preconditions: preconditions,
+		source:               exec.target.state,
+		newRunID:             exec.newRunID,
+		namespace:            exec.targetNS,
+		targetAddr:           exec.target.targetAddr,
+		resetSet:             exec.overlaySet.resetSet,
+		overlays:             exec.overlaySet.overlays,
+		merged:               exec.preflight.merged,
+		baseMode:             exec.base.baseMode,
+		overrideMode:         exec.base.overrideMode,
+		workHeadSHA:          exec.base.workHeadSHA,
+		envs:                 exec.body.Envs,
+		secrets:              exec.body.Secrets,
+		sensitive:            sensitiveValues,
+		caller:               exec.caller,
+		lineageDepth:         exec.in.NextLineageDepth,
+		preconditions:        exec.preconditions,
+		operationIdentity:    exec.identity.identity,
+		operationFingerprint: exec.operationFingerprint,
 	})
 	if cloneErr != nil {
-		var pausedErr *systemPausedAdmissionError
-		switch {
-		case errors.As(cloneErr, &pausedErr):
-			return nil, &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(pausedErr.Resp), Cause: run.ErrSystemPaused}
-		case errors.Is(cloneErr, errSystemPauseGateRead):
-			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("unable to read system pause state: "+cloneErr.Error(), restErrorOptions{Retryable: boolPtr(true)}), Cause: cloneErr}
-		case errors.Is(cloneErr, errDivergeAdmissionAmbiguous):
-			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload(redactText(cloneErr.Error(), sensitiveValues), restErrorOptions{Retryable: boolPtr(true)}), Cause: cloneErr}
+		if !errors.Is(cloneErr, errDivergeAdmissionAmbiguous) {
+			code, msg := divergeCloneFailureCode(cloneErr, sensitiveValues)
+			s.failDivergeOperation(commitCtx, exec.opBackend, exec.identity.identity, exec.ownerToken, code, msg)
 		}
-		msg := redactText(cloneErr.Error(), sensitiveValues)
-		if status, opts, ok := classifyRunError(cloneErr); ok && status != http.StatusInternalServerError {
-			return nil, &apiError{Status: status, Payload: restErrorPayload(msg, opts), Cause: cloneErr}
-		}
-		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(msg), Cause: cloneErr}
+		return nil, divergeCloneErrorAPI(cloneErr, sensitiveValues)
 	}
-	return &run.DivergeRunResponse{
+	result := &run.DivergeRunResponse{
 		RunID:            clone.runID,
-		ParentRunID:      runID,
-		DivergedFromNode: target.targetAddr,
-		BaseMode:         base.baseMode,
-		Namespace:        targetNS,
+		ParentRunID:      exec.runID,
+		DivergedFromNode: exec.target.targetAddr,
+		BaseMode:         exec.base.baseMode,
+		Namespace:        exec.targetNS,
 		Status:           clone.status,
-	}, nil
+	}
+	if exec.identity.hasIdentity {
+		if completeErr := s.completeDivergeOperation(commitCtx, exec.opBackend, exec.identity.identity, exec.ownerToken, result); completeErr != nil {
+			s.failDivergeOperation(commitCtx, exec.opBackend, exec.identity.identity, exec.ownerToken, "", "complete diverge operation: "+completeErr.Error())
+			return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("diverge run was created but operation completion was not persisted; retry to reconcile", restErrorOptions{Retryable: boolPtr(true)}), Cause: completeErr}
+		}
+	}
+	return result, nil
+}
+
+func divergeCloneErrorAPI(cloneErr error, sensitiveValues []string) *apiError {
+	var pausedErr *systemPausedAdmissionError
+	switch {
+	case errors.As(cloneErr, &pausedErr):
+		return &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(pausedErr.Resp), Cause: run.ErrSystemPaused}
+	case errors.Is(cloneErr, errSystemPauseGateRead):
+		return &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload("unable to read system pause state: "+cloneErr.Error(), restErrorOptions{Retryable: boolPtr(true)}), Cause: cloneErr}
+	case errors.Is(cloneErr, errDivergeAdmissionAmbiguous):
+		return &apiError{Status: http.StatusServiceUnavailable, Payload: restErrorPayload(redactText(cloneErr.Error(), sensitiveValues), restErrorOptions{Retryable: boolPtr(true)}), Cause: cloneErr}
+	}
+	msg := redactText(cloneErr.Error(), sensitiveValues)
+	if status, opts, ok := classifyRunError(cloneErr); ok && status != http.StatusInternalServerError {
+		return &apiError{Status: status, Payload: restErrorPayload(msg, opts), Cause: cloneErr}
+	}
+	return &apiError{Status: http.StatusBadRequest, Payload: errorPayload(msg), Cause: cloneErr}
+}
+
+func divergeCloneFailureCode(cloneErr error, sensitiveValues []string) (string, string) {
+	var pausedErr *systemPausedAdmissionError
+	if errors.As(cloneErr, &pausedErr) {
+		return run.ErrCodeSystemPaused, redactText(cloneErr.Error(), sensitiveValues)
+	}
+	msg := redactText(cloneErr.Error(), sensitiveValues)
+	if _, opts, ok := classifyRunError(cloneErr); ok && strings.TrimSpace(opts.Code) != "" {
+		return opts.Code, msg
+	}
+	return "", msg
 }
 
 // divergePreconditions maps the request's optional optimistic concurrency fields onto the
@@ -819,20 +969,26 @@ func (s *Server) preflightDivergeRequest(
 	return &divergeOverlaySet{resetSet: resetSet, overlays: overlays}, preflight, nil
 }
 
-func (s *Server) resolveDivergeCredentials(
-	ctx context.Context,
-	state *run.GetRunStateResp,
-	body run.DivergeRunRequest,
-	preflight *divergePreflight,
-) (targetNS, newRunID string, apiErrOut *apiError) {
-	targetNS = config.NormalizeNamespace(body.Namespace)
-	if strings.TrimSpace(body.Namespace) == "" {
+func divergeTargetNamespace(state *run.GetRunStateResp, body run.DivergeRunRequest) string {
+	targetNS := config.NormalizeNamespace(body.Namespace)
+	if strings.TrimSpace(body.Namespace) == "" && state != nil {
 		targetNS = config.NormalizeNamespace(state.Namespace)
 	}
-	newRunID = "run-" + uuid.NewString()
+	return targetNS
+}
+
+func (s *Server) preflightDivergeCredentials(
+	ctx context.Context,
+	targetNS, newRunID string,
+	body run.DivergeRunRequest,
+	preflight *divergePreflight,
+) *apiError {
+	if preflight == nil {
+		return nil
+	}
 	pending := divergePendingKeys(preflight.requiredEnvKeys, body)
 	if len(pending) == 0 {
-		return targetNS, newRunID, nil
+		return nil
 	}
 	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
 		Namespace:    targetNS,
@@ -840,17 +996,17 @@ func (s *Server) resolveDivergeCredentials(
 		RequiredKeys: pending,
 	})
 	if err != nil {
-		return "", "", varsBackendAPIError(err)
+		return varsBackendAPIError(err)
 	}
 	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-		return "", "", &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+		return &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 			"error":        "missing required environment variables or secrets",
 			"code":         run.ErrCodeConfigConflict,
 			"retryable":    false,
 			"missing_keys": pf.MissingKeys,
 		}}
 	}
-	return targetNS, newRunID, nil
+	return nil
 }
 
 func divergePendingKeys(required []string, body run.DivergeRunRequest) []string {
@@ -1253,22 +1409,24 @@ func sandboxIsHost(root *plan.Plan, sandbox cty.Value) bool {
 
 // divergeCloneInput is the resolved, preflighted payload of one diverge request.
 type divergeCloneInput struct {
-	source        *run.GetRunStateResp
-	newRunID      string
-	namespace     string
-	targetAddr    string
-	resetSet      map[string]struct{}
-	overlays      map[string]string
-	merged        map[string]string
-	baseMode      string
-	overrideMode  diverge.OverrideMode
-	workHeadSHA   string
-	envs          map[string]string
-	secrets       map[string]string
-	sensitive     []string
-	caller        session.CallerSource
-	lineageDepth  uint32
-	preconditions run.ControlPreconditionReq
+	source               *run.GetRunStateResp
+	newRunID             string
+	namespace            string
+	targetAddr           string
+	resetSet             map[string]struct{}
+	overlays             map[string]string
+	merged               map[string]string
+	baseMode             string
+	overrideMode         diverge.OverrideMode
+	workHeadSHA          string
+	envs                 map[string]string
+	secrets              map[string]string
+	sensitive            []string
+	caller               session.CallerSource
+	lineageDepth         uint32
+	preconditions        run.ControlPreconditionReq
+	operationIdentity    string
+	operationFingerprint string
 }
 
 // divergeCloneResult reports the started Run.
@@ -1465,6 +1623,17 @@ func (s *Server) startDivergedRun(
 		}
 		return nil, errDivergeAdmissionAmbiguous
 	}
+	// Before deleting staged objects, reconcile a target Run that already exists. This covers a
+	// retry whose previous StartRun committed but lost its reply: the existing Run owns the staged
+	// plan, secrets and blobs, so cleanup would corrupt it.
+	if existing, getErr := s.cfg.Backend.GetRunState(ctx, runID); getErr == nil && existing != nil {
+		if startReq.DivergeOperation != nil &&
+			divergeTargetOwnedByOperation(existing, startReq.DivergeOperation.OperationIdentity, startReq.DivergeOperation.RequestFingerprint) {
+			return &divergeCloneResult{runID: existing.RunID, status: existing.Status}, nil
+		}
+		s.cleanupDivergeStaging(ctx, staged, scopedSecrets, runID)
+		return nil, divergeTargetCollisionError(runID, "")
+	}
 	s.cleanupDivergeStaging(ctx, staged, scopedSecrets, runID)
 	return nil, divergeStartRejectionError(startResp, startErr)
 }
@@ -1572,6 +1741,7 @@ func (s *Server) buildDivergeStartRunReq(
 			DivergedFromNode: in.targetAddr,
 			BaseMode:         in.baseMode,
 		},
+		DivergeOperation:    divergeOperationOwnershipForRun(in.operationIdentity, in.operationFingerprint),
 		CreatedBy:           in.caller.Normalize(),
 		MCPLineageDepth:     in.lineageDepth,
 		SeededNodes:         buildSeededNodes(in, reused, seededArtifacts),
@@ -1579,6 +1749,18 @@ func (s *Server) buildDivergeStartRunReq(
 		SeededLedgerEntries: ledgerEntries,
 		PinnedNodeBases:     buildPinnedBases(in),
 		NodeOverrides:       buildNodeOverrides(in),
+	}
+}
+
+func divergeOperationOwnershipForRun(identity, fingerprint string) *run.DivergeOperationOwnership {
+	identity = strings.TrimSpace(identity)
+	fingerprint = strings.TrimSpace(fingerprint)
+	if identity == "" || fingerprint == "" {
+		return nil
+	}
+	return &run.DivergeOperationOwnership{
+		OperationIdentity:  identity,
+		RequestFingerprint: fingerprint,
 	}
 }
 

@@ -553,6 +553,9 @@ type StartRunReq struct {
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeOperation binds a diverged Run to the idempotent operation that created it so a
+	// reserved operation can never reconcile an unrelated pre-existing Run at the same target ID.
+	DivergeOperation *DivergeOperationOwnership `json:"diverge_operation,omitempty"`
 	// DivergeCandidates requests independent candidate task execution for one or more worker
 	// nodes. Each candidate receives its own nib OwnerRef.SubID and TaskSpec; the best succeeded
 	// candidate commit is promoted to the node's shared work ref.
@@ -590,6 +593,14 @@ type DivergeLineage struct {
 	DivergedFromNode string `json:"diverged_from_node"`
 	// BaseMode is "base" for the original pinned base or "work_head" for the parent's head.
 	BaseMode string `json:"base_mode"`
+}
+
+// DivergeOperationOwnership is the durable marker written into a diverged Run at StartRun. A
+// reserved diverge operation may reconcile against an existing target Run only when both the
+// operation identity and canonical request fingerprint match this marker.
+type DivergeOperationOwnership struct {
+	OperationIdentity  string `json:"operation_identity"`
+	RequestFingerprint string `json:"request_fingerprint"`
 }
 
 // DivergeCandidateSpec describes one independently submitted candidate branch of a node.
@@ -669,6 +680,12 @@ type DivergeRunRequest struct {
 	Namespace    string `json:"namespace"`
 	BaseMode     string `json:"base_mode"`
 	OverrideMode string `json:"override_mode"`
+	// IdempotencyKey is the optional client-supplied operation identity. The HTTP surface also
+	// accepts the Idempotency-Key header; when both are present they must match.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	// TargetRunID optionally pins the Run ID created by this diverge operation. It is deterministic
+	// and may also serve as the operation identity when no idempotency key is supplied.
+	TargetRunID string `json:"target_run_id,omitempty"`
 	// InlineHCL overrides the target node itself. OverrideFile is a server-side path holding the
 	// same content. Overrides maps a canonical node address of the reset subgraph to its overlay.
 	InlineHCL    string            `json:"inline_hcl,omitempty"`
@@ -694,6 +711,109 @@ type DivergeRunResponse struct {
 	BaseMode         string    `json:"base_mode,omitempty"`
 	Namespace        string    `json:"namespace,omitempty"`
 	Status           RunStatus `json:"status,omitempty"`
+}
+
+const (
+	// DivergeOperationPhaseReserved marks an operation identity durably claimed by one in-flight
+	// diverge attempt. A second request with the same identity waits for or reconciles it.
+	DivergeOperationPhaseReserved = "reserved"
+	// DivergeOperationPhaseCommitted marks a durably completed diverge operation whose exact Run
+	// must be returned for every subsequent identical request.
+	DivergeOperationPhaseCommitted = "committed"
+	// DivergeOperationPhaseFailed marks a definitively failed attempt. A retry with the same
+	// identity and fingerprint may re-reserve the same target Run ID and try again.
+	DivergeOperationPhaseFailed = "failed"
+)
+
+// DivergeOperationRecord is the durable control-plane record of one idempotent diverge request.
+// It lives in OperatorActor("global") state so a server restart against the same Dapr state store
+// can reconcile and replay the exact same target Run.
+type DivergeOperationRecord struct {
+	OperationIdentity     string              `json:"operation_identity"`
+	RequestFingerprint    string              `json:"request_fingerprint"`
+	RawRequestFingerprint string              `json:"raw_request_fingerprint,omitempty"`
+	SourceRunID           string              `json:"source_run_id,omitempty"`
+	NodeAddr              string              `json:"node_addr,omitempty"`
+	TargetRunID           string              `json:"target_run_id"`
+	Phase                 string              `json:"phase"`
+	OwnerToken            string              `json:"owner_token,omitempty"`
+	Result                *DivergeRunResponse `json:"result,omitempty"`
+	ErrorCode             string              `json:"error_code,omitempty"`
+	ErrorMessage          string              `json:"error_message,omitempty"`
+	CreatedAt             time.Time           `json:"created_at,omitzero"`
+	UpdatedAt             time.Time           `json:"updated_at,omitzero"`
+	LeaseExpiresAt        time.Time           `json:"lease_expires_at,omitzero"`
+}
+
+// ReserveDivergeOperationReq atomically claims an operation identity or reports an existing
+// committed/in-progress/conflicting record. TargetRunID is optional: empty asks OperatorActor to
+// mint a stable Run ID that every retry of this operation reuses.
+type ReserveDivergeOperationReq struct {
+	OperationIdentity     string `json:"operation_identity"`
+	RequestFingerprint    string `json:"request_fingerprint"`
+	RawRequestFingerprint string `json:"raw_request_fingerprint,omitempty"`
+	SourceRunID           string `json:"source_run_id,omitempty"`
+	NodeAddr              string `json:"node_addr,omitempty"`
+	TargetRunID           string `json:"target_run_id,omitempty"`
+	LeaseSeconds          int    `json:"lease_seconds,omitempty"`
+}
+
+// ReserveDivergeOperationResp reports the atomic reservation outcome.
+type ReserveDivergeOperationResp struct {
+	Reserved     bool                    `json:"reserved,omitempty"`
+	Replayed     bool                    `json:"replayed,omitempty"`
+	InProgress   bool                    `json:"in_progress,omitempty"`
+	Conflict     bool                    `json:"conflict,omitempty"`
+	Takeover     bool                    `json:"takeover,omitempty"`
+	OwnerToken   string                  `json:"owner_token,omitempty"`
+	TargetRunID  string                  `json:"target_run_id,omitempty"`
+	Record       *DivergeOperationRecord `json:"record,omitempty"`
+	ErrorCode    string                  `json:"error_code,omitempty"`
+	StableCode   string                  `json:"code,omitempty"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+}
+
+// CompleteDivergeOperationReq persists the terminal successful result of a claimed operation.
+type CompleteDivergeOperationReq struct {
+	OperationIdentity string              `json:"operation_identity"`
+	OwnerToken        string              `json:"owner_token,omitempty"`
+	Result            *DivergeRunResponse `json:"result,omitempty"`
+}
+
+// CompleteDivergeOperationResp reports the committed record.
+type CompleteDivergeOperationResp struct {
+	OK           bool                    `json:"ok"`
+	Record       *DivergeOperationRecord `json:"record,omitempty"`
+	ErrorCode    string                  `json:"error_code,omitempty"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+}
+
+// FailDivergeOperationReq records a definitive failure so a later retry can re-claim the same
+// operation identity without changing its deterministic target Run ID.
+type FailDivergeOperationReq struct {
+	OperationIdentity string `json:"operation_identity"`
+	OwnerToken        string `json:"owner_token,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	ErrorMessage      string `json:"error_message,omitempty"`
+}
+
+// FailDivergeOperationResp reports whether the failure was recorded.
+type FailDivergeOperationResp struct {
+	OK           bool                    `json:"ok"`
+	Record       *DivergeOperationRecord `json:"record,omitempty"`
+	ErrorCode    string                  `json:"error_code,omitempty"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+}
+
+// GetDivergeOperationReq reads one durable operation record.
+type GetDivergeOperationReq struct {
+	OperationIdentity string `json:"operation_identity"`
+}
+
+// GetDivergeOperationResp reports the durable operation record, if any.
+type GetDivergeOperationResp struct {
+	Found  bool                    `json:"found"`
+	Record *DivergeOperationRecord `json:"record,omitempty"`
 }
 
 // ControlPreconditionReq is the authoritative RunActor precondition check used by operations whose
@@ -1521,6 +1641,8 @@ type GetRunStateResp struct {
 	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
 	// Lineage exposes the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeOperation proves which idempotent diverge operation created this Run.
+	DivergeOperation *DivergeOperationOwnership `json:"diverge_operation,omitempty"`
 	// NodeOverrides exposes the persisted HCL overlays of the diverged nodes so an editor can
 	// reopen a node with the operator's overlay already applied.
 	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"` //nolint:tmgocheck // optional frozen wire/persistence DTO field omitted when empty by contract
@@ -2074,6 +2196,10 @@ type OperatorClientStub struct {
 	RecordWorkerEstopOutcomes    func(context.Context, *RecordWorkerEstopOutcomesReq) (*RecordWorkerEstopOutcomesResp, error)
 	BeginSchedulingAdmission     func(context.Context, *BeginSchedulingAdmissionReq) (*BeginSchedulingAdmissionResp, error)
 	EndSchedulingAdmission       func(context.Context, *EndSchedulingAdmissionReq) (*EndSchedulingAdmissionResp, error)
+	ReserveDivergeOperation      func(context.Context, *ReserveDivergeOperationReq) (*ReserveDivergeOperationResp, error)
+	CompleteDivergeOperation     func(context.Context, *CompleteDivergeOperationReq) (*CompleteDivergeOperationResp, error)
+	FailDivergeOperation         func(context.Context, *FailDivergeOperationReq) (*FailDivergeOperationResp, error)
+	GetDivergeOperation          func(context.Context, *GetDivergeOperationReq) (*GetDivergeOperationResp, error)
 }
 
 // SystemRunController lets the OperatorActor orchestrate per-Run pause/resume without owning the

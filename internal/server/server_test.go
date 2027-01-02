@@ -66,6 +66,10 @@ type memBackend struct {
 	// exercise the reservation/commit/release lifecycle deterministically.
 	divergeAdmissions map[string]memDivergeAdmission
 	divergeFenceSeq   uint64
+	divergeOpSeq      uint64
+	// divergeOps mirrors OperatorActor's durable idempotent diverge operation records so server
+	// restart reconciliation tests can share one durable backend across server instances.
+	divergeOps map[string]run.DivergeOperationRecord
 	// startRunParked models RunActor admitting a plan upload and then parking it because a
 	// global pause committed before its first reconcile dispatch.
 	startRunParked    bool
@@ -187,6 +191,7 @@ func newMemBackend() *memBackend {
 		decisionCards:     make(map[string][]run.DecisionCard),
 		decisionErrs:      make(map[string]error),
 		runStateErr:       make(map[string]error),
+		divergeOps:        make(map[string]run.DivergeOperationRecord),
 	}
 }
 
@@ -261,15 +266,17 @@ func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.Sta
 		MCPLineageDepth: req.MCPLineageDepth,
 	}
 	b.runs[req.RunID] = &run.GetRunStateResp{
-		RunID:           req.RunID,
-		Namespace:       ns,
-		Status:          run.RunStatusRunning,
-		PlanBlobKey:     req.PlanBlobKey,
-		PlanSHA256:      req.PlanSHA256,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-		CreatedBy:       req.CreatedBy,
-		MCPLineageDepth: req.MCPLineageDepth,
+		RunID:            req.RunID,
+		Namespace:        ns,
+		Status:           run.RunStatusRunning,
+		PlanBlobKey:      req.PlanBlobKey,
+		PlanSHA256:       req.PlanSHA256,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+		CreatedBy:        req.CreatedBy,
+		MCPLineageDepth:  req.MCPLineageDepth,
+		Lineage:          req.Lineage,
+		DivergeOperation: req.DivergeOperation,
 	}
 	return &run.StartRunResp{
 		Accepted: true,
@@ -1230,6 +1237,176 @@ func (b *memBackend) ReleaseDivergeAdmission(_ context.Context, runID string, re
 		delete(b.divergeAdmissions, req.Token)
 	}
 	return &run.DivergeAdmissionResp{Accepted: true, Token: req.Token, RunID: runID}, nil
+}
+
+func (b *memBackend) ReserveDivergeOperation(_ context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.divergeOps == nil {
+		b.divergeOps = make(map[string]run.DivergeOperationRecord)
+	}
+	if req == nil {
+		req = &run.ReserveDivergeOperationReq{}
+	}
+	identity := strings.TrimSpace(req.OperationIdentity)
+	if identity == "" || strings.TrimSpace(req.RequestFingerprint) == "" {
+		return &run.ReserveDivergeOperationResp{ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "operation_identity and request_fingerprint are required"}, nil
+	}
+	now := time.Now().UTC()
+	lease := 10 * time.Minute
+	if req.LeaseSeconds > 0 {
+		lease = time.Duration(req.LeaseSeconds) * time.Second
+	}
+	conflict := func(rec run.DivergeOperationRecord, msg string) (*run.ReserveDivergeOperationResp, error) {
+		recCopy := rec
+		return &run.ReserveDivergeOperationResp{
+			Conflict:     true,
+			TargetRunID:  rec.TargetRunID,
+			Record:       &recCopy,
+			ErrorCode:    run.ErrCodeIdempotencyConflict,
+			StableCode:   run.ErrCodeIdempotencyConflict,
+			ErrorMessage: msg,
+		}, nil
+	}
+	if existing, ok := b.divergeOps[identity]; ok {
+		if existing.RequestFingerprint != req.RequestFingerprint {
+			return conflict(existing, "operation already used with a different request fingerprint")
+		}
+		switch existing.Phase {
+		case run.DivergeOperationPhaseCommitted:
+			rec := existing
+			return &run.ReserveDivergeOperationResp{Replayed: true, TargetRunID: existing.TargetRunID, Record: &rec}, nil
+		case run.DivergeOperationPhaseReserved:
+			if existing.OwnerToken != "" && existing.LeaseExpiresAt.After(now) {
+				rec := existing
+				return &run.ReserveDivergeOperationResp{InProgress: true, TargetRunID: existing.TargetRunID, Record: &rec}, nil
+			}
+		}
+		if requested := strings.TrimSpace(req.TargetRunID); requested != "" && existing.TargetRunID != "" && requested != existing.TargetRunID {
+			return conflict(existing, "operation is bound to a different target_run_id")
+		}
+		b.divergeOpSeq++
+		owner := fmt.Sprintf("owner-%d", b.divergeOpSeq)
+		existing.Phase = run.DivergeOperationPhaseReserved
+		existing.OwnerToken = owner
+		existing.ErrorCode = ""
+		existing.ErrorMessage = ""
+		existing.UpdatedAt = now
+		existing.LeaseExpiresAt = now.Add(lease)
+		b.divergeOps[identity] = existing
+		rec := existing
+		return &run.ReserveDivergeOperationResp{Reserved: true, Takeover: true, OwnerToken: owner, TargetRunID: existing.TargetRunID, Record: &rec}, nil
+	}
+	targetRunID := strings.TrimSpace(req.TargetRunID)
+	if targetRunID == "" {
+		b.divergeOpSeq++
+		targetRunID = fmt.Sprintf("run-idem-%d", b.divergeOpSeq)
+	}
+	for other, rec := range b.divergeOps {
+		if other != identity && rec.TargetRunID == targetRunID {
+			return conflict(rec, "target run is already owned by another operation")
+		}
+	}
+	b.divergeOpSeq++
+	owner := fmt.Sprintf("owner-%d", b.divergeOpSeq)
+	rec := run.DivergeOperationRecord{
+		OperationIdentity:     identity,
+		RequestFingerprint:    req.RequestFingerprint,
+		RawRequestFingerprint: req.RawRequestFingerprint,
+		SourceRunID:           req.SourceRunID,
+		NodeAddr:              req.NodeAddr,
+		TargetRunID:           targetRunID,
+		Phase:                 run.DivergeOperationPhaseReserved,
+		OwnerToken:            owner,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+		LeaseExpiresAt:        now.Add(lease),
+	}
+	b.divergeOps[identity] = rec
+	recCopy := rec
+	return &run.ReserveDivergeOperationResp{Reserved: true, OwnerToken: owner, TargetRunID: targetRunID, Record: &recCopy}, nil
+}
+
+func (b *memBackend) CompleteDivergeOperation(_ context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil || req.Result == nil {
+		return &run.CompleteDivergeOperationResp{ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "operation_identity and result are required"}, nil
+	}
+	identity := strings.TrimSpace(req.OperationIdentity)
+	existing, ok := b.divergeOps[identity]
+	if !ok {
+		return &run.CompleteDivergeOperationResp{ErrorCode: run.ErrCodeNotFound, ErrorMessage: "diverge operation not found"}, nil
+	}
+	if existing.Phase == run.DivergeOperationPhaseCommitted {
+		rec := existing
+		return &run.CompleteDivergeOperationResp{OK: true, Record: &rec}, nil
+	}
+	if token := strings.TrimSpace(req.OwnerToken); token != "" && existing.OwnerToken != "" && token != existing.OwnerToken {
+		rec := existing
+		return &run.CompleteDivergeOperationResp{Record: &rec, ErrorCode: run.ErrCodeConflict, ErrorMessage: "diverge operation reservation was superseded"}, nil
+	}
+	result := *req.Result
+	if result.RunID == "" {
+		result.RunID = existing.TargetRunID
+	}
+	if result.RunID != existing.TargetRunID {
+		rec := existing
+		return &run.CompleteDivergeOperationResp{Record: &rec, ErrorCode: run.ErrCodeConflict, ErrorMessage: "result run does not match reserved target run"}, nil
+	}
+	existing.Phase = run.DivergeOperationPhaseCommitted
+	existing.Result = &result
+	existing.ErrorCode = ""
+	existing.ErrorMessage = ""
+	existing.UpdatedAt = time.Now().UTC()
+	existing.LeaseExpiresAt = time.Time{}
+	b.divergeOps[identity] = existing
+	rec := existing
+	return &run.CompleteDivergeOperationResp{OK: true, Record: &rec}, nil
+}
+
+func (b *memBackend) FailDivergeOperation(_ context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil || strings.TrimSpace(req.OperationIdentity) == "" {
+		return &run.FailDivergeOperationResp{ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "operation_identity is required"}, nil
+	}
+	identity := strings.TrimSpace(req.OperationIdentity)
+	existing, ok := b.divergeOps[identity]
+	if !ok {
+		return &run.FailDivergeOperationResp{ErrorCode: run.ErrCodeNotFound, ErrorMessage: "diverge operation not found"}, nil
+	}
+	if existing.Phase == run.DivergeOperationPhaseCommitted {
+		rec := existing
+		return &run.FailDivergeOperationResp{OK: true, Record: &rec}, nil
+	}
+	if token := strings.TrimSpace(req.OwnerToken); token != "" && existing.OwnerToken != "" && token != existing.OwnerToken {
+		rec := existing
+		return &run.FailDivergeOperationResp{Record: &rec, ErrorCode: run.ErrCodeConflict, ErrorMessage: "diverge operation reservation was superseded"}, nil
+	}
+	existing.Phase = run.DivergeOperationPhaseFailed
+	existing.ErrorCode = strings.TrimSpace(req.ErrorCode)
+	existing.ErrorMessage = strings.TrimSpace(req.ErrorMessage)
+	existing.OwnerToken = ""
+	existing.UpdatedAt = time.Now().UTC()
+	existing.LeaseExpiresAt = time.Time{}
+	b.divergeOps[identity] = existing
+	rec := existing
+	return &run.FailDivergeOperationResp{OK: true, Record: &rec}, nil
+}
+
+func (b *memBackend) GetDivergeOperation(_ context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil {
+		return &run.GetDivergeOperationResp{}, nil
+	}
+	rec, ok := b.divergeOps[strings.TrimSpace(req.OperationIdentity)]
+	if !ok {
+		return &run.GetDivergeOperationResp{}, nil
+	}
+	recCopy := rec
+	return &run.GetDivergeOperationResp{Found: true, Record: &recCopy}, nil
 }
 
 func (b *memBackend) commitMemDivergeAdmissionLocked(commit *run.DivergeAdmissionCommit) *run.DivergeAdmissionResp {

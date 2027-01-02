@@ -552,6 +552,50 @@ func (c *CachingBackend) ReleaseDivergeAdmission(ctx context.Context, runID stri
 	return backend.ReleaseDivergeAdmission(ctx, runID, req)
 }
 
+func (c *CachingBackend) divergeOperationBackend() (DivergeOperationBackend, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeOperationBackend)
+	if !ok {
+		return nil, errDivergeOperationUnsupported
+	}
+	return backend, nil
+}
+
+func (c *CachingBackend) ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.ReserveDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.CompleteDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.FailDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.GetDivergeOperation(ctx, req)
+}
+
 // BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
 // extension; otherwise it reports the extension as unsupported so callers can fall back to the
 // durable pause status read.
