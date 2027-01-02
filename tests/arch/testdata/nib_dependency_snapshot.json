@@ -296,6 +296,14 @@
     "github.com/lonegunmanb/sofa/nib/model": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/pgmigrate": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/pgstore"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/pgstore": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/pkg/nibexecutor/v1": {
       "imports": []
     },
