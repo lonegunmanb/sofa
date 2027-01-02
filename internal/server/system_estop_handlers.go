@@ -138,15 +138,8 @@ func (s *Server) handleSystemEmergencyStop(w http.ResponseWriter, r *http.Reques
 		decodeRunBackendError(w, err)
 		return
 	}
-	if resp != nil && resp.ErrorCode != "" {
-		status := http.StatusConflict
-		if resp.ErrorCode == run.ErrCodeInvalidInput {
-			status = http.StatusBadRequest
-		}
-		writeJSON(w, status, map[string]any{
-			"error":      resp.ErrorMessage,
-			"error_code": resp.ErrorCode,
-		})
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		writeRunRespError(w, resp.ErrorCode, resp.StableCode, resp.ErrorMessage, resp.ErrorMeta, "")
 		return
 	}
 	if resp == nil {

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"maps"
 	"mime"
 	"net/http"
@@ -100,6 +99,44 @@ type SchedulingAdmissionBackend interface {
 	EndSchedulingAdmission(ctx context.Context, req *run.EndSchedulingAdmissionReq) (*run.EndSchedulingAdmissionResp, error)
 }
 
+// ResumeRunRequestBackend is the optional extension that forwards a full ResumeRunReq (including
+// an optimistic expected_revision) without changing the frozen Backend interface.
+type ResumeRunRequestBackend interface {
+	ResumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error)
+}
+
+// ControlPreconditionBackend is the optional RunActor extension that validates optimistic
+// preconditions atomically inside the authoritative actor without widening the frozen Backend.
+type ControlPreconditionBackend interface {
+	CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error)
+}
+
+var errControlPreconditionUnsupported = errors.New("server: backend does not support control preconditions")
+
+// DivergeAdmissionBackend is the optional RunActor extension for the authoritative diverge
+// admission fence. Begin validates source preconditions and reserves a token; the diverged
+// child's StartRun atomically commits the fence before the child becomes durable; Release drops
+// the reservation on every success, rejection, timeout, and ambiguous outcome.
+type DivergeAdmissionBackend interface {
+	BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+	CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+	ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+}
+
+var errDivergeAdmissionUnsupported = errors.New("server: backend does not support diverge admission fences")
+
+// DivergeOperationBackend is the optional OperatorActor extension that durably records
+// idempotent diverge operation identities. The production Dapr backend delegates to the singleton
+// OperatorActor("global"), so reservations survive server restarts and serialize across replicas.
+type DivergeOperationBackend interface {
+	ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error)
+	CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error)
+	FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error)
+	GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error)
+}
+
+var errDivergeOperationUnsupported = errors.New("server: backend does not support durable diverge operations")
+
 // WritablePathGrantBackend is the optional RunActor extension that persists dynamic temporary
 // writable_paths grants for a node (Issue #167).
 type WritablePathGrantBackend interface {
@@ -174,6 +211,10 @@ func (b *daprBackend) PauseRun(ctx context.Context, runID string, req *run.Pause
 }
 
 func (b *daprBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	return b.ResumeRunWithReq(ctx, runID, &run.ResumeRunReq{})
+}
+
+func (b *daprBackend) ResumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
@@ -182,7 +223,110 @@ func (b *daprBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeR
 	if err != nil {
 		return nil, err
 	}
-	return rc.ResumeRun(ctx, &run.ResumeRunReq{})
+	if req == nil {
+		req = &run.ResumeRunReq{}
+	}
+	return rc.ResumeRun(ctx, req)
+}
+
+func (b *daprBackend) CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	checker, ok := rc.(run.ControlPreconditionClient)
+	if !ok {
+		return nil, errControlPreconditionUnsupported
+	}
+	return checker.CheckControlPreconditions(ctx, req)
+}
+
+func (b *daprBackend) divergeAdmissionClient(runID string) (run.DivergeAdmissionClient, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	client, ok := rc.(run.DivergeAdmissionClient)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return client, nil
+}
+
+func (b *daprBackend) BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.BeginDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.CommitDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.ReleaseDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.ReserveDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).ReserveDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.CompleteDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).CompleteDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.FailDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).FailDivergeOperation(ctx, req)
+}
+
+func (b *daprBackend) GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.GetDivergeOperationReq{}
+	}
+	return run.NewOperatorClientStub(c).GetDivergeOperation(ctx, req)
 }
 
 func (b *daprBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
@@ -655,20 +799,6 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
-func decodeRunBackendError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, run.ErrSystemPaused):
-		writeJSON(w, http.StatusConflict, systemPausedPayload(nil))
-	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
-		writeJSONError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, run.ErrRunConflict):
-		writeJSONError(w, http.StatusConflict, err.Error())
-	default:
-		slog.Error("unexpected run backend error", "error", err)
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-	}
-}
-
 // hostSandboxRejection is the single frozen admission message for a host sandbox the control
 // plane was not explicitly configured to accept.
 const hostSandboxRejection = `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`
@@ -815,12 +945,18 @@ func buildRunOverrideEntries(envs, secrets map[string]string) (map[string]string
 	entries := make([]config.EntryInput, 0, len(envs)+len(secrets))
 	for k, v := range envs {
 		if err := config.ValidateKeyName(k); err != nil {
-			return nil, nil, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+			return nil, nil, &planStartError{
+				Status:  http.StatusBadRequest,
+				Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)}),
+			}
 		}
 		if _, dup := secrets[k]; dup {
 			return nil, nil, &planStartError{
-				Status:  http.StatusConflict,
-				Payload: errorPayload(fmt.Sprintf("key %q cannot be specified in both envs and secrets", k)),
+				Status: http.StatusConflict,
+				Payload: restErrorPayload(
+					fmt.Sprintf("key %q cannot be specified in both envs and secrets", k),
+					restErrorOptions{Code: run.ErrCodeConfigConflict, Retryable: boolPtr(false)},
+				),
 			}
 		}
 		runOverrides[k] = v
@@ -828,7 +964,10 @@ func buildRunOverrideEntries(envs, secrets map[string]string) (map[string]string
 	}
 	for k, v := range secrets {
 		if err := config.ValidateKeyName(k); err != nil {
-			return nil, nil, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+			return nil, nil, &planStartError{
+				Status:  http.StatusBadRequest,
+				Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)}),
+			}
 		}
 		runOverrides[k] = v
 		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: true})
@@ -864,35 +1003,6 @@ type apiError struct {
 	Status  int
 	Payload any
 	Cause   error
-}
-
-// runBackendAPIError maps a run backend failure onto the REST contract, preserving the typed cause so
-// the MCP port can react to it.
-func runBackendAPIError(err error) *apiError {
-	switch {
-	case errors.Is(err, run.ErrSystemPaused):
-		return &apiError{Status: http.StatusConflict, Payload: systemPausedPayload(nil), Cause: err}
-	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
-		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error()), Cause: err}
-	case errors.Is(err, run.ErrRunConflict):
-		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
-	default:
-		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
-	}
-}
-
-// varsBackendAPIError maps a variable backend failure onto the REST contract, preserving the cause.
-func varsBackendAPIError(err error) *apiError {
-	switch {
-	case errors.Is(err, config.ErrKindConflict):
-		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
-	case errors.Is(err, config.ErrInvalidKeyName),
-		errors.Is(err, config.ErrInvalidScope),
-		errors.Is(err, config.ErrInvalidVarValue):
-		return &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error()), Cause: err}
-	default:
-		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
-	}
 }
 
 func errorPayload(msg string) map[string]any { return map[string]any{"error": msg} }
@@ -973,7 +1083,10 @@ func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map
 func (s *Server) preflightPlan(ctx context.Context, in planStartRequest) *planStartError {
 	loaded, err := plan.LoadArchive(in.PlanPath, in.ExtractDir, plan.LoadArchiveOptions{})
 	if err != nil {
-		return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err))}
+		return &planStartError{
+			Status:  http.StatusBadRequest,
+			Payload: restErrorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)}),
+		}
 	}
 	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
 		return &planStartError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
@@ -985,14 +1098,25 @@ func (s *Server) preflightPlan(ctx context.Context, in planStartRequest) *planSt
 		RequiredKeys: config.ExtractPlanEnvRefs(loaded.Plan),
 	})
 	if err != nil {
-		if errors.Is(err, config.ErrInvalidKeyName) {
-			return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		switch {
+		case errors.Is(err, config.ErrKindConflict):
+			return &planStartError{
+				Status:  http.StatusConflict,
+				Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeConfigConflict, Retryable: boolPtr(false)}),
+			}
+		case errors.Is(err, config.ErrInvalidKeyName), errors.Is(err, config.ErrInvalidScope), errors.Is(err, config.ErrInvalidVarValue):
+			return &planStartError{
+				Status:  http.StatusBadRequest,
+				Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)}),
+			}
 		}
 		return &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
 	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
 		return &planStartError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 			"error":        "missing required environment variables or secrets",
+			"code":         run.ErrCodeConfigConflict,
+			"retryable":    false,
 			"missing_keys": pf.MissingKeys,
 		}}
 	}
@@ -1009,9 +1133,15 @@ func (s *Server) upsertPlanRunEntries(ctx context.Context, in planStartRequest) 
 		Entries: in.Entries,
 	}); err != nil {
 		if errors.Is(err, config.ErrKindConflict) {
-			return &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+			return &planStartError{
+				Status:  http.StatusConflict,
+				Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeConfigConflict, Retryable: boolPtr(false)}),
+			}
 		}
-		return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		return &planStartError{
+			Status:  http.StatusBadRequest,
+			Payload: restErrorPayload(err.Error(), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)}),
+		}
 	}
 	return nil
 }
@@ -1048,16 +1178,15 @@ func (s *Server) startRunReq(in planStartRequest, meta blob.ObjectMeta) *run.Sta
 }
 
 func mapStartRunFailure(err error, startResp *run.StartRunResp) (map[string]any, int, *planStartError) {
-	switch {
-	case errors.Is(err, run.ErrSystemPaused):
-		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(nil)}
-	case errors.Is(err, run.ErrRunConflict):
-		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
-	case err != nil:
-		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+	if decErr := run.DecodeStartRunError(startResp, err); decErr != nil {
+		err = decErr
 	}
-	if startResp != nil && startResp.ErrorCode == run.ErrCodeSystemPaused {
-		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: systemPausedPayload(nil)}
+	if err != nil {
+		apiErr := runBackendAPIError(err)
+		if apiErr.Status == http.StatusInternalServerError {
+			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+		return nil, 0, &planStartError{Status: apiErr.Status, Payload: apiErr.Payload}
 	}
 	msg := "failed to start run"
 	if startResp != nil && startResp.ErrorMessage != "" {
@@ -1306,9 +1435,10 @@ func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Reason       string `json:"reason"`
-		GraceSeconds *int   `json:"grace_seconds"`
-		Immediate    bool   `json:"immediate"`
+		Reason           string `json:"reason"`
+		GraceSeconds     *int   `json:"grace_seconds"`
+		Immediate        bool   `json:"immediate"`
+		ExpectedRevision uint64 `json:"expected_revision"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
@@ -1349,12 +1479,17 @@ func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := s.cfg.Backend.PauseRun(r.Context(), runID, &run.PauseRunReq{
-		Reason:       body.Reason,
-		GraceSeconds: body.GraceSeconds,
-		Immediate:    body.Immediate,
+		Reason:           body.Reason,
+		GraceSeconds:     body.GraceSeconds,
+		Immediate:        body.Immediate,
+		ExpectedRevision: body.ExpectedRevision,
 	})
 	if err != nil {
 		decodeRunBackendError(w, err)
+		return
+	}
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		decodeRunBackendError(w, run.DecodePauseRunError(resp, nil))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -1362,23 +1497,43 @@ func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 	if resp, paused, err := s.rejectIfSystemPaused(r.Context()); err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "unable to read system pause state: "+err.Error())
+		writeRESTError(w, http.StatusServiceUnavailable, "unable to read system pause state: "+err.Error(), restErrorOptions{Retryable: boolPtr(true)})
 		return
 	} else if paused {
 		writeJSON(w, http.StatusConflict, systemPausedPayload(resp))
 		return
 	}
 	runID := chi.URLParam(r, "run_id")
-	resp, err := s.cfg.Backend.ResumeRun(r.Context(), runID)
+	var body struct {
+		ExpectedRevision uint64 `json:"expected_revision"`
+		ExpectedStatus   string `json:"expected_status"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
+			writeRESTError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)})
+			return
+		}
+	}
+	resp, err := s.resumeRunWithReq(r.Context(), runID, &run.ResumeRunReq{
+		ExpectedRevision: body.ExpectedRevision,
+		ExpectedStatus:   body.ExpectedStatus,
+	})
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return
 	}
-	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
-		writeJSON(w, http.StatusConflict, systemPausedPayload(nil))
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		decodeRunBackendError(w, run.DecodeResumeRunError(resp, nil))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
+	if rb, ok := s.cfg.Backend.(ResumeRunRequestBackend); ok {
+		return rb.ResumeRunWithReq(ctx, runID, req)
+	}
+	return s.cfg.Backend.ResumeRun(ctx, runID)
 }
 
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
@@ -1399,6 +1554,10 @@ func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.cfg.Backend.DeleteRun(r.Context(), runID, noWait)
 	if err != nil {
 		decodeRunBackendError(w, err)
+		return
+	}
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		decodeRunBackendError(w, run.DecodeDeleteRunError(resp, nil))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -2665,9 +2824,14 @@ func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var body struct {
-		ResetQCRounds *bool  `json:"reset_qc_rounds"`
-		ExtraQCRounds int    `json:"extra_qc_rounds"`
-		Message       string `json:"message"`
+		ResetQCRounds          *bool  `json:"reset_qc_rounds"`
+		ExtraQCRounds          int    `json:"extra_qc_rounds"`
+		Message                string `json:"message"`
+		GuidanceID             string `json:"guidance_id"`
+		ExpectedStatus         string `json:"expected_status"`
+		ExpectedGeneration     uint64 `json:"expected_generation"`
+		ExpectedControlVersion uint64 `json:"expected_control_version"`
+		ExpectedRevision       uint64 `json:"expected_revision"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
@@ -2680,13 +2844,22 @@ func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.resumeFailedNodeAndRecordBoard(r.Context(), runID, &run.ResumeFailedNodeReq{
-		NodeAddr:      nodeAddr,
-		ResetQCRounds: body.ResetQCRounds,
-		ExtraQCRounds: body.ExtraQCRounds,
-		Message:       body.Message,
+		NodeAddr:               nodeAddr,
+		ResetQCRounds:          body.ResetQCRounds,
+		ExtraQCRounds:          body.ExtraQCRounds,
+		Message:                body.Message,
+		GuidanceID:             body.GuidanceID,
+		ExpectedStatus:         body.ExpectedStatus,
+		ExpectedGeneration:     body.ExpectedGeneration,
+		ExpectedControlVersion: body.ExpectedControlVersion,
+		ExpectedRevision:       body.ExpectedRevision,
 	}, session.CallerSource{Kind: session.CallerKindHuman})
 	if err != nil {
 		writeResumeNodeError(w, err)
+		return
+	}
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		writeResumeNodeError(w, run.DecodeResumeFailedNodeError(resp, nil))
 		return
 	}
 	if resp != nil {
@@ -2771,7 +2944,7 @@ func (s *Server) resumeFailedNodeAndRecordBoard(
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && strings.TrimSpace(req.Message) != "" {
+	if resp != nil && resp.Accepted && resp.ErrorCode == "" && resp.StableCode == "" && strings.TrimSpace(req.Message) != "" {
 		nodeAddr := resp.NodeAddr
 		if nodeAddr == "" {
 			nodeAddr = req.NodeAddr
@@ -2803,37 +2976,11 @@ func (s *Server) resumeFailedNodeAndRecordBoard(
 }
 
 func writeResumeNodeError(w http.ResponseWriter, err error) {
-	msg := err.Error()
-	switch {
-	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
-		writeJSONError(w, http.StatusNotFound, msg)
-	case errors.Is(err, run.ErrNoCheckpoint):
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeNoCheckpoint,
-			"code":       run.ErrCodeNoCheckpoint,
-		})
-	case errors.Is(err, run.ErrResumeLookupTransient):
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeResumeTransient,
-			"code":       run.ErrCodeResumeTransient,
-			"retryable":  true,
-		})
-	case errors.Is(err, errResumeBoardPersist):
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error":      msg,
-			"error_code": "RESUME_BOARD_PERSIST_FAILED",
-			"code":       "RESUME_BOARD_PERSIST_FAILED",
-			"retryable":  true,
-		})
-	case errors.Is(err, run.ErrInvalidInput):
-		writeJSONError(w, http.StatusBadRequest, msg)
-	case errors.Is(err, run.ErrRunConflict), errors.Is(err, run.ErrInvalidState):
-		writeJSONError(w, http.StatusConflict, msg)
-	default:
-		writeJSONError(w, http.StatusInternalServerError, msg)
+	if status, opts, ok := classifyRunError(err); ok {
+		writeRESTError(w, status, err.Error(), opts)
+		return
 	}
+	writeJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
 func resumeFallbackResponse(runID, nodeAddr string) map[string]any {
@@ -2855,6 +3002,7 @@ func (s *Server) handleForceSucceedNode(w http.ResponseWriter, r *http.Request) 
 		Reason                    string `json:"reason"`
 		AllowUnverifiedGatekeeper bool   `json:"allow_unverified_gatekeeper"`
 		ExpectedCheckpointSHA     string `json:"expected_checkpoint_sha"`
+		ExpectedGeneration        uint64 `json:"expected_generation"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
@@ -2872,13 +3020,14 @@ func (s *Server) handleForceSucceedNode(w http.ResponseWriter, r *http.Request) 
 		Reason:                    reason,
 		AllowUnverifiedGatekeeper: body.AllowUnverifiedGatekeeper,
 		ExpectedCheckpointSHA:     strings.TrimSpace(body.ExpectedCheckpointSHA),
+		ExpectedGeneration:        body.ExpectedGeneration,
 		Source:                    session.CallerSource{Kind: session.CallerKindHuman},
 	})
 	if err != nil {
 		writeForceSucceedNodeError(w, err)
 		return
 	}
-	if resp != nil && resp.ErrorCode != "" {
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
 		writeForceSucceedNodeError(w, run.DecodeForceSucceedNodeError(resp, nil))
 		return
 	}
@@ -2922,42 +3071,11 @@ func (s *Server) handleForceSucceedNode(w http.ResponseWriter, r *http.Request) 
 }
 
 func writeForceSucceedNodeError(w http.ResponseWriter, err error) {
-	msg := err.Error()
-	switch {
-	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
-		writeJSONError(w, http.StatusNotFound, msg)
-	case errors.Is(err, run.ErrNoCheckpoint):
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeNoCheckpoint,
-			"code":       run.ErrCodeNoCheckpoint,
-		})
-	case errors.Is(err, run.ErrGatekeeperUnverified):
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeGatekeeperUnverified,
-			"code":       run.ErrCodeGatekeeperUnverified,
-		})
-	case errors.Is(err, run.ErrSystemPaused):
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeSystemPaused,
-			"code":       run.ErrCodeSystemPaused,
-		})
-	case errors.Is(err, run.ErrForceSucceedLookupTransient):
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeForceSucceedTransient,
-			"code":       run.ErrCodeForceSucceedTransient,
-			"retryable":  true,
-		})
-	case errors.Is(err, run.ErrInvalidInput):
-		writeJSONError(w, http.StatusBadRequest, msg)
-	case errors.Is(err, run.ErrRunConflict), errors.Is(err, run.ErrInvalidState):
-		writeJSONError(w, http.StatusConflict, msg)
-	default:
-		writeJSONError(w, http.StatusInternalServerError, msg)
+	if status, opts, ok := classifyRunError(err); ok {
+		writeRESTError(w, status, err.Error(), opts)
+		return
 	}
+	writeJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
 func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
@@ -2986,15 +3104,12 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 		decodeRunBackendError(w, err)
 		return
 	}
-	if resp != nil && resp.ErrorCode == run.ErrCodeSystemPaused {
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
 		msg := resp.ErrorMessage
 		if msg == "" {
 			msg = "system is globally paused"
 		}
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      msg,
-			"error_code": run.ErrCodeSystemPaused,
-		})
+		writeRunRespError(w, resp.ErrorCode, resp.StableCode, msg, resp.ErrorMeta, "system is globally paused")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -3012,14 +3127,14 @@ func decodeBoardMessageError(w http.ResponseWriter, err error) {
 	msg := err.Error()
 	switch {
 	case matchesSentinel(err, msg, run.ErrRunNotFound), matchesSentinel(err, msg, run.ErrNodeNotFound):
-		writeJSONError(w, http.StatusNotFound, err.Error())
+		writeRESTError(w, http.StatusNotFound, err.Error(), restErrorOptions{Code: run.ErrCodeNotFound, Retryable: boolPtr(false)})
 	case matchesSentinel(err, msg, sofasession.ErrInvalidInterjectionTarget):
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeRESTError(w, http.StatusBadRequest, err.Error(), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)})
 	case matchesSentinel(err, msg, run.ErrInvalidState),
 		matchesSentinel(err, msg, run.ErrInvalidDecision),
 		matchesSentinel(err, msg, run.ErrInvalidInput),
 		matchesSentinel(err, msg, run.ErrRunConflict):
-		writeJSONError(w, http.StatusConflict, err.Error())
+		writeRESTError(w, http.StatusConflict, err.Error(), restErrorOptions{Code: run.ErrCodeInvalidState, Retryable: boolPtr(false)})
 	default:
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 	}

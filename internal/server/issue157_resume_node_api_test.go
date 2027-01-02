@@ -209,37 +209,43 @@ func TestIssue157ResumeFailedNodeAPIValidationErrors(t *testing.T) {
 
 func TestIssue157ResumeFailedNodeAPIErrorMapping(t *testing.T) {
 	tests := []struct {
-		name      string
-		resumeErr error
-		wantCode  int
-		wantErrID string
+		name         string
+		resumeErr    error
+		wantCode     int
+		wantErrID    string
+		wantStableID string
 	}{
 		{
-			name:      "no checkpoint is 409 NO_CHECKPOINT",
-			resumeErr: fmt.Errorf("node worker.w1 has no valid checkpoint; use full rerun: %w", run.ErrNoCheckpoint),
-			wantCode:  http.StatusConflict,
-			wantErrID: run.ErrCodeNoCheckpoint,
+			name:         "no checkpoint is 409 NO_CHECKPOINT",
+			resumeErr:    fmt.Errorf("node worker.w1 has no valid checkpoint; use full rerun: %w", run.ErrNoCheckpoint),
+			wantCode:     http.StatusConflict,
+			wantErrID:    run.ErrCodeNoCheckpoint,
+			wantStableID: run.ErrCodeCheckpointUnavailable,
 		},
 		{
-			name:      "non-failed node conflict is 409",
-			resumeErr: fmt.Errorf("node worker.w1 is not FAILED: %w", run.ErrRunConflict),
-			wantCode:  http.StatusConflict,
+			name:         "non-failed node conflict is 409",
+			resumeErr:    fmt.Errorf("node worker.w1 is not FAILED: %w", run.ErrRunConflict),
+			wantCode:     http.StatusConflict,
+			wantStableID: run.ErrCodeInvalidState,
 		},
 		{
-			name:      "invalid input is 400",
-			resumeErr: fmt.Errorf("bad resume request: %w", run.ErrInvalidInput),
-			wantCode:  http.StatusBadRequest,
+			name:         "invalid input is 400",
+			resumeErr:    fmt.Errorf("bad resume request: %w", run.ErrInvalidInput),
+			wantCode:     http.StatusBadRequest,
+			wantStableID: run.ErrCodeInvalidInput,
 		},
 		{
-			name:      "unknown run is 404",
-			resumeErr: run.ErrRunNotFound,
-			wantCode:  http.StatusNotFound,
+			name:         "unknown run is 404",
+			resumeErr:    run.ErrRunNotFound,
+			wantCode:     http.StatusNotFound,
+			wantStableID: run.ErrCodeNotFound,
 		},
 		{
-			name:      "transient checkpoint lookup is retryable 503",
-			resumeErr: fmt.Errorf("task lookup unavailable: %w", run.ErrResumeLookupTransient),
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrID: run.ErrCodeResumeTransient,
+			name:         "transient checkpoint lookup is retryable 503",
+			resumeErr:    fmt.Errorf("task lookup unavailable: %w", run.ErrResumeLookupTransient),
+			wantCode:     http.StatusServiceUnavailable,
+			wantErrID:    run.ErrCodeResumeTransient,
+			wantStableID: run.ErrCodeCheckpointUnavailable,
 		},
 	}
 	for _, tc := range tests {
@@ -258,8 +264,8 @@ func TestIssue157ResumeFailedNodeAPIErrorMapping(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &body))
 			assert.NotEmpty(t, body.Error)
 			assert.Equal(t, tc.wantErrID, body.ErrorCode)
-			if tc.wantErrID != "" {
-				assert.Equal(t, tc.wantErrID, body.Code)
+			if tc.wantStableID != "" {
+				assert.Equal(t, tc.wantStableID, body.Code)
 			}
 			if tc.wantCode == http.StatusServiceUnavailable {
 				assert.True(t, body.Retryable)

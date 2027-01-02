@@ -488,6 +488,114 @@ func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.Resu
 	return inner.ResumeRun(ctx, runID)
 }
 
+func (c *CachingBackend) ResumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	if rb, ok := inner.(ResumeRunRequestBackend); ok {
+		return rb.ResumeRunWithReq(ctx, runID, req)
+	}
+	return inner.ResumeRun(ctx, runID)
+}
+
+// CheckControlPreconditions delegates the authoritative precondition check without invalidating the
+// cached projection because it does not mutate the Run.
+func (c *CachingBackend) CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	checker, ok := inner.(ControlPreconditionBackend)
+	if !ok {
+		return nil, errControlPreconditionUnsupported
+	}
+	return checker.CheckControlPreconditions(ctx, runID, req)
+}
+
+// BeginDivergeAdmission delegates the diverge admission fence without invalidating the cached
+// projection because no Run state is mutated by Begin/Commit/Release.
+func (c *CachingBackend) BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.BeginDivergeAdmission(ctx, runID, req)
+}
+
+func (c *CachingBackend) CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.CommitDivergeAdmission(ctx, runID, req)
+}
+
+func (c *CachingBackend) ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.ReleaseDivergeAdmission(ctx, runID, req)
+}
+
+func (c *CachingBackend) divergeOperationBackend() (DivergeOperationBackend, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeOperationBackend)
+	if !ok {
+		return nil, errDivergeOperationUnsupported
+	}
+	return backend, nil
+}
+
+func (c *CachingBackend) ReserveDivergeOperation(ctx context.Context, req *run.ReserveDivergeOperationReq) (*run.ReserveDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.ReserveDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) CompleteDivergeOperation(ctx context.Context, req *run.CompleteDivergeOperationReq) (*run.CompleteDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.CompleteDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) FailDivergeOperation(ctx context.Context, req *run.FailDivergeOperationReq) (*run.FailDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.FailDivergeOperation(ctx, req)
+}
+
+func (c *CachingBackend) GetDivergeOperation(ctx context.Context, req *run.GetDivergeOperationReq) (*run.GetDivergeOperationResp, error) {
+	backend, err := c.divergeOperationBackend()
+	if err != nil {
+		return nil, err
+	}
+	return backend.GetDivergeOperation(ctx, req)
+}
+
 // BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
 // extension; otherwise it reports the extension as unsupported so callers can fall back to the
 // durable pause status read.

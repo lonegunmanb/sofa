@@ -302,6 +302,7 @@ func (a *RunActor) OnPublicationConfirmed(ctx context.Context, req *PublicationN
 	if req == nil {
 		return &PublicationReleaseResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -311,6 +312,19 @@ func (a *RunActor) OnPublicationConfirmed(ctx context.Context, req *PublicationN
 	if !exists {
 		a.mu.Unlock()
 		return &PublicationReleaseResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		status := st.Status
+		a.mu.Unlock()
+		return &PublicationReleaseResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	rec := st.Nodes[req.NodeAddr]
 	if rec == nil {
@@ -346,6 +360,7 @@ func (a *RunActor) OnPublicationReleased(ctx context.Context, req *PublicationNo
 	if req == nil {
 		return &PublicationReleaseResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -355,6 +370,19 @@ func (a *RunActor) OnPublicationReleased(ctx context.Context, req *PublicationNo
 	if !exists {
 		a.mu.Unlock()
 		return &PublicationReleaseResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		status := st.Status
+		a.mu.Unlock()
+		return &PublicationReleaseResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	rec := st.Nodes[req.NodeAddr]
 	if rec == nil {

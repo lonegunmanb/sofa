@@ -106,10 +106,11 @@ func systemPausedPayload(resp *run.SystemPauseResp) map[string]any {
 	if resp != nil && strings.TrimSpace(resp.Reason) != "" {
 		message = fmt.Sprintf("system is globally paused (%s); resume the system first", strings.TrimSpace(resp.Reason))
 	}
-	return map[string]any{
-		"error":      message,
-		"error_code": run.ErrCodeSystemPaused,
-	}
+	return restErrorPayload(message, restErrorOptions{
+		Code:      run.ErrCodeSystemPaused,
+		ErrorCode: run.ErrCodeSystemPaused,
+		Retryable: boolPtr(true),
+	})
 }
 
 func (s *Server) handleGetSystemPause(w http.ResponseWriter, r *http.Request) {
@@ -144,18 +145,8 @@ func (s *Server) handleSystemPause(w http.ResponseWriter, r *http.Request) {
 		decodeRunBackendError(w, err)
 		return
 	}
-	if resp != nil && resp.ErrorCode != "" {
-		if resp.ErrorCode == run.ErrCodeInvalidInput {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":      resp.ErrorMessage,
-				"error_code": resp.ErrorCode,
-			})
-			return
-		}
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":      resp.ErrorMessage,
-			"error_code": resp.ErrorCode,
-		})
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		writeRunRespError(w, resp.ErrorCode, resp.StableCode, resp.ErrorMessage, resp.ErrorMeta, "")
 		return
 	}
 	s.publishSystemPauseChanged(resp)
@@ -167,9 +158,32 @@ func (s *Server) handleSystemResume(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "server backend unavailable")
 		return
 	}
-	resp, err := s.cfg.Backend.SystemResume(r.Context(), &run.SystemResumeReq{})
+	var body struct {
+		ExpectedGeneration uint64 `json:"expected_generation"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
+			writeRESTError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)})
+			return
+		}
+	}
+	if r.URL != nil {
+		if raw := strings.TrimSpace(r.URL.Query().Get("expected_generation")); raw != "" {
+			parsed, perr := strconv.ParseUint(raw, 10, 64)
+			if perr != nil {
+				writeRESTError(w, http.StatusBadRequest, fmt.Sprintf("invalid expected_generation %q", raw), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)})
+				return
+			}
+			body.ExpectedGeneration = parsed
+		}
+	}
+	resp, err := s.cfg.Backend.SystemResume(r.Context(), &run.SystemResumeReq{ExpectedGeneration: body.ExpectedGeneration})
 	if err != nil {
 		decodeRunBackendError(w, err)
+		return
+	}
+	if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+		writeRunRespError(w, resp.ErrorCode, resp.StableCode, resp.ErrorMessage, resp.ErrorMeta, "")
 		return
 	}
 	var generation uint64
@@ -198,9 +212,10 @@ func parseSystemPauseRequest(w http.ResponseWriter, r *http.Request) (run.System
 		return req, false
 	}
 	var body struct {
-		Reason       string `json:"reason"`
-		GraceSeconds *int   `json:"grace_seconds"`
-		Immediate    bool   `json:"immediate"`
+		Reason             string `json:"reason"`
+		GraceSeconds       *int   `json:"grace_seconds"`
+		Immediate          bool   `json:"immediate"`
+		ExpectedGeneration uint64 `json:"expected_generation"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalStrictJSON(r.Body, &body); err != nil {
@@ -234,6 +249,15 @@ func parseSystemPauseRequest(w http.ResponseWriter, r *http.Request) (run.System
 		if q.Has("reason") {
 			body.Reason = q.Get("reason")
 		}
+		if q.Has("expected_generation") {
+			raw := q.Get("expected_generation")
+			parsed, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				writeRESTError(w, http.StatusBadRequest, fmt.Sprintf("invalid expected_generation %q", raw), restErrorOptions{Code: run.ErrCodeInvalidInput, Retryable: boolPtr(false)})
+				return req, false
+			}
+			body.ExpectedGeneration = parsed
+		}
 	}
 	if body.GraceSeconds != nil && *body.GraceSeconds <= 0 {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *body.GraceSeconds))
@@ -246,6 +270,7 @@ func parseSystemPauseRequest(w http.ResponseWriter, r *http.Request) (run.System
 	req.Reason = body.Reason
 	req.GraceSeconds = body.GraceSeconds
 	req.Immediate = body.Immediate
+	req.ExpectedGeneration = body.ExpectedGeneration
 	return req, true
 }
 

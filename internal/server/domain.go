@@ -46,9 +46,12 @@ type ForkRunOutcome struct {
 // DivergeInput is one diverge request plus the trusted caller provenance and the lineage depth
 // assigned to the clone. The HTTP entry point passes the zero caller source and depth 0.
 type DivergeInput struct {
-	RunID            string
-	NodeAddr         string
-	Body             run.DivergeRunRequest
+	RunID    string
+	NodeAddr string
+	Body     run.DivergeRunRequest
+	// IdempotencyKey carries the optional Idempotency-Key HTTP header. When Body.IdempotencyKey is
+	// also set, both must agree.
+	IdempotencyKey   string
 	Caller           session.CallerSource
 	NextLineageDepth uint32
 }

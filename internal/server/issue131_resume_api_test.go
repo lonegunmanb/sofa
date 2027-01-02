@@ -23,7 +23,11 @@ type issue131ResumeBackend struct {
 	*memBackend
 }
 
-func (b *issue131ResumeBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunResp, error) {
+func (b *issue131ResumeBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	return b.ResumeRunWithReq(ctx, runID, nil)
+}
+
+func (b *issue131ResumeBackend) ResumeRunWithReq(_ context.Context, runID string, _ *run.ResumeRunReq) (*run.ResumeRunResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.runs[runID]

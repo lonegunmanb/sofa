@@ -143,54 +143,63 @@ func TestIssue158ForceSucceedNodeAPIValidationErrors(t *testing.T) {
 
 func TestIssue158ForceSucceedNodeAPIErrorMapping(t *testing.T) {
 	tests := []struct {
-		name      string
-		opErr     error
-		wantCode  int
-		wantErrID string
+		name         string
+		opErr        error
+		wantCode     int
+		wantErrID    string
+		wantStableID string
 	}{
 		{
-			name:      "no checkpoint is 409 NO_CHECKPOINT",
-			opErr:     fmt.Errorf("no valid checkpoint: %w", run.ErrNoCheckpoint),
-			wantCode:  http.StatusConflict,
-			wantErrID: run.ErrCodeNoCheckpoint,
+			name:         "no checkpoint is 409 NO_CHECKPOINT",
+			opErr:        fmt.Errorf("no valid checkpoint: %w", run.ErrNoCheckpoint),
+			wantCode:     http.StatusConflict,
+			wantErrID:    run.ErrCodeNoCheckpoint,
+			wantStableID: run.ErrCodeCheckpointUnavailable,
 		},
 		{
-			name:      "unverified gatekeeper is 409 GATEKEEPER_UNVERIFIED",
-			opErr:     fmt.Errorf("gatekeeper not verified: %w", run.ErrGatekeeperUnverified),
-			wantCode:  http.StatusConflict,
-			wantErrID: run.ErrCodeGatekeeperUnverified,
+			name:         "unverified gatekeeper is 409 GATEKEEPER_UNVERIFIED",
+			opErr:        fmt.Errorf("gatekeeper not verified: %w", run.ErrGatekeeperUnverified),
+			wantCode:     http.StatusConflict,
+			wantErrID:    run.ErrCodeGatekeeperUnverified,
+			wantStableID: run.ErrCodeGatekeeperUnverified,
 		},
 		{
-			name:      "system paused is 409 SYSTEM_PAUSED",
-			opErr:     fmt.Errorf("system is globally paused: %w", run.ErrSystemPaused),
-			wantCode:  http.StatusConflict,
-			wantErrID: run.ErrCodeSystemPaused,
+			name:         "system paused is 409 SYSTEM_PAUSED",
+			opErr:        fmt.Errorf("system is globally paused: %w", run.ErrSystemPaused),
+			wantCode:     http.StatusConflict,
+			wantErrID:    run.ErrCodeSystemPaused,
+			wantStableID: run.ErrCodeSystemPaused,
 		},
 		{
-			name:     "active node conflict is 409",
-			opErr:    fmt.Errorf("node worker.w1 is RUNNING: %w", run.ErrRunConflict),
-			wantCode: http.StatusConflict,
+			name:         "active node conflict is 409",
+			opErr:        fmt.Errorf("node worker.w1 is RUNNING: %w", run.ErrRunConflict),
+			wantCode:     http.StatusConflict,
+			wantStableID: run.ErrCodeInvalidState,
 		},
 		{
-			name:     "invalid input is 400",
-			opErr:    fmt.Errorf("reason is required: %w", run.ErrInvalidInput),
-			wantCode: http.StatusBadRequest,
+			name:         "invalid input is 400",
+			opErr:        fmt.Errorf("reason is required: %w", run.ErrInvalidInput),
+			wantCode:     http.StatusBadRequest,
+			wantStableID: run.ErrCodeInvalidInput,
 		},
 		{
-			name:     "unknown run is 404",
-			opErr:    run.ErrRunNotFound,
-			wantCode: http.StatusNotFound,
+			name:         "unknown run is 404",
+			opErr:        run.ErrRunNotFound,
+			wantCode:     http.StatusNotFound,
+			wantStableID: run.ErrCodeNotFound,
 		},
 		{
-			name:     "unknown node is 404",
-			opErr:    run.ErrNodeNotFound,
-			wantCode: http.StatusNotFound,
+			name:         "unknown node is 404",
+			opErr:        run.ErrNodeNotFound,
+			wantCode:     http.StatusNotFound,
+			wantStableID: run.ErrCodeNotFound,
 		},
 		{
-			name:      "transient checkpoint lookup is retryable 503",
-			opErr:     fmt.Errorf("task lookup unavailable: %w", run.ErrForceSucceedLookupTransient),
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrID: run.ErrCodeForceSucceedTransient,
+			name:         "transient checkpoint lookup is retryable 503",
+			opErr:        fmt.Errorf("task lookup unavailable: %w", run.ErrForceSucceedLookupTransient),
+			wantCode:     http.StatusServiceUnavailable,
+			wantErrID:    run.ErrCodeForceSucceedTransient,
+			wantStableID: run.ErrCodeCheckpointUnavailable,
 		},
 	}
 	for _, tc := range tests {
@@ -209,8 +218,8 @@ func TestIssue158ForceSucceedNodeAPIErrorMapping(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &body))
 			assert.NotEmpty(t, body.Error)
 			assert.Equal(t, tc.wantErrID, body.ErrorCode)
-			if tc.wantErrID != "" {
-				assert.Equal(t, tc.wantErrID, body.Code)
+			if tc.wantStableID != "" {
+				assert.Equal(t, tc.wantStableID, body.Code)
 			}
 			if tc.wantCode == http.StatusServiceUnavailable {
 				assert.True(t, body.Retryable)

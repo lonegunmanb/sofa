@@ -608,7 +608,16 @@ func TestIssue185DivergeStartRunRejectionReclaimsStagedArtifacts(t *testing.T) {
 	_, source := seedIssue185Diverge(t, memory, store, remote, inner)
 	path := "/api/v1/runs/" + divergeSourceRunID + "/nodes/worker.impl/diverge"
 	response := issue185DivergeHTTP(srv, http.MethodPost, path, `{"base_mode":"base","secrets":{"COPILOT_TOKEN":"diverged-secret"}}`)
-	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Equal(t, http.StatusConflict, response.Code, response.Body.String())
+	var errBody struct {
+		Error     string `json:"error"`
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &errBody))
+	require.NotEmpty(t, errBody.Error)
+	require.Equal(t, run.ErrCodeInvalidState, errBody.Code)
+	require.False(t, errBody.Retryable)
 	require.Equal(t, 1, backend.calls)
 	require.NotEmpty(t, backend.runID)
 	require.NotEqual(t, divergeSourceRunID, backend.runID)
