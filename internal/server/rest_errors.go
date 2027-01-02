@@ -34,20 +34,22 @@ const (
 // restErrorEnvelope is the unified structured REST error payload. The legacy "error" string is
 // always present; machine-readable fields are additive and omitted when unclassified.
 type restErrorEnvelope struct {
-	Error              string         `json:"error"`
-	Code               string         `json:"code,omitempty"`
-	ErrorCode          string         `json:"error_code,omitempty"`
-	Retryable          *bool          `json:"retryable,omitempty"`
-	ExpectedGeneration *uint64        `json:"expected_generation,omitempty"`
-	ActualGeneration   *uint64        `json:"actual_generation,omitempty"`
-	ExpectedRevision   *uint64        `json:"expected_revision,omitempty"`
-	ActualRevision     *uint64        `json:"actual_revision,omitempty"`
-	ExpectedStatus     string         `json:"expected_status,omitempty"`
-	ActualStatus       string         `json:"actual_status,omitempty"`
-	RunID              string         `json:"run_id,omitempty"`
-	NodeID             string         `json:"node_id,omitempty"`
-	NodeAddr           string         `json:"node_addr,omitempty"`
-	Extra              map[string]any `json:"-"`
+	Error                  string         `json:"error"`
+	Code                   string         `json:"code,omitempty"`
+	ErrorCode              string         `json:"error_code,omitempty"`
+	Retryable              *bool          `json:"retryable,omitempty"`
+	ExpectedGeneration     *uint64        `json:"expected_generation,omitempty"`
+	ActualGeneration       *uint64        `json:"actual_generation,omitempty"`
+	ExpectedRevision       *uint64        `json:"expected_revision,omitempty"`
+	ActualRevision         *uint64        `json:"actual_revision,omitempty"`
+	ExpectedControlVersion *uint64        `json:"expected_control_version,omitempty"`
+	ActualControlVersion   *uint64        `json:"actual_control_version,omitempty"`
+	ExpectedStatus         string         `json:"expected_status,omitempty"`
+	ActualStatus           string         `json:"actual_status,omitempty"`
+	RunID                  string         `json:"run_id,omitempty"`
+	NodeID                 string         `json:"node_id,omitempty"`
+	NodeAddr               string         `json:"node_addr,omitempty"`
+	Extra                  map[string]any `json:"-"`
 }
 
 func (e restErrorEnvelope) payload() map[string]any {
@@ -72,6 +74,12 @@ func (e restErrorEnvelope) payload() map[string]any {
 	}
 	if e.ActualRevision != nil {
 		payload["actual_revision"] = *e.ActualRevision
+	}
+	if e.ExpectedControlVersion != nil {
+		payload["expected_control_version"] = *e.ExpectedControlVersion
+	}
+	if e.ActualControlVersion != nil {
+		payload["actual_control_version"] = *e.ActualControlVersion
 	}
 	if e.ExpectedStatus != "" {
 		payload["expected_status"] = e.ExpectedStatus
@@ -98,19 +106,21 @@ func (e restErrorEnvelope) payload() map[string]any {
 
 // restErrorOptions carries the optional structured fields of a REST error response.
 type restErrorOptions struct {
-	Code               string
-	ErrorCode          string
-	Retryable          *bool
-	ExpectedGeneration *uint64
-	ActualGeneration   *uint64
-	ExpectedRevision   *uint64
-	ActualRevision     *uint64
-	ExpectedStatus     string
-	ActualStatus       string
-	RunID              string
-	NodeID             string
-	NodeAddr           string
-	Extra              map[string]any
+	Code                   string
+	ErrorCode              string
+	Retryable              *bool
+	ExpectedGeneration     *uint64
+	ActualGeneration       *uint64
+	ExpectedRevision       *uint64
+	ActualRevision         *uint64
+	ExpectedControlVersion *uint64
+	ActualControlVersion   *uint64
+	ExpectedStatus         string
+	ActualStatus           string
+	RunID                  string
+	NodeID                 string
+	NodeAddr               string
+	Extra                  map[string]any
 }
 
 func boolPtr(v bool) *bool       { return &v }
@@ -118,20 +128,22 @@ func uint64Ptr(v uint64) *uint64 { return &v }
 
 func restErrorPayload(message string, opts restErrorOptions) map[string]any {
 	return restErrorEnvelope{
-		Error:              message,
-		Code:               opts.Code,
-		ErrorCode:          opts.ErrorCode,
-		Retryable:          opts.Retryable,
-		ExpectedGeneration: opts.ExpectedGeneration,
-		ActualGeneration:   opts.ActualGeneration,
-		ExpectedRevision:   opts.ExpectedRevision,
-		ActualRevision:     opts.ActualRevision,
-		ExpectedStatus:     opts.ExpectedStatus,
-		ActualStatus:       opts.ActualStatus,
-		RunID:              opts.RunID,
-		NodeID:             opts.NodeID,
-		NodeAddr:           opts.NodeAddr,
-		Extra:              opts.Extra,
+		Error:                  message,
+		Code:                   opts.Code,
+		ErrorCode:              opts.ErrorCode,
+		Retryable:              opts.Retryable,
+		ExpectedGeneration:     opts.ExpectedGeneration,
+		ActualGeneration:       opts.ActualGeneration,
+		ExpectedRevision:       opts.ExpectedRevision,
+		ActualRevision:         opts.ActualRevision,
+		ExpectedControlVersion: opts.ExpectedControlVersion,
+		ActualControlVersion:   opts.ActualControlVersion,
+		ExpectedStatus:         opts.ExpectedStatus,
+		ActualStatus:           opts.ActualStatus,
+		RunID:                  opts.RunID,
+		NodeID:                 opts.NodeID,
+		NodeAddr:               opts.NodeAddr,
+		Extra:                  opts.Extra,
 	}.payload()
 }
 
@@ -154,10 +166,16 @@ func restErrorOptionsForRun(code, legacyCode string, retryable bool, meta *run.E
 		Retryable: boolPtr(retryable),
 	}
 	if meta != nil {
+		if meta.Retryable != nil {
+			retryable = *meta.Retryable
+			opts.Retryable = boolPtr(retryable)
+		}
 		opts.ExpectedGeneration = meta.ExpectedGeneration
 		opts.ActualGeneration = meta.ActualGeneration
 		opts.ExpectedRevision = meta.ExpectedRevision
 		opts.ActualRevision = meta.ActualRevision
+		opts.ExpectedControlVersion = meta.ExpectedControlVersion
+		opts.ActualControlVersion = meta.ActualControlVersion
 		opts.ExpectedStatus = meta.ExpectedStatus
 		opts.ActualStatus = meta.ActualStatus
 		opts.RunID = meta.RunID
@@ -215,7 +233,10 @@ func classifyRunError(err error) (int, restErrorOptions, bool) {
 		if code == "" && strings.TrimSpace(coded.LegacyCode) == run.ErrCodeConflict {
 			code = run.ErrCodeInvalidState
 		}
-		retryable := coded.Retryable || run.RetryableForRunCode(code, coded.LegacyCode)
+		retryable := coded.Retryable
+		if coded.Meta.Retryable != nil {
+			retryable = *coded.Meta.Retryable
+		}
 		status := runErrorHTTPStatus(code, coded.LegacyCode, retryable)
 		opts := restErrorOptionsForRun(code, coded.LegacyCode, retryable, &coded.Meta)
 		return status, opts, true

@@ -47,6 +47,8 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
+func boolPtr(v bool) *bool { return &v }
+
 const expectedCSPHeader = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-ancestors 'self'"
 
 // memBackend implements server.Backend deterministically in memory for Tier 1 unit tests.
@@ -60,6 +62,10 @@ type memBackend struct {
 	secrets      map[string]secretRecord          // key: scope|ns|runID|name
 	vars         map[string]storedTestVar         // key: scope|ns|runID|name
 	startCalls   []run.StartRunReq
+	// divergeAdmissions mirrors the RunActor-owned diverge admission fence so API tests can
+	// exercise the reservation/commit/release lifecycle deterministically.
+	divergeAdmissions map[string]memDivergeAdmission
+	divergeFenceSeq   uint64
 	// startRunParked models RunActor admitting a plan upload and then parking it because a
 	// global pause committed before its first reconcile dispatch.
 	startRunParked    bool
@@ -211,6 +217,24 @@ func (b *memBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.Lis
 func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if req.DivergeAdmission != nil {
+		if rej := b.commitMemDivergeAdmissionLocked(req.DivergeAdmission); rej != nil {
+			delete(b.divergeAdmissions, req.DivergeAdmission.Token)
+			return &run.StartRunResp{
+				Accepted:     false,
+				RunID:        req.RunID,
+				Status:       run.RunStatusFailed,
+				ErrorCode:    rej.ErrorCode,
+				StableCode:   rej.StableCode,
+				ErrorMessage: rej.ErrorMessage,
+				ErrorMeta:    rej.ErrorMeta,
+			}, nil
+		}
+		// The child owns fence settlement: once its admission decision is made (accepted or
+		// rejected below) the source reservation is released. The server never releases an
+		// ambiguous StartRun reply on the child's behalf.
+		defer delete(b.divergeAdmissions, req.DivergeAdmission.Token)
+	}
 	b.startCalls = append(b.startCalls, *req)
 	if b.startRunErr != nil {
 		return nil, b.startRunErr
@@ -311,16 +335,40 @@ func (b *memBackend) PauseRun(_ context.Context, runID string, req *run.PauseRun
 	return &run.PauseRunResp{Paused: true, RunID: runID, Status: st.Status, PauseSource: source}, nil
 }
 
-func (b *memBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunResp, error) {
-	return b.resumeWithSource(runID, run.PauseSourceManual)
+func (b *memBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	return b.ResumeRunWithReq(ctx, runID, &run.ResumeRunReq{})
+}
+
+func (b *memBackend) ResumeRunWithReq(_ context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
+	source := run.PauseSourceManual
+	if req != nil && strings.TrimSpace(req.Source) != "" {
+		source = req.Source
+	}
+	return b.resumeWithSourceReq(runID, source, req)
 }
 
 func (b *memBackend) resumeWithSource(runID, source string) (*run.ResumeRunResp, error) {
+	return b.resumeWithSourceReq(runID, source, nil)
+}
+
+func (b *memBackend) resumeWithSourceReq(runID, source string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st, ok := b.runs[runID]
 	if !ok {
 		return nil, run.ErrRunNotFound
+	}
+	if source != run.PauseSourceGlobal && source != run.PauseSourceEstop && b.memDivergeFenceActiveLocked(runID) {
+		return &run.ResumeRunResp{
+			Resumed:      false,
+			RunID:        runID,
+			Status:       st.Status,
+			Revision:     st.Revision,
+			ErrorCode:    run.ErrCodeConflict,
+			StableCode:   run.ErrCodeInvalidState,
+			ErrorMessage: "a diverged child admission is in progress; retry the control operation",
+			ErrorMeta:    &run.ErrorMeta{RunID: runID, ActualStatus: string(st.Status), Retryable: boolPtr(true)},
+		}, nil
 	}
 	b.resumeCalls = append(b.resumeCalls, runID)
 	if b.resumeErr != nil {
@@ -328,6 +376,40 @@ func (b *memBackend) resumeWithSource(runID, source string) (*run.ResumeRunResp,
 	}
 	if b.resumeResp != nil {
 		return b.resumeResp, nil
+	}
+	if req != nil {
+		if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+			expected, actual := req.ExpectedRevision, st.Revision
+			return &run.ResumeRunResp{
+				Resumed:      false,
+				RunID:        runID,
+				Status:       st.Status,
+				ErrorCode:    run.ErrCodeConflict,
+				StableCode:   run.ErrCodeStaleGeneration,
+				ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedRevision: &expected,
+					ActualRevision:   &actual,
+					ActualStatus:     string(st.Status),
+					Retryable:        boolPtr(false),
+				},
+			}, nil
+		}
+		if expected := strings.ToUpper(strings.TrimSpace(req.ExpectedStatus)); expected != "" && !strings.EqualFold(expected, string(st.Status)) {
+			return &run.ResumeRunResp{
+				Resumed:      false,
+				RunID:        runID,
+				Status:       st.Status,
+				ErrorCode:    run.ErrCodeConflict,
+				StableCode:   run.ErrCodeInvalidState,
+				ErrorMessage: fmt.Sprintf("unexpected run status: expected %s, actual %s", expected, st.Status),
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedStatus: expected,
+					ActualStatus:   string(st.Status),
+					Retryable:      boolPtr(false),
+				},
+			}, nil
+		}
 	}
 	if source == run.PauseSourceGlobal {
 		if st.PauseSource != run.PauseSourceGlobal || memIsTerminal(st.Status) || (st.ManualPaused && st.PauseSource != run.PauseSourceGlobal) {
@@ -337,12 +419,13 @@ func (b *memBackend) resumeWithSource(runID, source string) (*run.ResumeRunResp,
 	st.ManualPaused = false
 	st.PauseSource = ""
 	st.Status = run.RunStatusRunning
+	st.Revision++
 	if sum, exists := b.runSummaries[runID]; exists {
 		sum.Status = st.Status
 		sum.PauseSource = ""
 		b.runSummaries[runID] = sum
 	}
-	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status, Queued: b.resumeQueued}, nil
+	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status, Queued: b.resumeQueued, Revision: st.Revision}, nil
 }
 
 func memIsTerminal(status run.RunStatus) bool {
@@ -753,6 +836,18 @@ func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.
 	if !ok {
 		return nil, run.ErrRunNotFound
 	}
+	if b.memDivergeFenceActiveLocked(runID) {
+		return &run.ResumeFailedNodeResp{
+			Accepted:     false,
+			RunID:        runID,
+			NodeAddr:     req.NodeAddr,
+			RunStatus:    st.Status,
+			ErrorCode:    run.ErrCodeConflict,
+			StableCode:   run.ErrCodeInvalidState,
+			ErrorMessage: "a diverged child admission is in progress; retry the control operation",
+			ErrorMeta:    &run.ErrorMeta{RunID: runID, ActualStatus: string(st.Status), Retryable: boolPtr(true)},
+		}, nil
+	}
 	b.failedResumeCalls = append(b.failedResumeCalls, *req)
 	if b.failedResumeErr != nil && b.failedResumeErr[runID] != nil {
 		return nil, b.failedResumeErr[runID]
@@ -761,12 +856,13 @@ func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.
 	if !ok || node == nil {
 		return nil, run.ErrNodeNotFound
 	}
+	sum := findMemNodeSummary(st, req.NodeAddr)
 	guidanceID := strings.TrimSpace(req.GuidanceID)
 	if guidanceID == "" {
 		guidanceID = fmt.Sprintf("resume-msg-%d", len(node.Conversation)+1)
 	}
 	if node.Status != run.StatusFailed {
-		if sum := findMemNodeSummary(st, req.NodeAddr); sum != nil && isAcceptedResumeRetry(sum, req) {
+		if sum != nil && isAcceptedResumeRetry(sum, req) {
 			return &run.ResumeFailedNodeResp{
 				Accepted:      true,
 				RunID:         runID,
@@ -781,6 +877,82 @@ func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.
 		}
 		return nil, fmt.Errorf("%w: node %s is %s", run.ErrRunConflict, req.NodeAddr, node.Status)
 	}
+	if sum != nil {
+		if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+			expected, actual := req.ExpectedRevision, st.Revision
+			return &run.ResumeFailedNodeResp{
+				Accepted:   false,
+				RunID:      runID,
+				NodeAddr:   req.NodeAddr,
+				Status:     node.Status,
+				Generation: sum.Generation,
+				ErrorCode:  run.ErrCodeConflict,
+				StableCode: run.ErrCodeStaleGeneration,
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedRevision: &expected,
+					ActualRevision:   &actual,
+					ActualStatus:     string(node.Status),
+					Retryable:        boolPtr(false),
+				},
+				ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+			}, nil
+		}
+		if req.ExpectedGeneration != 0 && req.ExpectedGeneration != sum.Generation {
+			expected, actual := req.ExpectedGeneration, sum.Generation
+			return &run.ResumeFailedNodeResp{
+				Accepted:   false,
+				RunID:      runID,
+				NodeAddr:   req.NodeAddr,
+				Status:     node.Status,
+				Generation: actual,
+				ErrorCode:  run.ErrCodeConflict,
+				StableCode: run.ErrCodeStaleGeneration,
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedGeneration: &expected,
+					ActualGeneration:   &actual,
+					ActualStatus:       string(node.Status),
+					Retryable:          boolPtr(false),
+				},
+				ErrorMessage: fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actual),
+			}, nil
+		}
+		if req.ExpectedControlVersion != 0 && req.ExpectedControlVersion != sum.ControlVersion {
+			expected, actual := req.ExpectedControlVersion, sum.ControlVersion
+			return &run.ResumeFailedNodeResp{
+				Accepted:   false,
+				RunID:      runID,
+				NodeAddr:   req.NodeAddr,
+				Status:     node.Status,
+				Generation: sum.Generation,
+				ErrorCode:  run.ErrCodeConflict,
+				StableCode: run.ErrCodeStaleGeneration,
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedControlVersion: &expected,
+					ActualControlVersion:   &actual,
+					ActualStatus:           string(node.Status),
+					Retryable:              boolPtr(false),
+				},
+				ErrorMessage: fmt.Sprintf("stale node control version: expected %d, actual %d", expected, actual),
+			}, nil
+		}
+		if expected := strings.ToUpper(strings.TrimSpace(req.ExpectedStatus)); expected != "" && !strings.EqualFold(expected, string(node.Status)) {
+			return &run.ResumeFailedNodeResp{
+				Accepted:   false,
+				RunID:      runID,
+				NodeAddr:   req.NodeAddr,
+				Status:     node.Status,
+				Generation: sum.Generation,
+				ErrorCode:  run.ErrCodeConflict,
+				StableCode: run.ErrCodeInvalidState,
+				ErrorMeta: &run.ErrorMeta{
+					ExpectedStatus: expected,
+					ActualStatus:   string(node.Status),
+					Retryable:      boolPtr(false),
+				},
+				ErrorMessage: fmt.Sprintf("unexpected node status: expected %s, actual %s", expected, node.Status),
+			}, nil
+		}
+	}
 	source := req.Source
 	if source.Kind == "" {
 		source = session.CallerSource{Kind: session.CallerKindHuman}
@@ -789,6 +961,7 @@ func (b *memBackend) ResumeFailedNode(_ context.Context, runID string, req *run.
 	node.CurrentEpoch++
 	node.Status = run.StatusQueuedSlot
 	st.Status = run.RunStatusRunning
+	st.Revision++
 	b.nextGeneration++
 	gen := b.nextGeneration
 	if len(req.BoardConversation) > 0 {
@@ -848,11 +1021,267 @@ func findMemNodeSummary(st *run.GetRunStateResp, nodeAddr string) *run.NodeRunSu
 }
 
 func isAcceptedResumeRetry(sum *run.NodeRunSummary, req *run.ResumeFailedNodeReq) bool {
+	if sum.ResumeGuidanceGeneration == 0 || sum.ResumeGuidanceGeneration != sum.Generation {
+		return false
+	}
+	guidanceID := strings.TrimSpace(req.GuidanceID)
 	msg := strings.TrimSpace(req.Message)
-	return sum.ResumeGuidanceID != "" &&
-		sum.ResumeGuidanceGeneration == sum.Generation &&
-		msg != "" &&
-		strings.TrimSpace(sum.ResumeGuidanceMessage) == msg
+	switch {
+	case guidanceID != "":
+		return sum.ResumeGuidanceID != "" && sum.ResumeGuidanceID == guidanceID
+	case msg != "":
+		return sum.ResumeGuidanceID != "" && strings.TrimSpace(sum.ResumeGuidanceMessage) == msg
+	case req.ExpectedGeneration != 0:
+		return sum.Generation == req.ExpectedGeneration+1
+	default:
+		return false
+	}
+}
+
+func (b *memBackend) CheckControlPreconditions(_ context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, run.ErrRunNotFound
+	}
+	return b.checkMemControlPreconditionsLocked(runID, st, req), nil
+}
+
+func (b *memBackend) checkMemControlPreconditionsLocked(runID string, st *run.GetRunStateResp, req *run.ControlPreconditionReq) *run.ControlPreconditionResp {
+	if req == nil {
+		req = &run.ControlPreconditionReq{}
+	}
+	resp := &run.ControlPreconditionResp{
+		Accepted:  true,
+		RunID:     runID,
+		NodeAddr:  strings.TrimSpace(req.NodeAddr),
+		RunStatus: st.Status,
+		Revision:  st.Revision,
+	}
+	if req.NodeAddr != "" {
+		sum := findMemNodeSummary(st, strings.TrimSpace(req.NodeAddr))
+		if sum == nil {
+			resp.Accepted = false
+			resp.ErrorCode = run.ErrCodeNotFound
+			resp.ErrorMessage = fmt.Sprintf("node %q not found", req.NodeAddr)
+			return resp
+		}
+		resp.Status = sum.Status
+		resp.Generation = sum.Generation
+		resp.ControlVersion = sum.ControlVersion
+		if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+			expected, actual := req.ExpectedRevision, st.Revision
+			resp.Accepted = false
+			resp.ErrorCode = run.ErrCodeConflict
+			resp.StableCode = run.ErrCodeStaleGeneration
+			resp.ErrorMeta = &run.ErrorMeta{ExpectedRevision: &expected, ActualRevision: &actual, ActualStatus: string(sum.Status), Retryable: boolPtr(false)}
+			return resp
+		}
+		if req.ExpectedGeneration != 0 && req.ExpectedGeneration != sum.Generation {
+			expected, actual := req.ExpectedGeneration, sum.Generation
+			resp.Accepted = false
+			resp.ErrorCode = run.ErrCodeConflict
+			resp.StableCode = run.ErrCodeStaleGeneration
+			resp.ErrorMeta = &run.ErrorMeta{ExpectedGeneration: &expected, ActualGeneration: &actual, ActualStatus: string(sum.Status), Retryable: boolPtr(false)}
+			return resp
+		}
+		if req.ExpectedControlVersion != 0 && req.ExpectedControlVersion != sum.ControlVersion {
+			expected, actual := req.ExpectedControlVersion, sum.ControlVersion
+			resp.Accepted = false
+			resp.ErrorCode = run.ErrCodeConflict
+			resp.StableCode = run.ErrCodeStaleGeneration
+			resp.ErrorMeta = &run.ErrorMeta{ExpectedControlVersion: &expected, ActualControlVersion: &actual, ActualStatus: string(sum.Status), Retryable: boolPtr(false)}
+			return resp
+		}
+		if expected := strings.ToUpper(strings.TrimSpace(req.ExpectedStatus)); expected != "" && !strings.EqualFold(expected, string(sum.Status)) {
+			resp.Accepted = false
+			resp.ErrorCode = run.ErrCodeConflict
+			resp.StableCode = run.ErrCodeInvalidState
+			resp.ErrorMeta = &run.ErrorMeta{ExpectedStatus: expected, ActualStatus: string(sum.Status), Retryable: boolPtr(false)}
+			return resp
+		}
+		return resp
+	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		resp.Accepted = false
+		resp.ErrorCode = run.ErrCodeConflict
+		resp.StableCode = run.ErrCodeStaleGeneration
+		resp.ErrorMeta = &run.ErrorMeta{ExpectedRevision: &expected, ActualRevision: &actual, ActualStatus: string(st.Status), Retryable: boolPtr(false)}
+		return resp
+	}
+	if expected := strings.ToUpper(strings.TrimSpace(req.ExpectedStatus)); expected != "" && !strings.EqualFold(expected, string(st.Status)) {
+		resp.Accepted = false
+		resp.ErrorCode = run.ErrCodeConflict
+		resp.StableCode = run.ErrCodeInvalidState
+		resp.ErrorMeta = &run.ErrorMeta{ExpectedStatus: expected, ActualStatus: string(st.Status), Retryable: boolPtr(false)}
+		return resp
+	}
+	return resp
+}
+
+type memDivergeAdmission struct {
+	token       string
+	sourceRunID string
+	childRunID  string
+	nodeAddr    string
+	phase       string
+	expected    run.DivergeAdmissionReq
+}
+
+func (b *memBackend) memDivergeFenceActiveLocked(runID string) bool {
+	for _, res := range b.divergeAdmissions {
+		if res.sourceRunID == runID && res.phase == "committing" {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *memBackend) BeginDivergeAdmission(_ context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, run.ErrRunNotFound
+	}
+	if req == nil {
+		req = &run.DivergeAdmissionReq{}
+	}
+	check := b.checkMemControlPreconditionsLocked(runID, st, &run.ControlPreconditionReq{
+		NodeAddr:               strings.TrimSpace(req.NodeAddr),
+		ExpectedStatus:         req.ExpectedStatus,
+		ExpectedGeneration:     req.ExpectedGeneration,
+		ExpectedControlVersion: req.ExpectedControlVersion,
+		ExpectedRevision:       req.ExpectedRevision,
+	})
+	resp := &run.DivergeAdmissionResp{
+		Accepted:       check.Accepted,
+		RunID:          runID,
+		NodeAddr:       check.NodeAddr,
+		RunStatus:      check.RunStatus,
+		Status:         check.Status,
+		Revision:       check.Revision,
+		Generation:     check.Generation,
+		ControlVersion: check.ControlVersion,
+		ErrorCode:      check.ErrorCode,
+		StableCode:     check.StableCode,
+		ErrorMessage:   check.ErrorMessage,
+		ErrorMeta:      check.ErrorMeta,
+	}
+	if !check.Accepted {
+		return resp, nil
+	}
+	if b.divergeAdmissions == nil {
+		b.divergeAdmissions = make(map[string]memDivergeAdmission)
+	}
+	b.divergeFenceSeq++
+	token := fmt.Sprintf("diverge-fence-%d", b.divergeFenceSeq)
+	record := memDivergeAdmission{
+		token:       token,
+		sourceRunID: runID,
+		childRunID:  strings.TrimSpace(req.ChildRunID),
+		nodeAddr:    strings.TrimSpace(req.NodeAddr),
+		phase:       "reserved",
+		expected:    *req,
+	}
+	b.divergeAdmissions[token] = record
+	resp.Token = token
+	return resp, nil
+}
+
+func (b *memBackend) CommitDivergeAdmission(_ context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil || strings.TrimSpace(req.Token) == "" {
+		return &run.DivergeAdmissionResp{Accepted: false, ErrorCode: run.ErrCodeInvalidInput, ErrorMessage: "diverge admission token is required"}, nil
+	}
+	decision := b.commitMemDivergeAdmissionRecordLocked(runID, req.Token, strings.TrimSpace(req.ChildRunID))
+	if decision != nil {
+		return decision, nil
+	}
+	record := b.divergeAdmissions[req.Token]
+	resp := &run.DivergeAdmissionResp{Accepted: true, Token: req.Token, RunID: runID, NodeAddr: record.nodeAddr}
+	if st, ok := b.runs[runID]; ok {
+		resp.RunStatus = st.Status
+		resp.Revision = st.Revision
+		if sum := findMemNodeSummary(st, record.nodeAddr); sum != nil {
+			resp.Status = sum.Status
+			resp.Generation = sum.Generation
+			resp.ControlVersion = sum.ControlVersion
+		}
+	}
+	return resp, nil
+}
+
+func (b *memBackend) ReleaseDivergeAdmission(_ context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if req == nil || strings.TrimSpace(req.Token) == "" {
+		return &run.DivergeAdmissionResp{Accepted: true, RunID: runID}, nil
+	}
+	record, ok := b.divergeAdmissions[req.Token]
+	if ok {
+		childRunID := strings.TrimSpace(req.ChildRunID)
+		if childRunID != "" && record.childRunID != "" && childRunID != record.childRunID {
+			return &run.DivergeAdmissionResp{Accepted: false, Token: req.Token, RunID: runID, ErrorCode: run.ErrCodeConflict, StableCode: run.ErrCodeInvalidState, ErrorMessage: "diverge admission reservation belongs to a different child run"}, nil
+		}
+		delete(b.divergeAdmissions, req.Token)
+	}
+	return &run.DivergeAdmissionResp{Accepted: true, Token: req.Token, RunID: runID}, nil
+}
+
+func (b *memBackend) commitMemDivergeAdmissionLocked(commit *run.DivergeAdmissionCommit) *run.DivergeAdmissionResp {
+	if commit == nil || strings.TrimSpace(commit.Token) == "" {
+		return nil
+	}
+	return b.commitMemDivergeAdmissionRecordLocked(commit.SourceRunID, commit.Token, strings.TrimSpace(commit.ChildRunID))
+}
+
+func (b *memBackend) commitMemDivergeAdmissionRecordLocked(runID, token, childRunID string) *run.DivergeAdmissionResp {
+	record, ok := b.divergeAdmissions[token]
+	if !ok || record.sourceRunID != runID || (childRunID != "" && record.childRunID != "" && record.childRunID != childRunID) {
+		return &run.DivergeAdmissionResp{
+			Accepted:     false,
+			RunID:        runID,
+			ErrorCode:    run.ErrCodeConflict,
+			StableCode:   run.ErrCodeInvalidState,
+			ErrorMessage: "diverge admission reservation is missing or expired",
+			ErrorMeta:    &run.ErrorMeta{RunID: runID, Retryable: boolPtr(true)},
+		}
+	}
+	st, exists := b.runs[runID]
+	if !exists {
+		return &run.DivergeAdmissionResp{Accepted: false, RunID: runID, ErrorCode: run.ErrCodeNotFound, ErrorMessage: "run not found"}
+	}
+	check := b.checkMemControlPreconditionsLocked(runID, st, &run.ControlPreconditionReq{
+		NodeAddr:               record.nodeAddr,
+		ExpectedStatus:         record.expected.ExpectedStatus,
+		ExpectedGeneration:     record.expected.ExpectedGeneration,
+		ExpectedControlVersion: record.expected.ExpectedControlVersion,
+		ExpectedRevision:       record.expected.ExpectedRevision,
+	})
+	if !check.Accepted {
+		delete(b.divergeAdmissions, token)
+		return &run.DivergeAdmissionResp{
+			Accepted:       false,
+			RunID:          runID,
+			NodeAddr:       record.nodeAddr,
+			RunStatus:      st.Status,
+			Status:         check.Status,
+			Revision:       st.Revision,
+			Generation:     check.Generation,
+			ControlVersion: check.ControlVersion,
+			ErrorCode:      check.ErrorCode,
+			StableCode:     check.StableCode,
+			ErrorMessage:   check.ErrorMessage,
+			ErrorMeta:      check.ErrorMeta,
+		}
+	}
+	record.phase = "committing"
+	b.divergeAdmissions[token] = record
+	return nil
 }
 
 func (b *memBackend) ListDecisions(_ context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {

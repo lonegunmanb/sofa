@@ -105,6 +105,26 @@ type ResumeRunRequestBackend interface {
 	ResumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error)
 }
 
+// ControlPreconditionBackend is the optional RunActor extension that validates optimistic
+// preconditions atomically inside the authoritative actor without widening the frozen Backend.
+type ControlPreconditionBackend interface {
+	CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error)
+}
+
+var errControlPreconditionUnsupported = errors.New("server: backend does not support control preconditions")
+
+// DivergeAdmissionBackend is the optional RunActor extension for the authoritative diverge
+// admission fence. Begin validates source preconditions and reserves a token; the diverged
+// child's StartRun atomically commits the fence before the child becomes durable; Release drops
+// the reservation on every success, rejection, timeout, and ambiguous outcome.
+type DivergeAdmissionBackend interface {
+	BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+	CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+	ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error)
+}
+
+var errDivergeAdmissionUnsupported = errors.New("server: backend does not support diverge admission fences")
+
 // WritablePathGrantBackend is the optional RunActor extension that persists dynamic temporary
 // writable_paths grants for a node (Issue #167).
 type WritablePathGrantBackend interface {
@@ -195,6 +215,62 @@ func (b *daprBackend) ResumeRunWithReq(ctx context.Context, runID string, req *r
 		req = &run.ResumeRunReq{}
 	}
 	return rc.ResumeRun(ctx, req)
+}
+
+func (b *daprBackend) CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	checker, ok := rc.(run.ControlPreconditionClient)
+	if !ok {
+		return nil, errControlPreconditionUnsupported
+	}
+	return checker.CheckControlPreconditions(ctx, req)
+}
+
+func (b *daprBackend) divergeAdmissionClient(runID string) (run.DivergeAdmissionClient, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	client, ok := rc.(run.DivergeAdmissionClient)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return client, nil
+}
+
+func (b *daprBackend) BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.BeginDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.CommitDivergeAdmission(ctx, req)
+}
+
+func (b *daprBackend) ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	client, err := b.divergeAdmissionClient(runID)
+	if err != nil {
+		return nil, err
+	}
+	return client.ReleaseDivergeAdmission(ctx, req)
 }
 
 func (b *daprBackend) GetSystemPauseStatus(ctx context.Context) (*run.SystemPauseResp, error) {
@@ -1374,6 +1450,7 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	var body struct {
 		ExpectedRevision uint64 `json:"expected_revision"`
+		ExpectedStatus   string `json:"expected_status"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
@@ -1381,7 +1458,10 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	resp, err := s.resumeRunWithRevision(r.Context(), runID, body.ExpectedRevision)
+	resp, err := s.resumeRunWithReq(r.Context(), runID, &run.ResumeRunReq{
+		ExpectedRevision: body.ExpectedRevision,
+		ExpectedStatus:   body.ExpectedStatus,
+	})
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return
@@ -1393,9 +1473,9 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) resumeRunWithRevision(ctx context.Context, runID string, expectedRevision uint64) (*run.ResumeRunResp, error) {
+func (s *Server) resumeRunWithReq(ctx context.Context, runID string, req *run.ResumeRunReq) (*run.ResumeRunResp, error) {
 	if rb, ok := s.cfg.Backend.(ResumeRunRequestBackend); ok {
-		return rb.ResumeRunWithReq(ctx, runID, &run.ResumeRunReq{ExpectedRevision: expectedRevision})
+		return rb.ResumeRunWithReq(ctx, runID, req)
 	}
 	return s.cfg.Backend.ResumeRun(ctx, runID)
 }
@@ -2688,10 +2768,14 @@ func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var body struct {
-		ResetQCRounds      *bool  `json:"reset_qc_rounds"`
-		ExtraQCRounds      int    `json:"extra_qc_rounds"`
-		Message            string `json:"message"`
-		ExpectedGeneration uint64 `json:"expected_generation"`
+		ResetQCRounds          *bool  `json:"reset_qc_rounds"`
+		ExtraQCRounds          int    `json:"extra_qc_rounds"`
+		Message                string `json:"message"`
+		GuidanceID             string `json:"guidance_id"`
+		ExpectedStatus         string `json:"expected_status"`
+		ExpectedGeneration     uint64 `json:"expected_generation"`
+		ExpectedControlVersion uint64 `json:"expected_control_version"`
+		ExpectedRevision       uint64 `json:"expected_revision"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := decodeOptionalSingleJSON(r.Body, &body); err != nil {
@@ -2704,11 +2788,15 @@ func (s *Server) handleResumeNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := s.resumeFailedNodeAndRecordBoard(r.Context(), runID, &run.ResumeFailedNodeReq{
-		NodeAddr:           nodeAddr,
-		ResetQCRounds:      body.ResetQCRounds,
-		ExtraQCRounds:      body.ExtraQCRounds,
-		Message:            body.Message,
-		ExpectedGeneration: body.ExpectedGeneration,
+		NodeAddr:               nodeAddr,
+		ResetQCRounds:          body.ResetQCRounds,
+		ExtraQCRounds:          body.ExtraQCRounds,
+		Message:                body.Message,
+		GuidanceID:             body.GuidanceID,
+		ExpectedStatus:         body.ExpectedStatus,
+		ExpectedGeneration:     body.ExpectedGeneration,
+		ExpectedControlVersion: body.ExpectedControlVersion,
+		ExpectedRevision:       body.ExpectedRevision,
 	}, session.CallerSource{Kind: session.CallerKindHuman})
 	if err != nil {
 		writeResumeNodeError(w, err)
@@ -2800,7 +2888,7 @@ func (s *Server) resumeFailedNodeAndRecordBoard(
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && strings.TrimSpace(req.Message) != "" {
+	if resp != nil && resp.Accepted && resp.ErrorCode == "" && resp.StableCode == "" && strings.TrimSpace(req.Message) != "" {
 		nodeAddr := resp.NodeAddr
 		if nodeAddr == "" {
 			nodeAddr = req.NodeAddr

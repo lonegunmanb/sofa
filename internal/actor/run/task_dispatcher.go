@@ -1118,6 +1118,7 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 	if req == nil {
 		return &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "git task result is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 
 	a.mu.Lock()
 	st, rec, op, badResp, err := a.loadGitTaskTargetLocked(ctx, req)
@@ -1128,6 +1129,19 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 	if badResp != nil {
 		a.mu.Unlock()
 		return badResp, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		status := st.Status
+		a.mu.Unlock()
+		return &GitTaskResultResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	key := gitDeleteCancelKey{RunID: st.RunID, NodeAddr: req.NodeAddr, Kind: req.Kind, Token: req.Token}
 	fenced := a.isGitDeletionFencedLocked(st.RunID)

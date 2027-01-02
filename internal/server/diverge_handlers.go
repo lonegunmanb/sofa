@@ -516,6 +516,10 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	if apiErr != nil {
 		return nil, apiErr
 	}
+	preconditions := divergePreconditions(target.targetAddr, body)
+	if err := s.validateDivergePreconditions(ctx, runID, &preconditions, target.state, target.summary); err != nil {
+		return nil, runBackendAPIError(err)
+	}
 	base, apiErr := s.resolveDivergeBase(ctx, in, target)
 	if apiErr != nil {
 		return nil, apiErr
@@ -549,21 +553,22 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), divergeCommitTimeout)
 	defer cancelCommit()
 	clone, cloneErr := s.cloneDivergeRun(commitCtx, divergeCloneInput{
-		source:       target.state,
-		newRunID:     newRunID,
-		namespace:    targetNS,
-		targetAddr:   target.targetAddr,
-		resetSet:     overlaySet.resetSet,
-		overlays:     overlaySet.overlays,
-		merged:       preflight.merged,
-		baseMode:     base.baseMode,
-		overrideMode: base.overrideMode,
-		workHeadSHA:  base.workHeadSHA,
-		envs:         body.Envs,
-		secrets:      body.Secrets,
-		sensitive:    sensitiveValues,
-		caller:       caller,
-		lineageDepth: in.NextLineageDepth,
+		source:        target.state,
+		newRunID:      newRunID,
+		namespace:     targetNS,
+		targetAddr:    target.targetAddr,
+		resetSet:      overlaySet.resetSet,
+		overlays:      overlaySet.overlays,
+		merged:        preflight.merged,
+		baseMode:      base.baseMode,
+		overrideMode:  base.overrideMode,
+		workHeadSHA:   base.workHeadSHA,
+		envs:          body.Envs,
+		secrets:       body.Secrets,
+		sensitive:     sensitiveValues,
+		caller:        caller,
+		lineageDepth:  in.NextLineageDepth,
+		preconditions: preconditions,
 	})
 	if cloneErr != nil {
 		var pausedErr *systemPausedAdmissionError
@@ -589,6 +594,97 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 		Namespace:        targetNS,
 		Status:           clone.status,
 	}, nil
+}
+
+// divergePreconditions maps the request's optional optimistic concurrency fields onto the
+// authoritative RunActor precondition DTO for the source node.
+func divergePreconditions(targetAddr string, body run.DivergeRunRequest) run.ControlPreconditionReq {
+	return run.ControlPreconditionReq{
+		NodeAddr:               targetAddr,
+		ExpectedStatus:         body.ExpectedStatus,
+		ExpectedGeneration:     body.ExpectedGeneration,
+		ExpectedControlVersion: body.ExpectedControlVersion,
+		ExpectedRevision:       body.ExpectedRevision,
+	}
+}
+
+func controlPreconditionIsZero(p run.ControlPreconditionReq) bool {
+	return strings.TrimSpace(p.ExpectedStatus) == "" &&
+		p.ExpectedGeneration == 0 &&
+		p.ExpectedControlVersion == 0 &&
+		p.ExpectedRevision == 0
+}
+
+// validateDivergePreconditions validates the optional diverge preconditions against the source
+// RunActor when the backend supports the authoritative extension. Legacy in-memory backends fall
+// back to the already-loaded source projection so existing tests keep working unchanged.
+func (s *Server) validateDivergePreconditions(
+	ctx context.Context,
+	runID string,
+	req *run.ControlPreconditionReq,
+	state *run.GetRunStateResp,
+	summary *run.NodeRunSummary,
+) error {
+	if req == nil || controlPreconditionIsZero(*req) {
+		return nil
+	}
+	if checker, ok := s.cfg.Backend.(ControlPreconditionBackend); ok {
+		resp, err := checker.CheckControlPreconditions(ctx, runID, req)
+		if err != nil {
+			if !errors.Is(err, errControlPreconditionUnsupported) {
+				return err
+			}
+		} else if resp != nil && (resp.ErrorCode != "" || resp.StableCode != "") {
+			return run.DecodeControlPreconditionError(resp, nil)
+		} else if resp == nil || !resp.Accepted {
+			return run.ErrRunConflict
+		} else {
+			return nil
+		}
+	}
+	return validateDivergePreconditionsFallback(req, state, summary)
+}
+
+func validateDivergePreconditionsFallback(
+	req *run.ControlPreconditionReq,
+	state *run.GetRunStateResp,
+	summary *run.NodeRunSummary,
+) error {
+	var actualRevision, actualGeneration, actualControlVersion uint64
+	actualStatus := ""
+	if state != nil {
+		actualRevision = state.Revision
+	}
+	if summary != nil {
+		actualStatus = string(summary.Status)
+		actualGeneration = summary.Generation
+		actualControlVersion = summary.ControlVersion
+	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != actualRevision {
+		expected, actual := req.ExpectedRevision, actualRevision
+		return run.DecodeRunError(run.ErrCodeStaleGeneration, run.ErrCodeConflict,
+			fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+			run.ErrorMeta{ExpectedRevision: &expected, ActualRevision: &actual, ActualStatus: actualStatus, Retryable: boolPtr(false)})
+	}
+	if req.ExpectedGeneration != 0 && req.ExpectedGeneration != actualGeneration {
+		expected, actual := req.ExpectedGeneration, actualGeneration
+		return run.DecodeRunError(run.ErrCodeStaleGeneration, run.ErrCodeConflict,
+			fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actual),
+			run.ErrorMeta{ExpectedGeneration: &expected, ActualGeneration: &actual, ActualStatus: actualStatus, Retryable: boolPtr(false)})
+	}
+	if req.ExpectedControlVersion != 0 && req.ExpectedControlVersion != actualControlVersion {
+		expected, actual := req.ExpectedControlVersion, actualControlVersion
+		return run.DecodeRunError(run.ErrCodeStaleGeneration, run.ErrCodeConflict,
+			fmt.Sprintf("stale node control version: expected %d, actual %d", expected, actual),
+			run.ErrorMeta{ExpectedControlVersion: &expected, ActualControlVersion: &actual, ActualStatus: actualStatus, Retryable: boolPtr(false)})
+	}
+	expectedStatus := strings.ToUpper(strings.TrimSpace(req.ExpectedStatus))
+	if expectedStatus != "" && !strings.EqualFold(expectedStatus, actualStatus) {
+		return run.DecodeRunError(run.ErrCodeInvalidState, run.ErrCodeConflict,
+			fmt.Sprintf("unexpected node status: expected %s, actual %s", expectedStatus, actualStatus),
+			run.ErrorMeta{ExpectedStatus: expectedStatus, ActualStatus: actualStatus, Retryable: boolPtr(false)})
+	}
+	return nil
 }
 
 type divergeTarget struct {
@@ -1157,21 +1253,22 @@ func sandboxIsHost(root *plan.Plan, sandbox cty.Value) bool {
 
 // divergeCloneInput is the resolved, preflighted payload of one diverge request.
 type divergeCloneInput struct {
-	source       *run.GetRunStateResp
-	newRunID     string
-	namespace    string
-	targetAddr   string
-	resetSet     map[string]struct{}
-	overlays     map[string]string
-	merged       map[string]string
-	baseMode     string
-	overrideMode diverge.OverrideMode
-	workHeadSHA  string
-	envs         map[string]string
-	secrets      map[string]string
-	sensitive    []string
-	caller       session.CallerSource
-	lineageDepth uint32
+	source        *run.GetRunStateResp
+	newRunID      string
+	namespace     string
+	targetAddr    string
+	resetSet      map[string]struct{}
+	overlays      map[string]string
+	merged        map[string]string
+	baseMode      string
+	overrideMode  diverge.OverrideMode
+	workHeadSHA   string
+	envs          map[string]string
+	secrets       map[string]string
+	sensitive     []string
+	caller        session.CallerSource
+	lineageDepth  uint32
+	preconditions run.ControlPreconditionReq
 }
 
 // divergeCloneResult reports the started Run.
@@ -1227,8 +1324,102 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 		s.cleanupDivergeStaging(ctx, staged, scopedSecrets, in.newRunID)
 		return nil, err
 	}
+	// Begin the RunActor-owned admission fence as late as possible. The reservation records the
+	// authoritative source snapshot atomically under the actor lock; the diverged child's StartRun
+	// then re-validates and commits the fence immediately before the child becomes durable, so a
+	// concurrent source control operation can never let a stale precondition admit a child.
+	var lease *divergeAdmissionLease
+	if !controlPreconditionIsZero(in.preconditions) {
+		var beginErr error
+		lease, beginErr = s.beginDivergeAdmission(ctx, in.source.RunID, &run.DivergeAdmissionReq{
+			NodeAddr:               in.targetAddr,
+			ChildRunID:             in.newRunID,
+			ExpectedStatus:         in.preconditions.ExpectedStatus,
+			ExpectedGeneration:     in.preconditions.ExpectedGeneration,
+			ExpectedControlVersion: in.preconditions.ExpectedControlVersion,
+			ExpectedRevision:       in.preconditions.ExpectedRevision,
+		})
+		if beginErr != nil {
+			s.cleanupDivergeStaging(ctx, staged, scopedSecrets, in.newRunID)
+			return nil, beginErr
+		}
+		if lease != nil {
+			// The diverged child owns fence settlement once StartRun reaches the actor. The HTTP
+			// caller only releases the reservation when it can prove the child never committed a
+			// fence (a definitive rejection); an ambiguous reply keeps the committing fence alive
+			// until the child admits and releases it, or an authoritative child outcome check
+			// resolves an expired committing reservation without letting a delayed child admit.
+			releaseOnReturn := true
+			defer func() {
+				if releaseOnReturn {
+					lease.release(s, in.source.RunID, in.newRunID)
+				}
+			}()
+			startReq := s.buildDivergeStartRunReq(in, newPlanKey, planSHA, reused, seededArtifacts, ledgerEntries)
+			startReq.DivergeAdmission = &run.DivergeAdmissionCommit{
+				SourceRunID: in.source.RunID,
+				Token:       lease.token,
+				ChildRunID:  in.newRunID,
+			}
+			result, startErr := s.startDivergedRun(ctx, in.newRunID, startReq, staged, scopedSecrets)
+			if startErr != nil && errors.Is(startErr, errDivergeAdmissionAmbiguous) {
+				releaseOnReturn = false
+			}
+			return result, startErr
+		}
+		if err := s.validateDivergePreconditions(ctx, in.source.RunID, &in.preconditions, in.source, findNodeSummary(in.source, in.targetAddr)); err != nil {
+			// Legacy backend without the fence extension: retain the best-effort late re-check.
+			s.cleanupDivergeStaging(ctx, staged, scopedSecrets, in.newRunID)
+			return nil, err
+		}
+	}
 	startReq := s.buildDivergeStartRunReq(in, newPlanKey, planSHA, reused, seededArtifacts, ledgerEntries)
 	return s.startDivergedRun(ctx, in.newRunID, startReq, staged, scopedSecrets)
+}
+
+// divergeAdmissionLease owns the source RunActor reservation acquired by a diverge request.
+type divergeAdmissionLease struct {
+	token string
+}
+
+func (s *Server) beginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*divergeAdmissionLease, error) {
+	backend, ok := s.cfg.Backend.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, nil
+	}
+	resp, err := backend.BeginDivergeAdmission(ctx, runID, req)
+	if err != nil {
+		if errors.Is(err, errDivergeAdmissionUnsupported) || errors.Is(err, errControlPreconditionUnsupported) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if decErr := run.DecodeDivergeAdmissionError(resp, nil); decErr != nil {
+		return nil, decErr
+	}
+	if resp == nil || strings.TrimSpace(resp.Token) == "" {
+		return nil, run.ErrRunConflict
+	}
+	return &divergeAdmissionLease{token: resp.Token}, nil
+}
+
+// release drops the source admission reservation on every outcome, using a detached context so a
+// canceled or expired request can never leave the source frozen until an expired committing
+// reservation is settled authoritatively with the child.
+func (l *divergeAdmissionLease) release(s *Server, sourceRunID, childRunID string) {
+	if l == nil || strings.TrimSpace(l.token) == "" {
+		return
+	}
+	backend, ok := s.cfg.Backend.(DivergeAdmissionBackend)
+	if !ok {
+		return
+	}
+	releaseCtx, cancel := context.WithTimeout(context.Background(), divergeCleanupTimeout)
+	defer cancel()
+	_, _ = backend.ReleaseDivergeAdmission(releaseCtx, sourceRunID, &run.DivergeAdmissionReq{
+		Token:      l.token,
+		ChildRunID: childRunID,
+	})
 }
 
 func (s *Server) anchorDivergeBranches(ctx context.Context, anchors map[string][]git.BranchAnchorSpec) error {

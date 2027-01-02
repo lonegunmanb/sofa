@@ -561,6 +561,10 @@ func (a *RunActor) OnTrapPollResult(ctx context.Context, req *TrapPollResultReq)
 	if req == nil {
 		return &TrapPollResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "trap poll result is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
+	if fenceResp, fenceErr := a.trapPollFenceResp(ctx); fenceErr != nil || fenceResp != nil {
+		return fenceResp, fenceErr
+	}
 	act := trapPollAction{
 		hostCanon: strings.TrimSpace(req.HostNodeAddr),
 		stepIndex: req.StepIndex,
@@ -599,6 +603,7 @@ func (a *RunActor) OnWebhookTrapObservation(
 	if req == nil {
 		return webhookObservationInvalid("webhook trap observation is nil"), nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	obs, bad := normalizeWebhookTrapObservation(req)
 	if bad != nil {
 		return bad, nil
@@ -627,6 +632,18 @@ func (a *RunActor) OnWebhookTrapObservation(
 		return &WebhookTrapObservationResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 	runStatus := st.Status
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		a.mu.Unlock()
+		return &WebhookTrapObservationResp{
+			Accepted:     false,
+			RunStatus:    runStatus,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
+	}
 	rec := st.Nodes[obs.HostNodeAddr]
 	index, found := resolveWebhookTrapStep(&st, loaded, rec, obs)
 	if !found || !webhookTrapObservationMatches(&st, rec, &rec.AfterSteps[index], obs, a.opts.Clock()) {

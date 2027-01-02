@@ -34,10 +34,16 @@ type ErrorMeta struct {
 	ActualGeneration   *uint64 `json:"actual_generation,omitempty"`
 	ExpectedRevision   *uint64 `json:"expected_revision,omitempty"`
 	ActualRevision     *uint64 `json:"actual_revision,omitempty"`
-	ExpectedStatus     string  `json:"expected_status,omitempty"`
-	ActualStatus       string  `json:"actual_status,omitempty"`
-	RunID              string  `json:"run_id,omitempty"`
-	NodeAddr           string  `json:"node_addr,omitempty"`
+	// ExpectedControlVersion/ActualControlVersion carry the node-level optimistic control fence.
+	ExpectedControlVersion *uint64 `json:"expected_control_version,omitempty"`
+	ActualControlVersion   *uint64 `json:"actual_control_version,omitempty"`
+	ExpectedStatus         string  `json:"expected_status,omitempty"`
+	ActualStatus           string  `json:"actual_status,omitempty"`
+	RunID                  string  `json:"run_id,omitempty"`
+	NodeAddr               string  `json:"node_addr,omitempty"`
+	// Retryable overrides the code-default retryability when a caller (for example an optimistic
+	// precondition conflict) needs to report a non-retryable conflict.
+	Retryable *bool `json:"retryable,omitempty"`
 }
 
 // CodedError preserves a stable machine-readable error code and structured metadata while still
@@ -213,10 +219,14 @@ func DecodeRunError(stableCode, legacyCode, msg string, meta ErrorMeta) error {
 	} else {
 		wrapped = ErrRunConflict
 	}
+	retryable := RetryableForRunCode(stableCode, legacyCode)
+	if meta.Retryable != nil {
+		retryable = *meta.Retryable
+	}
 	return &CodedError{
 		Code:       stableCode,
 		LegacyCode: legacyCode,
-		Retryable:  RetryableForRunCode(stableCode, legacyCode),
+		Retryable:  retryable,
 		Meta:       meta,
 		err:        wrapped,
 	}
@@ -297,6 +307,14 @@ func legacySentinelForDecodedError(legacyCode string) error {
 }
 
 func uint64Ptr(v uint64) *uint64 { return &v }
+
+func retryablePtr(v bool) *bool { return &v }
+
+// normalizeExpectedStatus canonicalizes a caller-supplied expected_status for comparison and
+// structured error metadata.
+func normalizeExpectedStatus(raw string) string {
+	return strings.ToUpper(strings.TrimSpace(raw))
+}
 
 // RetryableOf reports whether a CodedError is marked retryable.
 func RetryableOf(err error) bool {

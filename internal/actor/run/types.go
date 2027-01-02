@@ -579,6 +579,9 @@ type StartRunReq struct {
 	// SingleUse makes this start request refuse to resume an already initialized Run, so a
 	// pre-allocated run_id can only ever be redeemed once.
 	SingleUse bool `json:"single_use,omitempty"`
+	// DivergeAdmission carries the RunActor-owned source admission fence that StartRun must
+	// atomically commit before the child becomes durable. Nil preserves legacy StartRun.
+	DivergeAdmission *DivergeAdmissionCommit `json:"diverge_admission,omitempty"`
 }
 
 // DivergeLineage records which parent Run and node a diverged Run was cloned from.
@@ -673,6 +676,14 @@ type DivergeRunRequest struct {
 	Overrides    map[string]string `json:"overrides,omitempty"`
 	Envs         map[string]string `json:"envs,omitempty"`
 	Secrets      map[string]string `json:"secrets,omitempty"`
+	// ExpectedStatus optionally fences the diverge against a stale source node status.
+	ExpectedStatus string `json:"expected_status,omitempty"`
+	// ExpectedGeneration optionally fences the diverge against a stale source node generation.
+	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
+	// ExpectedControlVersion optionally fences the diverge against a stale source node control version.
+	ExpectedControlVersion uint64 `json:"expected_control_version,omitempty"`
+	// ExpectedRevision optionally fences the diverge against a stale source Run revision.
+	ExpectedRevision uint64 `json:"expected_revision,omitempty"`
 }
 
 // DivergeRunResponse is the `201` payload of a successful diverge.
@@ -683,6 +694,99 @@ type DivergeRunResponse struct {
 	BaseMode         string    `json:"base_mode,omitempty"`
 	Namespace        string    `json:"namespace,omitempty"`
 	Status           RunStatus `json:"status,omitempty"`
+}
+
+// ControlPreconditionReq is the authoritative RunActor precondition check used by operations whose
+// state transition is orchestrated outside the source RunActor (for example diverge). Every field
+// is optional; zero/empty values are ignored so legacy callers remain compatible.
+type ControlPreconditionReq struct {
+	NodeAddr               string `json:"node_addr,omitempty"`
+	ExpectedStatus         string `json:"expected_status,omitempty"`
+	ExpectedGeneration     uint64 `json:"expected_generation,omitempty"`
+	ExpectedControlVersion uint64 `json:"expected_control_version,omitempty"`
+	ExpectedRevision       uint64 `json:"expected_revision,omitempty"`
+}
+
+// ControlPreconditionResp reports the authoritative state observed under the RunActor lock.
+type ControlPreconditionResp struct {
+	Accepted       bool       `json:"accepted"`
+	RunID          string     `json:"run_id,omitempty"`
+	NodeAddr       string     `json:"node_addr,omitempty"`
+	RunStatus      RunStatus  `json:"run_status,omitempty"`
+	Status         NodeStatus `json:"status,omitempty"`
+	Revision       uint64     `json:"revision,omitempty"`
+	Generation     uint64     `json:"generation,omitempty"`
+	ControlVersion uint64     `json:"control_version,omitempty"`
+	ErrorCode      string     `json:"error_code,omitempty"`
+	StableCode     string     `json:"code,omitempty"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	ErrorMeta      *ErrorMeta `json:"error_meta,omitempty"`
+}
+
+// DivergeAdmissionReq drives the RunActor-owned diverge admission fence. The source RunActor
+// validates the optional preconditions and owns the reservation; Commit re-validates the source
+// state atomically and transitions the reservation into the committing phase so a concurrent
+// source control operation cannot advance a fenced field while the child StartRun is in flight.
+type DivergeAdmissionReq struct {
+	// Token identifies a reservation for Commit/Release. Begin ignores it and mints a new token.
+	Token                  string `json:"token,omitempty"`
+	NodeAddr               string `json:"node_addr,omitempty"`
+	ChildRunID             string `json:"child_run_id,omitempty"`
+	ExpectedStatus         string `json:"expected_status,omitempty"`
+	ExpectedGeneration     uint64 `json:"expected_generation,omitempty"`
+	ExpectedControlVersion uint64 `json:"expected_control_version,omitempty"`
+	ExpectedRevision       uint64 `json:"expected_revision,omitempty"`
+}
+
+// DivergeAdmissionResp reports the authoritative source state observed under the RunActor lock.
+// Accepted is true only when Begin minted a reservation or Commit confirmed it is still valid.
+type DivergeAdmissionResp struct {
+	Accepted       bool       `json:"accepted"`
+	Token          string     `json:"token,omitempty"`
+	RunID          string     `json:"run_id,omitempty"`
+	NodeAddr       string     `json:"node_addr,omitempty"`
+	RunStatus      RunStatus  `json:"run_status,omitempty"`
+	Status         NodeStatus `json:"status,omitempty"`
+	Revision       uint64     `json:"revision,omitempty"`
+	Generation     uint64     `json:"generation,omitempty"`
+	ControlVersion uint64     `json:"control_version,omitempty"`
+	ErrorCode      string     `json:"error_code,omitempty"`
+	StableCode     string     `json:"code,omitempty"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	ErrorMeta      *ErrorMeta `json:"error_meta,omitempty"`
+}
+
+const (
+	// DivergeAdmissionOutcomeAdmitted means the child Run state is already durably installed.
+	DivergeAdmissionOutcomeAdmitted = "admitted"
+	// DivergeAdmissionOutcomeAbandoned means the child durably recorded a tombstone and will never
+	// admit the contested token.
+	DivergeAdmissionOutcomeAbandoned = "abandoned"
+)
+
+// DivergeAdmissionSettleReq asks the authoritative child RunActor for the final outcome of a
+// committing source fence. The child answers admitted when its Run state is installed, otherwise
+// it durably records an abandoned tombstone for Token before answering abandoned.
+type DivergeAdmissionSettleReq struct {
+	Token       string `json:"token"`
+	SourceRunID string `json:"source_run_id,omitempty"`
+}
+
+// DivergeAdmissionSettleResp reports the authoritative child admission outcome.
+type DivergeAdmissionSettleResp struct {
+	Settled      bool   `json:"settled"`
+	Outcome      string `json:"outcome,omitempty"`
+	RunID        string `json:"run_id,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// DivergeAdmissionCommit identifies the source RunActor reservation that a diverged child's
+// StartRun must atomically commit before admitting the child.
+type DivergeAdmissionCommit struct {
+	SourceRunID string `json:"source_run_id"`
+	Token       string `json:"token"`
+	ChildRunID  string `json:"child_run_id,omitempty"`
 }
 
 // DivergeBaseModeBase and DivergeBaseModeWorkHead are the accepted `base_mode` values.
@@ -919,6 +1023,8 @@ type ResumeRunReq struct {
 	Generation uint64 `json:"generation,omitempty"`
 	// ExpectedRevision optionally fences the resume against a stale observed Run revision.
 	ExpectedRevision uint64 `json:"expected_revision,omitempty"`
+	// ExpectedStatus optionally fences the resume against a stale observed Run status.
+	ExpectedStatus string `json:"expected_status,omitempty"`
 }
 
 // ResumeRunResp reports the Run status after ResumeRun.
@@ -1270,8 +1376,14 @@ type ResumeFailedNodeReq struct {
 	// resumed worker so it restores conversation context and timeline identity.
 	BoardConversation    []session.ConversationEntry `json:"board_conversation,omitempty"`
 	BoardNextTimelineSeq uint64                      `json:"board_next_timeline_seq,omitempty"`
+	// ExpectedStatus optionally fences the resume against a stale observed node status.
+	ExpectedStatus string `json:"expected_status,omitempty"`
 	// ExpectedGeneration optionally fences the resume against a stale observed node generation.
 	ExpectedGeneration uint64 `json:"expected_generation,omitempty"`
+	// ExpectedControlVersion optionally fences the resume against a stale observed node control version.
+	ExpectedControlVersion uint64 `json:"expected_control_version,omitempty"`
+	// ExpectedRevision optionally fences the resume against a stale observed Run revision.
+	ExpectedRevision uint64 `json:"expected_revision,omitempty"`
 }
 
 // ResumeFailedNodeResp reports the accepted resume decision or a structured 409/404 domain error.
@@ -1382,9 +1494,11 @@ type GetRunStateReq struct{}
 
 // GetRunStateResp contains the full authoritative Run state, nodes, outputs, and ledger.
 type GetRunStateResp struct {
-	RunID        string                     `json:"run_id"`
-	Namespace    string                     `json:"namespace"`
-	Status       RunStatus                  `json:"status"`
+	RunID     string    `json:"run_id"`
+	Namespace string    `json:"namespace"`
+	Status    RunStatus `json:"status"`
+	// Revision is the monotonic RunActor state revision, used to fence stale control requests.
+	Revision     uint64                     `json:"revision,omitempty"`
 	ManualPaused bool                       `json:"manual_paused"`
 	PauseSource  string                     `json:"pause_source,omitempty"`
 	PlanBlobKey  string                     `json:"plan_blob_key,omitempty"`
@@ -1492,6 +1606,80 @@ func DecodeResumeFailedNodeError(resp *ResumeFailedNodeResp, err error) error {
 		}
 		if meta.ActualGeneration == nil && resp.Generation != 0 {
 			meta.ActualGeneration = uint64Ptr(resp.Generation)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
+	}
+	if !resp.Accepted {
+		return ErrRunConflict
+	}
+	return nil
+}
+
+// DecodeControlPreconditionError translates ControlPreconditionResp domain codes back into Go
+// sentinel errors while preserving the authoritative state snapshot on success.
+func DecodeControlPreconditionError(resp *ControlPreconditionResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil ControlPrecondition response")
+	}
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		meta.NodeAddr = firstNonEmpty(meta.NodeAddr, resp.NodeAddr)
+		if meta.ActualStatus == "" {
+			if resp.NodeAddr != "" {
+				meta.ActualStatus = string(resp.Status)
+			} else {
+				meta.ActualStatus = string(resp.RunStatus)
+			}
+		}
+		if meta.ActualGeneration == nil && resp.Generation != 0 {
+			meta.ActualGeneration = uint64Ptr(resp.Generation)
+		}
+		if meta.ActualRevision == nil && resp.Revision != 0 {
+			meta.ActualRevision = uint64Ptr(resp.Revision)
+		}
+		if meta.ActualControlVersion == nil && resp.ControlVersion != 0 {
+			meta.ActualControlVersion = uint64Ptr(resp.ControlVersion)
+		}
+		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
+	}
+	if !resp.Accepted {
+		return ErrRunConflict
+	}
+	return nil
+}
+
+// DecodeDivergeAdmissionError translates DivergeAdmissionResp domain codes back into Go sentinel
+// errors while preserving the authoritative source state snapshot on success.
+func DecodeDivergeAdmissionError(resp *DivergeAdmissionResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil DivergeAdmission response")
+	}
+	if resp.ErrorCode != "" || resp.StableCode != "" {
+		meta := errorMetaFrom(resp.ErrorMeta)
+		meta.RunID = firstNonEmpty(meta.RunID, resp.RunID)
+		meta.NodeAddr = firstNonEmpty(meta.NodeAddr, resp.NodeAddr)
+		if meta.ActualStatus == "" {
+			if resp.NodeAddr != "" {
+				meta.ActualStatus = string(resp.Status)
+			} else {
+				meta.ActualStatus = string(resp.RunStatus)
+			}
+		}
+		if meta.ActualGeneration == nil && resp.Generation != 0 {
+			meta.ActualGeneration = uint64Ptr(resp.Generation)
+		}
+		if meta.ActualRevision == nil && resp.Revision != 0 {
+			meta.ActualRevision = uint64Ptr(resp.Revision)
+		}
+		if meta.ActualControlVersion == nil && resp.ControlVersion != 0 {
+			meta.ActualControlVersion = uint64Ptr(resp.ControlVersion)
 		}
 		return decodeResponseRunError(resp.StableCode, resp.ErrorCode, resp.ErrorMessage, meta)
 	}
@@ -1854,6 +2042,22 @@ type RunClient interface {
 	SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error)
 }
 
+// ControlPreconditionClient is the optional client extension for the authoritative precondition
+// check. It is intentionally separate from RunClient so existing fakes stay compatible.
+type ControlPreconditionClient interface {
+	CheckControlPreconditions(ctx context.Context, req *ControlPreconditionReq) (*ControlPreconditionResp, error)
+}
+
+// DivergeAdmissionClient is the optional client extension for the RunActor-owned diverge
+// admission fence. Begin reserves the source snapshot atomically with the precondition check,
+// Commit re-validates and enters the committing phase, and Release drops the reservation.
+type DivergeAdmissionClient interface {
+	BeginDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	CommitDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	ReleaseDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	SettleDivergeAdmission(ctx context.Context, req *DivergeAdmissionSettleReq) (*DivergeAdmissionSettleResp, error)
+}
+
 // OperatorClientStub wraps Dapr Actor RPCs for OperatorActor("global").
 type OperatorClientStub struct {
 	ActorID                      string
@@ -1937,24 +2141,29 @@ func NewOperatorClientStub(client daprclient.Client) *OperatorClientStub {
 
 // RunClientStub wraps Dapr Actor RPCs for RunActor(<run_id>).
 type RunClientStub struct {
-	ActorID                string
-	StartRun               func(context.Context, *StartRunReq) (*StartRunResp, error)
-	Reconcile              func(context.Context, *ReconcileReq) (*ReconcileResp, error)
-	RegisterManagedBranch  func(context.Context, *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error)
-	OnNodeEvent            func(context.Context, *NodeEventNotification) (*OnNodeEventResp, error)
-	OnMergeCandidateResult func(context.Context, *mergeapi.MergeCandidateNotification) (*OnMergeCandidateResultResp, error)
-	PauseRun               func(context.Context, *PauseRunReq) (*PauseRunResp, error)
-	ResumeRun              func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
-	RerunNode              func(context.Context, *RerunNodeReq) (*RerunNodeResp, error)
-	ResumeFailedNode       func(context.Context, *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
-	ForceSucceedNode       func(context.Context, *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error)
-	DeleteRun              func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
-	GetRunState            func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
-	ListDecisions          func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
-	SubmitTrapDecision     func(context.Context, *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error)
-	OnGitTaskResult        func(context.Context, *GitTaskResultReq) (*GitTaskResultResp, error)
-	OnAfterStepResult      func(context.Context, *AfterStepResultNotification) (*OnAfterStepResultResp, error)
-	OnTrapPollResult       func(context.Context, *TrapPollResultReq) (*TrapPollResultResp, error)
+	ActorID                   string
+	StartRun                  func(context.Context, *StartRunReq) (*StartRunResp, error)
+	Reconcile                 func(context.Context, *ReconcileReq) (*ReconcileResp, error)
+	RegisterManagedBranch     func(context.Context, *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error)
+	OnNodeEvent               func(context.Context, *NodeEventNotification) (*OnNodeEventResp, error)
+	OnMergeCandidateResult    func(context.Context, *mergeapi.MergeCandidateNotification) (*OnMergeCandidateResultResp, error)
+	PauseRun                  func(context.Context, *PauseRunReq) (*PauseRunResp, error)
+	ResumeRun                 func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
+	RerunNode                 func(context.Context, *RerunNodeReq) (*RerunNodeResp, error)
+	ResumeFailedNode          func(context.Context, *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error)
+	ForceSucceedNode          func(context.Context, *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error)
+	DeleteRun                 func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
+	GetRunState               func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
+	ListDecisions             func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
+	SubmitTrapDecision        func(context.Context, *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error)
+	CheckControlPreconditions func(context.Context, *ControlPreconditionReq) (*ControlPreconditionResp, error)
+	BeginDivergeAdmission     func(context.Context, *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	CommitDivergeAdmission    func(context.Context, *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	ReleaseDivergeAdmission   func(context.Context, *DivergeAdmissionReq) (*DivergeAdmissionResp, error)
+	SettleDivergeAdmission    func(context.Context, *DivergeAdmissionSettleReq) (*DivergeAdmissionSettleResp, error)
+	OnGitTaskResult           func(context.Context, *GitTaskResultReq) (*GitTaskResultResp, error)
+	OnAfterStepResult         func(context.Context, *AfterStepResultNotification) (*OnAfterStepResultResp, error)
+	OnTrapPollResult          func(context.Context, *TrapPollResultReq) (*TrapPollResultResp, error)
 }
 
 func (c *RunClientStub) Type() string { return RunActorType }
@@ -2064,6 +2273,42 @@ func (c *directRunClient) SubmitTrapDecision(ctx context.Context, req *SubmitTra
 	return resp, nil
 }
 
+func (c *directRunClient) CheckControlPreconditions(ctx context.Context, req *ControlPreconditionReq) (*ControlPreconditionResp, error) {
+	resp, err := c.actor.CheckControlPreconditions(ctx, req)
+	if decErr := DecodeControlPreconditionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) BeginDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.actor.BeginDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) CommitDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.actor.CommitDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) ReleaseDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.actor.ReleaseDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *directRunClient) SettleDivergeAdmission(ctx context.Context, req *DivergeAdmissionSettleReq) (*DivergeAdmissionSettleResp, error) {
+	return c.actor.SettleDivergeAdmission(ctx, req)
+}
+
 type daprRunClient struct {
 	stub *RunClientStub
 }
@@ -2161,6 +2406,49 @@ func (c *daprRunClient) SubmitTrapDecision(ctx context.Context, req *SubmitTrapD
 	resp, err := c.stub.SubmitTrapDecision(ctx, req)
 	if decErr := DecodeSubmitTrapDecisionError(resp, err); decErr != nil {
 		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) CheckControlPreconditions(ctx context.Context, req *ControlPreconditionReq) (*ControlPreconditionResp, error) {
+	resp, err := c.stub.CheckControlPreconditions(ctx, req)
+	if decErr := DecodeControlPreconditionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) BeginDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.stub.BeginDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) CommitDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.stub.CommitDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) ReleaseDivergeAdmission(ctx context.Context, req *DivergeAdmissionReq) (*DivergeAdmissionResp, error) {
+	resp, err := c.stub.ReleaseDivergeAdmission(ctx, req)
+	if decErr := DecodeDivergeAdmissionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) SettleDivergeAdmission(ctx context.Context, req *DivergeAdmissionSettleReq) (*DivergeAdmissionSettleResp, error) {
+	resp, err := c.stub.SettleDivergeAdmission(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.ErrorCode != "" {
+		return resp, mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
 	}
 	return resp, nil
 }

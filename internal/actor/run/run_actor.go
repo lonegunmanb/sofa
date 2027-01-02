@@ -112,6 +112,17 @@ type RunOptions struct {
 	// ArtifactPinner, when set, creates sofa-owned artifact pins before a terminal nib receipt is
 	// acknowledged. Pin creation always precedes the upper state-store write and AckTaskTerminal.
 	ArtifactPinner RunArtifactPinner
+	// DivergeAdmissionCommitter overrides the source RunActor fence client used by StartRun when a
+	// diverged child commits its admission. Nil resolves the source RunActor through ClientProvider.
+	DivergeAdmissionCommitter func(context.Context, *DivergeAdmissionCommit) (*DivergeAdmissionResp, error)
+	// DivergeAdmissionReleaser overrides the source RunActor fence client used by StartRun to
+	// settle (release) the reservation once the child's durable admission decision is made or
+	// abandoned. Nil resolves the source RunActor through ClientProvider.
+	DivergeAdmissionReleaser func(context.Context, *DivergeAdmissionCommit) (*DivergeAdmissionResp, error)
+	// DivergeAdmissionSettler overrides the child RunActor outcome client used by the source
+	// RunActor to settle an expired committing diverge fence. Nil resolves the child RunActor
+	// through ClientProvider; unavailable transport fails closed and keeps the fence active.
+	DivergeAdmissionSettler func(context.Context, string, string) (*DivergeAdmissionSettleResp, error)
 }
 
 type sourceRecord struct {
@@ -603,6 +614,13 @@ type RunActor struct {
 	// deleteCanceledGitOps records exact pending Git tokens canceled by deletion so a late
 	// callback still settles safely after a run-level fence rollback. Guarded by mu.
 	deleteCanceledGitOps map[gitDeleteCancelKey]struct{}
+	// divergeFenceLoaded marks whether the in-memory diverge admission fence mirror has been
+	// loaded from the state store during this actor activation. divergeFenceActive mirrors the
+	// persisted committing-phase reservation so hot paths (every node event and reconcile pass)
+	// do not pay an extra state-store read. Both are updated under mu whenever the persisted
+	// reservation set changes; a fresh activation lazily reloads the authoritative set.
+	divergeFenceLoaded atomic.Bool
+	divergeFenceActive atomic.Bool
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -1018,6 +1036,22 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 // saveStateLockedPtr saves st and leaves the committed revision on the caller's copy so an
 // out-of-lock projection can fence against superseded generations without guessing.
 func (a *RunActor) saveStateLockedPtr(ctx context.Context, st *persistedRunState) error {
+	// A committing diverge admission fence freezes every source state write, including callbacks
+	// that entered before the fence committed. Prime the mirror from the durable reservation when
+	// this actor instance has not observed it yet (for example after a placement re-activation),
+	// so no write can slip through before the atomics reflect the committed fence. Caller holds a.mu.
+	if !a.divergeFenceLoaded.Load() {
+		if _, err := a.divergeAdmissionFenceActiveLocked(ctx); err != nil {
+			return err
+		}
+	}
+	if a.divergeFenceLoaded.Load() && a.divergeFenceActive.Load() {
+		return divergeAdmissionFenceError(&ErrorMeta{
+			RunID:        st.RunID,
+			ActualStatus: string(st.Status),
+			Retryable:    retryablePtr(true),
+		})
+	}
 	sm := a.GetStateManager()
 	if sm == nil {
 		return errors.New("run: state manager not initialized")
@@ -2389,6 +2423,18 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	if badResp != nil {
 		return badResp, nil
 	}
+	// The diverged child owns source fence settlement: every StartRun outcome (durable admission,
+	// definitive rejection, early error, or a retry that finds an existing child) releases the
+	// source reservation. Release is idempotent, and an ambiguous RPC reply leaves the child
+	// running, so the child rather than the HTTP caller clears the committing fence.
+	fenceSettled := false
+	if req.DivergeAdmission != nil && strings.TrimSpace(req.DivergeAdmission.Token) != "" {
+		defer func() {
+			if !fenceSettled {
+				a.releaseStartDivergeAdmission(ctx, req.DivergeAdmission)
+			}
+		}()
+	}
 	if resp, handled, err := a.existingStartRunState(ctx, req, runID); err != nil || handled {
 		return resp, err
 	}
@@ -2397,7 +2443,9 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	} else if gateResp != nil && gateResp.Paused {
 		return pausedStartRunResp(runID, gateResp.Reason), nil
 	}
-
+	// Prepare the child first (archive download, source resolution, state build). The source
+	// fence is not committed until the final durable admission decision so a slow archive fetch
+	// never freezes the source actor.
 	st, loaded, badResp, err := a.initializeRunState(ctx, req, runID, planKey)
 	if err != nil {
 		return nil, err
@@ -2412,6 +2460,20 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	} else if gateResp != nil && gateResp.Paused {
 		return pausedStartRunResp(runID, gateResp.Reason), nil
 	}
+	// A previous source settlement may have durably abandoned this token while the child was
+	// delayed before commit. Reject before contacting the source so a stale retry cannot become
+	// admissible; the tombstone is checked again under a.mu inside installInitialRunState.
+	if abandonedResp, abandonedErr := a.rejectAbandonedDivergeAdmission(ctx, runID, req); abandonedErr != nil || abandonedResp != nil {
+		return abandonedResp, abandonedErr
+	}
+	// Commit the source diverge admission fence atomically right before the durable child
+	// admission decision. While the fence is committing, every source write (control operations
+	// and node-event callbacks) is deferred, so the supplied source precondition cannot go stale
+	// before the child becomes durable. A stale precondition rejects here, so no child state is
+	// ever committed.
+	if fenceResp, fenceErr := a.commitStartDivergeAdmission(ctx, req, runID); fenceErr != nil || fenceResp != nil {
+		return fenceResp, fenceErr
+	}
 	if resp, handled, err := a.installInitialRunState(ctx, req, st, loaded); err != nil || handled {
 		return resp, err
 	}
@@ -2421,6 +2483,12 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 			return nil, err
 		}
 		return resp, nil
+	}
+	// The child admission decision is durable. Release the source fence before any post-admission
+	// work so the source actor is unfrozen as soon as the decision is final.
+	if !fenceSettled {
+		fenceSettled = true
+		a.releaseStartDivergeAdmission(ctx, req.DivergeAdmission)
 	}
 
 	st, err = a.seedReusedNodeActorsAndMark(ctx, st)
@@ -2595,6 +2663,17 @@ func newPersistedRunState(req *StartRunReq, runID, namespace, planKey, extractDi
 // installInitialRunState persists the freshly built state unless a racing StartRun already won.
 func (a *RunActor) installInitialRunState(ctx context.Context, req *StartRunReq, st persistedRunState, loaded *plan.LoadedArchive) (*StartRunResp, bool, error) {
 	a.mu.Lock()
+	if token := divergeAdmissionToken(req); token != "" {
+		abandoned, abandonedErr := a.divergeAdmissionAbandonedLocked(ctx, token)
+		if abandonedErr != nil {
+			a.mu.Unlock()
+			return nil, false, abandonedErr
+		}
+		if abandoned {
+			a.mu.Unlock()
+			return divergeAdmissionAbandonedResp(st.RunID), true, nil
+		}
+	}
 	// Re-check under lock in case StartRun raced with itself.
 	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
 		a.mu.Unlock()
@@ -3255,6 +3334,7 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 
 // RegisterManagedBranch enforces Run-level gitx.Ledger protected-source and ownership invariants.
 func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if req == nil {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "request is nil"}, nil
 	}
@@ -3267,6 +3347,15 @@ func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManag
 	}
 	if !exists {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		return nil, fenceErr
+	} else if active {
+		return &RegisterManagedBranchResp{
+			OK:           false,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	if rerunEventFenceRejects(&st, req.NodeAddr, req.Epoch) {
 		// A reset-fenced outbox delivery is acknowledged but never merged into the authoritative
@@ -3463,6 +3552,7 @@ type reconcilePass struct {
 }
 
 func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*ReconcileResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if resp, handled, err := a.enterReconcile(ctx); handled {
 		return resp, err
 	}
@@ -4026,6 +4116,30 @@ func (a *RunActor) pendingRerunRetry(
 func (a *RunActor) enterReconcile(ctx context.Context) (*ReconcileResp, bool, error) {
 	a.mu.Lock()
 	if !a.reconciling {
+		// A committing diverge admission fence defers every source write (including reconcile
+		// planning/dispatch) so the source snapshot cannot move before the child is admitted.
+		if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+			a.mu.Unlock()
+			return nil, true, fenceErr
+		} else if active {
+			st, exists, lErr := a.loadStateLocked(ctx)
+			a.mu.Unlock()
+			if lErr != nil {
+				return nil, true, lErr
+			}
+			runID := a.runIDFallback("")
+			status := RunStatus("")
+			if exists {
+				runID = st.RunID
+				status = st.Status
+			}
+			return &ReconcileResp{
+				RunID:        runID,
+				Status:       status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: divergeAdmissionFenceMessage,
+			}, true, nil
+		}
 		a.reconciling = true
 		a.reconcileWake = false
 		a.mu.Unlock()
@@ -4080,6 +4194,9 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	}
 	if resp != nil {
 		return reconcileIteration{done: resp}, nil
+	}
+	if resp, err := a.reconcileDivergeFenceConflict(ctx, st); err != nil || resp != nil {
+		return reconcileIteration{done: resp}, err
 	}
 	st, resp, err = a.reloadReconcileState(ctx, *totals)
 	if err != nil {
@@ -4148,6 +4265,9 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 
 	last := a.applyReconcileReworkAdvances(ctx, &state.st, planResult)
 	a.applyReconcileFallbackAdvances(ctx, planResult)
+	if resp, err := a.reconcileDivergeFenceConflict(ctx, state.st); err != nil || resp != nil {
+		return reconcileIteration{done: resp}, err
+	}
 	if afterErr := a.dispatchAfterChainSteps(ctx, planResult); afterErr != nil {
 		return reconcileIteration{}, afterErr
 	}
@@ -4184,13 +4304,23 @@ func (a *RunActor) runPausingTick(ctx context.Context, req *ReconcileReq, state 
 // loadReconcileLoopState loads the run snapshot that drives one loop iteration.
 func (a *RunActor) loadReconcileLoopState(ctx context.Context) (persistedRunState, *ReconcileResp, error) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
-	a.mu.Unlock()
 	if err != nil {
 		return st, nil, err
 	}
 	if !exists {
 		return st, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		return st, nil, fenceErr
+	} else if active {
+		return st, &ReconcileResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	return st, nil, nil
 }
@@ -4411,6 +4541,20 @@ func (a *RunActor) reloadReconcileState(ctx context.Context, totals reconcileTot
 		return st, &ReconcileResp{
 			RunID:           st.RunID,
 			Status:          st.Status,
+			DispatchedNodes: totals.dispatched,
+			EnqueuedMerges:  totals.enqueued,
+		}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return st, nil, fenceErr
+	} else if active {
+		a.mu.Unlock()
+		return st, &ReconcileResp{
+			RunID:           st.RunID,
+			Status:          st.Status,
+			ErrorCode:       ErrCodeConflict,
+			ErrorMessage:    divergeAdmissionFenceMessage,
 			DispatchedNodes: totals.dispatched,
 			EnqueuedMerges:  totals.enqueued,
 		}, nil
@@ -4907,6 +5051,11 @@ func (a *RunActor) reconcileDispatchBlocked(ctx context.Context) (bool, error) {
 	if err != nil || !exists || isRunDeletingOrDeleted(current.Status) || current.Status == RunStatusPaused {
 		return true, err
 	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		return true, fenceErr
+	} else if active {
+		return true, nil
+	}
 	return pauseFencesGitWork(&current), nil
 }
 
@@ -5104,6 +5253,11 @@ func (a *RunActor) reconcileEnqueueBlocked(ctx context.Context, enq enqueueMerge
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil || !exists || isRunDeletingOrDeleted(st.Status) || st.Status == RunStatusPaused {
 		return true, err
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		return true, fenceErr
+	} else if active {
+		return true, nil
 	}
 	if st.Status == RunStatusPausing && (st.ForcePause || pauseGraceExpired(a, &st)) {
 		return true, nil
@@ -8511,11 +8665,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *NodeEventNotificatio
 	if notice == nil {
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 
 	a.mu.Lock()
 	st, resp, err := a.beginNodeEventLocked(ctx, notice)
 	if err != nil || resp != nil {
 		return resp, err
+	}
+	// A committing diverge admission fence defers source callbacks so a node event can never
+	// advance the source revision/status/generation before the child's durable admission decision.
+	if fenceResp, fenceErr := a.divergeAdmissionEventFenceResp(ctx, st); fenceErr != nil || fenceResp != nil {
+		a.mu.Unlock()
+		return fenceResp, fenceErr
 	}
 	// An unknown node is rejected before the ledger merge, exactly as before: a stray event must
 	// never mutate the authoritative branch ledger.
@@ -8558,6 +8719,13 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *NodeEventNotificatio
 	if stateErr != nil || gone {
 		a.mu.Unlock()
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
+	}
+	// The archive load releases a.mu. A concurrent diverge admission fence commit can land
+	// while the lock is released, so re-check the fence against the reloaded state before any
+	// mutation or save; otherwise a source callback could advance the fenced revision.
+	if fenceResp, fenceErr := a.divergeAdmissionEventFenceResp(ctx, st); fenceErr != nil || fenceResp != nil {
+		a.mu.Unlock()
+		return fenceResp, fenceErr
 	}
 	// The archive load releases a.mu. A concurrent RerunNode may have installed a durable fence
 	// before this state reload, so repeat the pre-ledger stale check against the latest state.
@@ -9494,6 +9662,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	if notice == nil {
 		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 
 	a.mu.Lock()
 	st, loaded, _, badResp, err := a.intakeMergeNoticeLocked(ctx, notice)
@@ -9504,6 +9673,19 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	if badResp != nil {
 		a.mu.Unlock()
 		return badResp, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		status := st.Status
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	a.mu.Unlock()
 
@@ -9936,6 +10118,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	if req == nil {
 		req = &PauseRunReq{}
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if resp := validatePauseRequest(req); resp != nil {
 		return resp, nil
 	}
@@ -9968,6 +10151,24 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 				ActualStatus:     string(st.Status),
 			},
 		}, nil
+	}
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
+		if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+			a.mu.Unlock()
+			return nil, fenceErr
+		} else if meta != nil {
+			a.mu.Unlock()
+			return &PauseRunResp{
+				Paused:       false,
+				RunID:        st.RunID,
+				Status:       st.Status,
+				Revision:     st.Revision,
+				ErrorCode:    ErrCodeConflict,
+				StableCode:   ErrCodeInvalidState,
+				ErrorMessage: divergeAdmissionFenceMessage,
+				ErrorMeta:    meta,
+			}, nil
+		}
 	}
 	skipResp, freshGen, prepErr := a.prepareGlobalPauseLocked(ctx, &st, source, req.Generation)
 	if prepErr != nil {
@@ -10796,6 +10997,26 @@ func (a *RunActor) resolveResumeRefreshTargetsLocked(
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	// The checkpoint lookup releases a.mu, so a concurrent diverge admission fence commit can
+	// land before this reload. Re-check the fence before mutating the source state.
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
+		if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, reloaded); fenceErr != nil {
+			a.mu.Unlock()
+			return nil, fenceErr
+		} else if meta != nil {
+			a.mu.Unlock()
+			return &ResumeRunResp{
+				Resumed:      false,
+				RunID:        reloaded.RunID,
+				Status:       reloaded.Status,
+				Revision:     reloaded.Revision,
+				ErrorCode:    ErrCodeConflict,
+				StableCode:   ErrCodeInvalidState,
+				ErrorMessage: divergeAdmissionFenceMessage,
+				ErrorMeta:    meta,
+			}, nil
+		}
+	}
 	// Revalidate the resume intent against the reloaded state and reapply global preparation
 	// so AppliedSystemGeneration advances on the state that will actually be saved.
 	skipResp, nextGlobalGen, prepErr := a.prepareGlobalResumeLocked(ctx, &reloaded, source, reqGen)
@@ -10836,12 +11057,13 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	if req == nil {
 		req = &ResumeRunReq{}
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	source := normalizePauseSource(req.Source)
 	if blocked, gateErr := a.rejectManualResumeWhilePaused(ctx, source); gateErr != nil || blocked != nil {
 		return blocked, gateErr
 	}
 	a.mu.Lock()
-	st, badResp, err := a.loadResumeStateLocked(ctx)
+	st, badResp, err := a.loadResumeStateForReqLocked(ctx, req)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -10849,23 +11071,6 @@ func (a *RunActor) ResumeRun(ctx context.Context, req *ResumeRunReq) (*ResumeRun
 	if badResp != nil {
 		a.mu.Unlock()
 		return badResp, nil
-	}
-	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
-		expected, actual := req.ExpectedRevision, st.Revision
-		a.mu.Unlock()
-		return &ResumeRunResp{
-			RunID:        st.RunID,
-			Status:       st.Status,
-			ErrorCode:    ErrCodeConflict,
-			StableCode:   ErrCodeStaleGeneration,
-			ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
-			ErrorMeta: &ErrorMeta{
-				RunID:            st.RunID,
-				ExpectedRevision: &expected,
-				ActualRevision:   &actual,
-				ActualStatus:     string(st.Status),
-			},
-		}, nil
 	}
 	skipResp, globalGen, prepErr := a.prepareGlobalResumeLocked(ctx, &st, source, req.Generation)
 	if prepErr != nil {
@@ -11103,6 +11308,92 @@ func (a *RunActor) loadResumeStateLocked(ctx context.Context) (persistedRunState
 		}, nil
 	}
 	return st, nil, nil
+}
+
+// loadResumeStateForReqLocked validates the caller's optimistic preconditions against the durable
+// state under the actor lock before applying the terminal-state resume guard. Precondition checks
+// therefore cannot race a concurrent control operation that advances the revision or status.
+func (a *RunActor) loadResumeStateForReqLocked(ctx context.Context, req *ResumeRunReq) (persistedRunState, *ResumeRunResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, &ResumeRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if badResp := resumeRunPreconditionResp(st, req); badResp != nil {
+		return st, badResp, nil
+	}
+	source := normalizePauseSource(req.Source)
+	if source != PauseSourceGlobal && source != PauseSourceEstop {
+		if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+			return st, nil, fenceErr
+		} else if meta != nil {
+			return st, &ResumeRunResp{
+				Resumed:      false,
+				RunID:        st.RunID,
+				Status:       st.Status,
+				Revision:     st.Revision,
+				ErrorCode:    ErrCodeConflict,
+				StableCode:   ErrCodeInvalidState,
+				ErrorMessage: divergeAdmissionFenceMessage,
+				ErrorMeta:    meta,
+			}, nil
+		}
+	}
+	if st.Status == RunStatusDeleted || st.Status == RunStatusDeleting || st.Status == RunStatusSucceeded {
+		return st, &ResumeRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("cannot resume run in state %s", st.Status),
+			ErrorMeta:    &ErrorMeta{RunID: st.RunID, ActualStatus: string(st.Status), Retryable: retryablePtr(false)},
+		}, nil
+	}
+	return st, nil, nil
+}
+
+// resumeRunPreconditionResp evaluates the optional resume preconditions against the durable state.
+// A nil result means every supplied precondition matched (or none were supplied).
+func resumeRunPreconditionResp(st persistedRunState, req *ResumeRunReq) *ResumeRunResp {
+	if req == nil {
+		return nil
+	}
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		return &ResumeRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeStaleGeneration,
+			ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+			ErrorMeta: &ErrorMeta{
+				RunID:            st.RunID,
+				ExpectedRevision: &expected,
+				ActualRevision:   &actual,
+				ActualStatus:     string(st.Status),
+				Retryable:        retryablePtr(false),
+			},
+		}
+	}
+	expectedStatus := normalizeExpectedStatus(req.ExpectedStatus)
+	if expectedStatus != "" && !strings.EqualFold(expectedStatus, string(st.Status)) {
+		return &ResumeRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("unexpected run status: expected %s, actual %s", expectedStatus, st.Status),
+			ErrorMeta: &ErrorMeta{
+				RunID:          st.RunID,
+				ExpectedStatus: expectedStatus,
+				ActualStatus:   string(st.Status),
+				Retryable:      retryablePtr(false),
+			},
+		}
+	}
+	return nil
 }
 
 // applyResumeReducerLockedWithMode is the pure state transition of a resume: it clears the pause intent and
@@ -11612,6 +11903,7 @@ func (a *RunActor) invalidateMissingNibTask(ctx context.Context, canon string, r
 // rewriting its epoch lineage back to upstream. It allocates a new nib task generation, resets
 // the QC round budget, and optionally carries an operator guidance message to the first turn.
 func (a *RunActor) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeReq) (*ResumeFailedNodeResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	addr, resetQCRounds, badResp := parseResumeFailedNodeReq(req)
 	if badResp != nil {
 		return badResp, nil
@@ -11628,13 +11920,105 @@ func (a *RunActor) ResumeFailedNode(ctx context.Context, req *ResumeFailedNodeRe
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
-	cur, rec, badResp, err := a.prepareResumeFailedNode(ctx, addr, prior, checkpoint, resetQCRounds, req.ExtraQCRounds, guidance)
+	cur, rec, badResp, err := a.prepareResumeFailedNode(ctx, addr, prior, req, checkpoint, resetQCRounds, req.ExtraQCRounds, guidance)
 	if err != nil || badResp != nil {
 		return badResp, err
 	}
 	a.syncOperatorAndEvents(ctx, cur)
 	a.publishNodeStateEvent(ctx, cur.RunID, rec, StatusQueuedSlot, prior.status, prior.errMessage, "")
 	return a.finishResumeFailedNode(ctx, cur, addr, checkpoint, nibNodeGeneration(rec), rec.ResumeQCRoundBudget, rec.ResumeGuidanceID)
+}
+
+// CheckControlPreconditions validates optional optimistic preconditions against the authoritative
+// RunActor state under the actor lock. It is used by control operations whose state transition is
+// orchestrated outside the source RunActor (for example diverge), so the HTTP layer never validates
+// a possibly stale GetRunState projection.
+func (a *RunActor) CheckControlPreconditions(ctx context.Context, req *ControlPreconditionReq) (*ControlPreconditionResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
+	if req == nil {
+		req = &ControlPreconditionReq{}
+	}
+	addr := strings.TrimSpace(req.NodeAddr)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &ControlPreconditionResp{
+			Accepted:     false,
+			NodeAddr:     addr,
+			ErrorCode:    ErrCodeNotFound,
+			ErrorMessage: "run not found",
+		}, nil
+	}
+	return checkControlPreconditionsLocked(st, addr, req), nil
+}
+
+// controlPreconditionNodeResp evaluates node-level preconditions for CheckControlPreconditions.
+func controlPreconditionNodeResp(addr string, rec *nodeStateRecord, st persistedRunState, req *ControlPreconditionReq, resp *ControlPreconditionResp) *ControlPreconditionResp {
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		resp.ErrorCode = ErrCodeConflict
+		resp.StableCode = ErrCodeStaleGeneration
+		resp.ErrorMessage = fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual)
+		resp.ErrorMeta = &ErrorMeta{
+			RunID:            st.RunID,
+			NodeAddr:         addr,
+			ExpectedRevision: &expected,
+			ActualRevision:   &actual,
+			ActualStatus:     string(rec.Status),
+			Retryable:        retryablePtr(false),
+		}
+		return resp
+	}
+	actualGeneration := nibNodeGeneration(rec)
+	if req.ExpectedGeneration != 0 && req.ExpectedGeneration != actualGeneration {
+		expected := req.ExpectedGeneration
+		resp.ErrorCode = ErrCodeConflict
+		resp.StableCode = ErrCodeStaleGeneration
+		resp.ErrorMessage = fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actualGeneration)
+		resp.ErrorMeta = &ErrorMeta{
+			RunID:              st.RunID,
+			NodeAddr:           addr,
+			ExpectedGeneration: &expected,
+			ActualGeneration:   &actualGeneration,
+			ActualStatus:       string(rec.Status),
+			Retryable:          retryablePtr(false),
+		}
+		return resp
+	}
+	if req.ExpectedControlVersion != 0 && req.ExpectedControlVersion != rec.ControlVersion {
+		expected, actual := req.ExpectedControlVersion, rec.ControlVersion
+		resp.ErrorCode = ErrCodeConflict
+		resp.StableCode = ErrCodeStaleGeneration
+		resp.ErrorMessage = fmt.Sprintf("stale node control version: expected %d, actual %d", expected, actual)
+		resp.ErrorMeta = &ErrorMeta{
+			RunID:                  st.RunID,
+			NodeAddr:               addr,
+			ExpectedControlVersion: &expected,
+			ActualControlVersion:   &actual,
+			ActualStatus:           string(rec.Status),
+			Retryable:              retryablePtr(false),
+		}
+		return resp
+	}
+	expectedStatus := normalizeExpectedStatus(req.ExpectedStatus)
+	if expectedStatus != "" && !strings.EqualFold(expectedStatus, string(rec.Status)) {
+		resp.ErrorCode = ErrCodeConflict
+		resp.StableCode = ErrCodeInvalidState
+		resp.ErrorMessage = fmt.Sprintf("unexpected node status: expected %s, actual %s", expectedStatus, rec.Status)
+		resp.ErrorMeta = &ErrorMeta{
+			RunID:          st.RunID,
+			NodeAddr:       addr,
+			ExpectedStatus: expectedStatus,
+			ActualStatus:   string(rec.Status),
+			Retryable:      retryablePtr(false),
+		}
+		return resp
+	}
+	return nil
 }
 
 type resumeGuidanceInput struct {
@@ -11710,30 +12094,11 @@ func (a *RunActor) loadResumeFailedNodePrior(ctx context.Context, addr string, r
 	if accepted := acceptedResumeRetryResp(addr, rec, st, req); accepted != nil {
 		return resumeFailedNodePrior{acceptedResp: accepted}, nil, nil
 	}
-	if badResp := resumeFailedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
+	if badResp := resumeFailedNodePreconditionResp(addr, rec, st, req); badResp != nil {
 		return resumeFailedNodePrior{}, badResp, nil
 	}
-	actualGeneration := nibNodeGeneration(rec)
-	if req.ExpectedGeneration != 0 && req.ExpectedGeneration != actualGeneration {
-		expected := req.ExpectedGeneration
-		return resumeFailedNodePrior{}, &ResumeFailedNodeResp{
-			Accepted:   false,
-			RunID:      st.RunID,
-			NodeAddr:   addr,
-			RunStatus:  st.Status,
-			Status:     rec.Status,
-			Generation: actualGeneration,
-			ErrorCode:  ErrCodeConflict,
-			StableCode: ErrCodeStaleGeneration,
-			ErrorMeta: &ErrorMeta{
-				RunID:              st.RunID,
-				NodeAddr:           addr,
-				ExpectedGeneration: &expected,
-				ActualGeneration:   &actualGeneration,
-				ActualStatus:       string(rec.Status),
-			},
-			ErrorMessage: fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actualGeneration),
-		}, nil
+	if badResp := resumeFailedNodeGuardResp(addr, rec, st.Status, st.ManualPaused); badResp != nil {
+		return resumeFailedNodePrior{}, badResp, nil
 	}
 	return resumeFailedNodePrior{
 		taskID:            rec.TaskID,
@@ -11751,10 +12116,23 @@ func acceptedResumeRetryResp(addr string, rec *nodeStateRecord, st persistedRunS
 	if rec == nil || rec.Status == StatusFailed || st.ManualPaused {
 		return nil
 	}
+	if rec.LastResumeGeneration == 0 || rec.LastResumeGeneration != nibNodeGeneration(rec) {
+		return nil
+	}
+	guidanceID := strings.TrimSpace(req.GuidanceID)
 	message := strings.TrimSpace(req.Message)
-	if message == "" || rec.LastResumeGuidanceID == "" ||
-		rec.LastResumeGeneration != nibNodeGeneration(rec) ||
-		message != strings.TrimSpace(rec.LastResumeGuidanceMessage) {
+	matched := false
+	switch {
+	case guidanceID != "":
+		matched = rec.LastResumeGuidanceID != "" && guidanceID == rec.LastResumeGuidanceID
+	case message != "":
+		matched = rec.LastResumeGuidanceID != "" && message == strings.TrimSpace(rec.LastResumeGuidanceMessage)
+	case req.ExpectedGeneration != 0:
+		// A preconditioned retry with no guidance still carries the pre-resume generation as its
+		// operation identity: an accepted resume advanced the node by exactly one generation.
+		matched = nibNodeGeneration(rec) == req.ExpectedGeneration+1
+	}
+	if !matched {
 		return nil
 	}
 	return &ResumeFailedNodeResp{
@@ -11770,7 +12148,104 @@ func acceptedResumeRetryResp(addr string, rec *nodeStateRecord, st persistedRunS
 	}
 }
 
-func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, prior resumeFailedNodePrior, checkpoint resumeCheckpointRef, resetQCRounds bool, extraQCRounds int, guidance resumeGuidanceInput) (persistedRunState, *nodeStateRecord, *ResumeFailedNodeResp, error) {
+// resumeFailedNodePreconditionResp validates the optional node-resume preconditions against the
+// authoritative state under the actor lock. A nil result means all supplied preconditions matched.
+func resumeFailedNodePreconditionResp(addr string, rec *nodeStateRecord, st persistedRunState, req *ResumeFailedNodeReq) *ResumeFailedNodeResp {
+	if rec == nil || req == nil {
+		return nil
+	}
+	actualGeneration := nibNodeGeneration(rec)
+	if req.ExpectedRevision != 0 && req.ExpectedRevision != st.Revision {
+		expected, actual := req.ExpectedRevision, st.Revision
+		return &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      st.RunID,
+			NodeAddr:   addr,
+			RunStatus:  st.Status,
+			Status:     rec.Status,
+			Generation: actualGeneration,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeStaleGeneration,
+			ErrorMeta: &ErrorMeta{
+				RunID:            st.RunID,
+				NodeAddr:         addr,
+				ExpectedRevision: &expected,
+				ActualRevision:   &actual,
+				ActualStatus:     string(rec.Status),
+				Retryable:        retryablePtr(false),
+			},
+			ErrorMessage: fmt.Sprintf("stale run revision: expected %d, actual %d", expected, actual),
+		}
+	}
+	if req.ExpectedGeneration != 0 && req.ExpectedGeneration != actualGeneration {
+		expected := req.ExpectedGeneration
+		return &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      st.RunID,
+			NodeAddr:   addr,
+			RunStatus:  st.Status,
+			Status:     rec.Status,
+			Generation: actualGeneration,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeStaleGeneration,
+			ErrorMeta: &ErrorMeta{
+				RunID:              st.RunID,
+				NodeAddr:           addr,
+				ExpectedGeneration: &expected,
+				ActualGeneration:   &actualGeneration,
+				ActualStatus:       string(rec.Status),
+				Retryable:          retryablePtr(false),
+			},
+			ErrorMessage: fmt.Sprintf("stale node generation: expected %d, actual %d", expected, actualGeneration),
+		}
+	}
+	if req.ExpectedControlVersion != 0 && req.ExpectedControlVersion != rec.ControlVersion {
+		expected, actual := req.ExpectedControlVersion, rec.ControlVersion
+		return &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      st.RunID,
+			NodeAddr:   addr,
+			RunStatus:  st.Status,
+			Status:     rec.Status,
+			Generation: actualGeneration,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeStaleGeneration,
+			ErrorMeta: &ErrorMeta{
+				RunID:                  st.RunID,
+				NodeAddr:               addr,
+				ExpectedControlVersion: &expected,
+				ActualControlVersion:   &actual,
+				ActualStatus:           string(rec.Status),
+				Retryable:              retryablePtr(false),
+			},
+			ErrorMessage: fmt.Sprintf("stale node control version: expected %d, actual %d", expected, actual),
+		}
+	}
+	expectedStatus := normalizeExpectedStatus(req.ExpectedStatus)
+	if expectedStatus != "" && !strings.EqualFold(expectedStatus, string(rec.Status)) {
+		return &ResumeFailedNodeResp{
+			Accepted:   false,
+			RunID:      st.RunID,
+			NodeAddr:   addr,
+			RunStatus:  st.Status,
+			Status:     rec.Status,
+			Generation: actualGeneration,
+			ErrorCode:  ErrCodeConflict,
+			StableCode: ErrCodeInvalidState,
+			ErrorMeta: &ErrorMeta{
+				RunID:          st.RunID,
+				NodeAddr:       addr,
+				ExpectedStatus: expectedStatus,
+				ActualStatus:   string(rec.Status),
+				Retryable:      retryablePtr(false),
+			},
+			ErrorMessage: fmt.Sprintf("unexpected node status: expected %s, actual %s", expectedStatus, rec.Status),
+		}
+	}
+	return nil
+}
+
+func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, prior resumeFailedNodePrior, req *ResumeFailedNodeReq, checkpoint resumeCheckpointRef, resetQCRounds bool, extraQCRounds int, guidance resumeGuidanceInput) (persistedRunState, *nodeStateRecord, *ResumeFailedNodeResp, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	cur, exists, err := a.loadStateLocked(ctx)
@@ -11786,6 +12261,31 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 	rec, ok := cur.Nodes[addr]
 	if !ok {
 		return persistedRunState{}, nil, &ResumeFailedNodeResp{Accepted: false, RunStatus: cur.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("node %q not found", addr)}, nil
+	}
+	// A concurrent duplicate retry can observe the state produced by the first request after the
+	// prior snapshot was taken; recognize it before re-validating stale preconditions so it stays
+	// idempotent and never double-increments the QC budget or re-injects guidance.
+	if accepted := acceptedResumeRetryResp(addr, rec, cur, req); accepted != nil {
+		return persistedRunState{}, nil, accepted, nil
+	}
+	if fenceMeta, err := a.divergeAdmissionFenceMetaLocked(ctx, cur); err != nil {
+		return persistedRunState{}, nil, nil, err
+	} else if fenceMeta != nil {
+		return persistedRunState{}, nil, &ResumeFailedNodeResp{
+			Accepted:     false,
+			RunID:        cur.RunID,
+			NodeAddr:     addr,
+			RunStatus:    cur.Status,
+			Status:       rec.Status,
+			Generation:   nibNodeGeneration(rec),
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: divergeAdmissionFenceMessage,
+			ErrorMeta:    fenceMeta,
+		}, nil
+	}
+	if badResp := resumeFailedNodePreconditionResp(addr, rec, cur, req); badResp != nil {
+		return persistedRunState{}, nil, badResp, nil
 	}
 	if badResp := resumeFailedNodeGuardResp(addr, rec, cur.Status, cur.ManualPaused); badResp != nil {
 		return persistedRunState{}, nil, badResp, nil
@@ -11806,6 +12306,7 @@ func (a *RunActor) prepareResumeFailedNode(ctx context.Context, addr string, pri
 				ExpectedGeneration: &expected,
 				ActualGeneration:   &actualGeneration,
 				ActualStatus:       string(rec.Status),
+				Retryable:          retryablePtr(false),
 			},
 			ErrorMessage: "node state changed while preparing resume",
 		}, nil
@@ -12219,6 +12720,7 @@ func (a *RunActor) systemPausedRerunResp(ctx context.Context) (*RerunNodeResp, e
 // cancelled via CancelByRun and reset through resetMergeRecordForCascade (MergeEpoch++) so a rerun
 // under the same SourceEpoch or a new epoch is never swallowed by stale-ticket idempotency.
 func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "node_addr is required"}, nil
 	}
@@ -12336,6 +12838,9 @@ func (a *RunActor) prepareRerunNodeLocked(ctx context.Context) (persistedRunStat
 	if badResp := a.pendingRerunConflictResp(st); badResp != nil {
 		return st, nil, badResp, nil
 	}
+	if badResp, err := a.rerunDivergeFenceConflictLocked(ctx, st); err != nil || badResp != nil {
+		return st, nil, badResp, err
+	}
 	loaded, reloaded, err := a.loadArchiveForRerunLocked(ctx, &st)
 	if err != nil {
 		return st, nil, nil, err
@@ -12357,7 +12862,25 @@ func (a *RunActor) prepareRerunNodeLocked(ctx context.Context) (persistedRunStat
 	if badResp := a.pendingRerunConflictResp(st); badResp != nil {
 		return st, nil, badResp, nil
 	}
+	if badResp, err := a.rerunDivergeFenceConflictLocked(ctx, st); err != nil || badResp != nil {
+		return st, nil, badResp, err
+	}
 	return st, loaded, nil, nil
+}
+
+func (a *RunActor) rerunDivergeFenceConflictLocked(ctx context.Context, st persistedRunState) (*RerunNodeResp, error) {
+	meta, err := a.divergeAdmissionFenceMetaLocked(ctx, st)
+	if err != nil || meta == nil {
+		return nil, err
+	}
+	return &RerunNodeResp{
+		Accepted:     false,
+		RunStatus:    st.Status,
+		ErrorCode:    ErrCodeConflict,
+		StableCode:   ErrCodeInvalidState,
+		ErrorMessage: divergeAdmissionFenceMessage,
+		ErrorMeta:    meta,
+	}, nil
 }
 
 func rerunRunNotFoundResp() *RerunNodeResp {
@@ -12849,6 +13372,7 @@ func (a *RunActor) applyRerunNodeResets(
 // RUNNING once that node-side wake has been accepted. A manually paused Run stays paused, because
 // the pause is the operator's strongest statement and a node event must never override it.
 func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (*WakeFailedNodeResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if req == nil {
 		return &WakeFailedNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "wake request is nil"}, nil
 	}
@@ -12963,6 +13487,20 @@ func (a *RunActor) loadWakeFailedStateLocked(ctx context.Context, req *WakeFaile
 	rec, ok := st.Nodes[addr]
 	if !ok {
 		return st, nil, &WakeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: "node not found"}, nil
+	}
+	if fenceMeta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+		return persistedRunState{}, nil, nil, fenceErr
+	} else if fenceMeta != nil {
+		return st, rec, &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: divergeAdmissionFenceMessage,
+			ErrorMeta:    fenceMeta,
+		}, nil
 	}
 	if req.Epoch != 0 && req.Epoch != rec.CurrentEpoch {
 		expected, actual := req.Epoch, rec.CurrentEpoch
@@ -13106,6 +13644,7 @@ func (a *RunActor) NotifyNodeEvent(ctx context.Context, req *NotifyNodeEventReq)
 	if req == nil || req.Notification == nil {
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	return a.OnNodeEvent(ctx, req.Notification)
 }
 
@@ -13117,6 +13656,7 @@ func (a *RunActor) NotifyNodeEvent(ctx context.Context, req *NotifyNodeEventReq)
 // by) the caller. Without NoWait the cleanup runs synchronously and the caller sees the outcome; once
 // DELETING is durable the same reminder is armed so an interrupted cleanup still retries.
 func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	noWait := req != nil && req.NoWait
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -13133,6 +13673,20 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 		a.mu.Unlock()
 		a.unregisterDeleteReminder(ctx)
 		return &DeleteRunResp{Deleted: true, Status: RunStatusDeleted}, nil
+	}
+	if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if meta != nil {
+		a.mu.Unlock()
+		return &DeleteRunResp{
+			Deleted:      false,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: divergeAdmissionFenceMessage,
+			ErrorMeta:    meta,
+		}, nil
 	}
 	if !noWait {
 		a.mu.Unlock()
@@ -13270,6 +13824,21 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		a.unregisterDeleteReminder(ctx)
 		a.clearGitDeletionFence(runID)
 		return &DeleteRunResp{Deleted: true, Status: RunStatusDeleted}, nil
+	}
+	if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if meta != nil {
+		status := st.Status
+		a.mu.Unlock()
+		return &DeleteRunResp{
+			Deleted:      false,
+			Status:       status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: divergeAdmissionFenceMessage,
+			ErrorMeta:    meta,
+		}, nil
 	}
 	a.beginGitDeletionLocked(st.RunID)
 	runID := st.RunID
@@ -13759,6 +14328,7 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		RunID:         st.RunID,
 		Namespace:     st.Namespace,
 		Status:        st.Status,
+		Revision:      st.Revision,
 		ManualPaused:  st.ManualPaused,
 		PauseSource:   effectivePauseSource(*st),
 		PlanBlobKey:   st.PlanBlobKey,
@@ -17265,6 +17835,7 @@ func submitTrapDecisionDeletingResp(status RunStatus) *SubmitTrapDecisionResp {
 }
 
 func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	cardID, badReq := validateSubmitTrapDecisionReq(req)
 	if badReq != nil {
 		return badReq, nil
@@ -17303,6 +17874,19 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 			a.mu.Unlock()
 			return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
 		}
+	}
+	if fenceMeta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if fenceMeta != nil {
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{
+			RunStatus:    st.Status,
+			ErrorCode:    ErrCodeConflict,
+			StableCode:   ErrCodeInvalidState,
+			ErrorMessage: divergeAdmissionFenceMessage,
+			ErrorMeta:    fenceMeta,
+		}, nil
 	}
 	card := &st.TrapDecisions[cardIdx]
 	rec := st.Nodes[hostAddr]
@@ -17693,6 +18277,7 @@ var ErrWritablePathScopeUnresolved = fmt.Errorf("run: writable_paths scope unres
 // unrestricted, so grants never narrow or change it. The static scope must already be resolved
 // from dispatch; an unresolved scope is never treated as unrestricted.
 func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWritablePathsReq) (*GrantNodeWritablePathsResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return nil, fmt.Errorf("%w: grant writable paths: node_addr is required", ErrInvalidInput)
 	}
@@ -17711,6 +18296,11 @@ func (a *RunActor) GrantNodeWritablePaths(ctx context.Context, req *GrantNodeWri
 	}
 	if !exists {
 		return nil, fmt.Errorf("%w: grant writable paths", ErrRunNotFound)
+	}
+	if meta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, st); fenceErr != nil {
+		return nil, fenceErr
+	} else if meta != nil {
+		return nil, divergeAdmissionFenceError(meta)
 	}
 	rec := lookupNodeRecordLocked(&st, req.NodeAddr)
 	if rec == nil {
@@ -17786,6 +18376,7 @@ func encodeGrantNodeWritablePathsRPCError(err error) (string, string) {
 // actor callback replaces any non-nil actor error with ErrActorInvokeFailed (empty HTTP 500), so
 // expected rejections are serialized into the successful reply and reconstructed by daprBackend.
 func (a *RunActor) GrantNodeWritablePathsRPC(ctx context.Context, req *GrantNodeWritablePathsReq) (*GrantNodeWritablePathsRPCResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	resp, err := a.GrantNodeWritablePaths(ctx, req)
 	if err == nil {
 		return &GrantNodeWritablePathsRPCResp{Resp: resp}, nil

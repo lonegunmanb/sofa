@@ -855,6 +855,7 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	if notice == nil {
 		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -865,6 +866,19 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	if !exists {
 		a.mu.Unlock()
 		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if active, fenceErr := a.divergeAdmissionFenceActiveLocked(ctx); fenceErr != nil {
+		a.mu.Unlock()
+		return nil, fenceErr
+	} else if active {
+		status := st.Status
+		a.mu.Unlock()
+		return &OnAfterStepResultResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: divergeAdmissionFenceMessage,
+		}, nil
 	}
 	if bad := validateAfterStepNoticeLocked(st, notice); bad != nil {
 		a.mu.Unlock()

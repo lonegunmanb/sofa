@@ -500,6 +500,58 @@ func (c *CachingBackend) ResumeRunWithReq(ctx context.Context, runID string, req
 	return inner.ResumeRun(ctx, runID)
 }
 
+// CheckControlPreconditions delegates the authoritative precondition check without invalidating the
+// cached projection because it does not mutate the Run.
+func (c *CachingBackend) CheckControlPreconditions(ctx context.Context, runID string, req *run.ControlPreconditionReq) (*run.ControlPreconditionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	checker, ok := inner.(ControlPreconditionBackend)
+	if !ok {
+		return nil, errControlPreconditionUnsupported
+	}
+	return checker.CheckControlPreconditions(ctx, runID, req)
+}
+
+// BeginDivergeAdmission delegates the diverge admission fence without invalidating the cached
+// projection because no Run state is mutated by Begin/Commit/Release.
+func (c *CachingBackend) BeginDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.BeginDivergeAdmission(ctx, runID, req)
+}
+
+func (c *CachingBackend) CommitDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.CommitDivergeAdmission(ctx, runID, req)
+}
+
+func (c *CachingBackend) ReleaseDivergeAdmission(ctx context.Context, runID string, req *run.DivergeAdmissionReq) (*run.DivergeAdmissionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	backend, ok := inner.(DivergeAdmissionBackend)
+	if !ok {
+		return nil, errDivergeAdmissionUnsupported
+	}
+	return backend.ReleaseDivergeAdmission(ctx, runID, req)
+}
+
 // BeginSchedulingAdmission delegates to the inner backend when it exposes the scheduling admission
 // extension; otherwise it reports the extension as unsupported so callers can fall back to the
 // durable pause status read.

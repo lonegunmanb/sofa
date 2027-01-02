@@ -127,6 +127,7 @@ func (p forceSucceedNodePrior) inheritedCandidates() []resumeCheckpointCandidate
 // ForceSucceedNode force-accepts one FAILED worker node's latest persisted checkpoint commit and
 // promotes it to the shared work branch so downstream nodes wake and consume it transparently.
 func (a *RunActor) ForceSucceedNode(ctx context.Context, req *ForceSucceedNodeReq) (*ForceSucceedNodeResp, error) {
+	a.settleExpiredCommittingDivergeAdmissions(ctx)
 	addr, reason, allow, source, badResp := parseForceSucceedNodeReq(req)
 	if badResp != nil {
 		return badResp, nil
@@ -638,6 +639,22 @@ func (a *RunActor) prepareForceSucceedNode(
 	if badResp := forceSucceedStateConflictResp(cur.Status); badResp != nil {
 		badResp.RunID = cur.RunID
 		return persistedRunState{}, nil, "", "", nil, false, nil, badResp, nil
+	}
+	if fenceMeta, fenceErr := a.divergeAdmissionFenceMetaLocked(ctx, cur); fenceErr != nil {
+		return persistedRunState{}, nil, "", "", nil, false, nil, nil, fenceErr
+	} else if fenceMeta != nil {
+		return persistedRunState{}, nil, "", "", nil, false, nil, &ForceSucceedNodeResp{
+			Succeeded:          false,
+			RunID:              cur.RunID,
+			NodeAddr:           addr,
+			Status:             prior.status,
+			RunStatus:          cur.Status,
+			ErrorCode:          ErrCodeConflict,
+			StableCode:         ErrCodeInvalidState,
+			ErrorMessage:       divergeAdmissionFenceMessage,
+			ErrorMeta:          fenceMeta,
+			AwakenedDownstream: []string{},
+		}, nil
 	}
 	if paused, pauseErr := a.durableGlobalPauseActive(ctx); pauseErr != nil {
 		return persistedRunState{}, nil, "", "", nil, false, nil, nil, pauseErr
